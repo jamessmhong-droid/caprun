@@ -11,11 +11,15 @@ Fixes self-lockout across separate subshells:
 
 from __future__ import annotations
 
+import getpass
 import hashlib
 import os
 import socket
 import subprocess
+import sys
 from typing import Dict, Optional, Tuple
+
+IS_WINDOWS = sys.platform == "win32"
 
 KNOWN_AGENT_ENVS = (
     ("ANTIGRAVITY_AGENT", "antigravity"),
@@ -49,9 +53,18 @@ def _c_env() -> Dict[str, str]:
     return env
 
 
+def _strip_exe_ext(name: str) -> str:
+    low = name.lower()
+    for ext in (".exe", ".cmd", ".bat", ".com"):
+        if low.endswith(ext):
+            return low[: -len(ext)]
+    return low
+
+
 def _match_agent_from_proc(comm_str: str, args_str: str) -> Optional[str]:
-    """Match an agent binary from `comm` basename (handles spaces in paths!), checking `args` only for node/python."""
-    bin0 = os.path.basename(comm_str.strip()).lower()
+    """Match an agent binary from `comm` basename (handles spaces & Windows .exe), checking `args` only for JS launchers."""
+    raw_base = comm_str.strip().replace("\\", "/").rsplit("/", 1)[-1]
+    bin0 = _strip_exe_ext(raw_base)
     for name in KNOWN_AGENT_BINS:
         if bin0 == name or bin0.startswith(f"{name}-") or bin0.startswith(f"{name}."):
             return name
@@ -68,7 +81,7 @@ def _match_agent_from_proc(comm_str: str, args_str: str) -> Optional[str]:
             for tok in rest.split()[:3]:
                 if tok.startswith("-"):
                     continue
-                b = os.path.basename(tok).lower()
+                b = _strip_exe_ext(tok.strip("\"'").replace("\\", "/").rsplit("/", 1)[-1])
                 for name in KNOWN_AGENT_BINS:
                     if b == name or b.startswith(f"{name}-") or b.startswith(f"{name}."):
                         return name
@@ -115,7 +128,109 @@ def _ps_process_info(pid: int) -> Optional[Tuple[int, str, str, str]]:
         return None
 
 
+def _win_process_table() -> Dict[int, Tuple[int, str]]:
+    """Return {pid: (ppid, exe_name)} via Win32 CreateToolhelp32Snapshot (zero subprocesses)."""
+    if not IS_WINDOWS:
+        return {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return {}
+        out: Dict[int, Tuple[int, str]] = {}
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(pe)
+            if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                while True:
+                    out[int(pe.th32ProcessID)] = (int(pe.th32ParentProcessID), str(pe.szExeFile))
+                    if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                        break
+        finally:
+            k32.CloseHandle(snap)
+        return out
+    except Exception:
+        return {}
+
+
+def _win_proc_creation_time(pid: int) -> str:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        k32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+        ]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        h = k32.OpenProcess(0x1000, False, pid)
+        if not h:
+            return ""
+        try:
+            ct, et, kt, ut = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+            if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                val = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+                return f"win:{val}"
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        pass
+    return ""
+
+
 def _find_nearest_agent_ancestor(max_hops: int = 10) -> Optional[Tuple[str, int, str]]:
+    if IS_WINDOWS:
+        ptable = _win_process_table()
+        cur = os.getppid()
+        seen = set()
+        for _ in range(max_hops):
+            if cur <= 0 or cur in seen or cur not in ptable:
+                break
+            seen.add(cur)
+            ppid, exe = ptable[cur]
+            matched = _match_agent_from_proc(exe, exe)
+            if matched:
+                return (matched, cur, _win_proc_creation_time(cur) or str(cur))
+            if ppid == cur:
+                break
+            cur = ppid
+        return None
     cur = os.getppid()
     for _ in range(max_hops):
         if cur <= 1:
@@ -168,8 +283,8 @@ def detect_agent_identity(explicit_agent: Optional[str] = None) -> Dict[str, str
         agent_id = f"{agent_name}-{anc_pid}"
     else:
         host = socket.gethostname()
-        uid = os.getuid()
-        owner_key = f"user:{detected_agent or 'human'}:uid={uid}@{host}"
+        uid_part = f"user={getpass.getuser()}" if IS_WINDOWS else f"uid={os.getuid()}"
+        owner_key = f"user:{detected_agent or 'human'}:{uid_part}@{host}"
         agent_id = f"{agent_name}@{host.split('.')[0]}"
 
     return {

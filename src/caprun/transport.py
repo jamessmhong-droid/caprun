@@ -24,6 +24,7 @@ from . import worker
 
 HOST_RE = re.compile(r"^[A-Za-z0-9._@:\[\]-]+$")
 SENTINEL_OK = "CAPRUN_BOOT_OK_39"
+IS_WINDOWS = sys.platform == "win32"
 
 
 class TransportError(RuntimeError):
@@ -90,7 +91,6 @@ def _ssh_control_path(host: str, port: Optional[int]) -> Path:
 
 
 def _ssh_base_args(host: str, port: Optional[int]) -> List[str]:
-    ctl_path = _ssh_control_path(host, port)
     args = [
         "ssh",
         "-o",
@@ -101,13 +101,20 @@ def _ssh_base_args(host: str, port: Optional[int]) -> List[str]:
         "ServerAliveInterval=15",
         "-o",
         "ServerAliveCountMax=3",
-        "-o",
-        "ControlMaster=auto",
-        "-o",
-        f"ControlPath={ctl_path}",
-        "-o",
-        "ControlPersist=120",
     ]
+    # OpenSSH for Windows does not support Unix-socket ControlMaster multiplexing
+    if not IS_WINDOWS:
+        ctl_path = _ssh_control_path(host, port)
+        args.extend(
+            [
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                f"ControlPath={ctl_path}",
+                "-o",
+                "ControlPersist=120",
+            ]
+        )
     if port is not None:
         args.extend(["-p", str(port)])
     args.extend(["--", host])
@@ -270,11 +277,15 @@ class TargetTransport:
         import tempfile
 
         err_file = tempfile.TemporaryFile(mode="w+b")
+        popen_kw: Dict[str, Any] = {}
+        if IS_WINDOWS:
+            popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=err_file,
+            **popen_kw,
         )
         try:
             assert proc.stdin is not None and proc.stdout is not None

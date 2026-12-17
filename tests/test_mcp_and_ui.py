@@ -67,7 +67,7 @@ class TestMCPAndUI(unittest.TestCase):
         self.assertEqual(json.loads(proc2.stdout.decode("utf-8"))["result"]["serverInfo"]["name"], "caprun")
 
     def test_ui_port_zero_wiring_csp_nonce_and_security(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             state_dir = str(Path(tmp) / "state")
             srv, hub, port = create_ui_server(targets=[("local", "local")], port=0, state_dir=state_dir)
             self.assertGreater(port, 0)
@@ -130,13 +130,17 @@ class TestMCPAndUI(unittest.TestCase):
         # Byte-identical sync between hooks.py and examples/hooks/claude_pretool.py
         self.assertEqual(hook_path.read_text(encoding="utf-8"), hooks.HOOK_SCRIPT)
 
-        # Ensure a fake caprun binary is in PATH for hook test
-        with tempfile.TemporaryDirectory() as fake_bin:
-            cap = Path(fake_bin) / "caprun"
-            cap.write_text("#!/bin/sh\n", encoding="utf-8")
-            os.chmod(cap, 0o755)
+        # Ensure a fake caprun binary is in PATH for hook test (Windows + POSIX)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as fake_bin:
+            if sys.platform == "win32":
+                cap = Path(fake_bin) / "caprun.cmd"
+                cap.write_text("@echo off\r\n", encoding="utf-8")
+            else:
+                cap = Path(fake_bin) / "caprun"
+                cap.write_text("#!/bin/sh\n", encoding="utf-8")
+                os.chmod(cap, 0o755)
             env = os.environ.copy()
-            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
 
             def run_hook(cmd: str) -> str:
                 p = subprocess.run(
@@ -170,6 +174,7 @@ class TestMCPAndUI(unittest.TestCase):
                 ("uv run --extra dev pytest", "caprun run --preset test -- uv run --extra dev pytest"),
                 ("caprun status; pytest -n auto", "caprun status; caprun run --preset test -- pytest -n auto"),
                 ("cd backend && pytest -q", "cd backend && caprun run --preset test -- pytest -q"),
+                ("python.exe -m pytest tests/", "caprun run --preset test -- python.exe -m pytest tests/"),
                 ("python run_backtest.py --days 30", "caprun run --preset backtest -- python run_backtest.py --days 30"),
             ):
                 out = run_hook(heavy_cmd)
@@ -208,9 +213,14 @@ class TestMCPAndUI(unittest.TestCase):
             "gemini",
         )
         self.assertEqual(identity._match_agent_from_proc("/opt/bin/claude", "/opt/bin/claude -p hello"), "claude")
+        self.assertEqual(identity._match_agent_from_proc(r"C:\Users\me\AppData\Local\claude.exe", "claude.exe"), "claude")
+        self.assertEqual(
+            identity._match_agent_from_proc(r"C:\Program Files\nodejs\node.exe", r'node.exe C:\tools\codex.js --help'),
+            "codex",
+        )
 
     def test_job_index_isolation_and_mcp_auto_resolve(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="caprun-idx-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="caprun-idx-", ignore_cleanup_errors=True) as tmp:
             xdg = str(Path(tmp) / "xdg_state")
             state_dir = str(Path(tmp) / "worker_state")
             work = Path(tmp) / "work"

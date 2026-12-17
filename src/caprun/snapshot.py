@@ -178,7 +178,7 @@ def build_snapshot(
 
     repo_root, real_git_dir, common_git_dir = detected
     try:
-        subdir = str(cwd_res.relative_to(repo_root))
+        subdir = cwd_res.relative_to(repo_root).as_posix()
         if subdir == ".":
             subdir = ""
     except ValueError:
@@ -215,7 +215,7 @@ def build_snapshot(
         if not real_objects.is_dir():
             real_objects = real_git_dir / "objects"
         (shadow_git / "objects" / "info" / "alternates").write_text(
-            str(real_objects) + "\n", encoding="utf-8"
+            real_objects.as_posix() + "\n", encoding="utf-8"
         )
 
         # Copy .git/info/exclude so local excludes are respected in shadow_git!

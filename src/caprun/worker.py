@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import fcntl
 import fnmatch
 import hashlib
 import io
@@ -32,6 +31,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+IS_WINDOWS = sys.platform == "win32"
+if IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+else:
+    import fcntl
+
 WORKER_PROTOCOL_VERSION = 2
 SCHEMA_VERSION = 2
 DISPATCH_IDLE_GRACE_S = 20.0
@@ -46,7 +53,36 @@ LIVE_STATES = frozenset({"launching", "running", "stopping"})
 ACTIVE_STATES = frozenset({"queued", "launching", "running", "stopping"})
 JOB_ID_RE = re.compile(r"^[0-9a-f]{6,12}$")
 PROJECT_ID_RE = re.compile(r"^[0-9a-f]{16}$")
-SAFE_BASE_ENV_KEYS = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "SHELL")
+SAFE_BASE_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "SHELL",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "SYSTEMDRIVE",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -128,10 +164,180 @@ def is_within(child: Path, parent: Path) -> bool:
 def validate_rel_subpath(rel: str) -> str:
     if not rel:
         return ""
-    p = Path(rel)
-    if p.is_absolute() or ".." in p.parts:
+    norm = str(rel).replace("\\", "/")
+    p = Path(norm)
+    if p.is_absolute() or p.drive or ".." in p.parts:
         raise ValueError(f"Unsafe relative path: {rel!r}")
-    return str(p)
+    return p.as_posix()
+
+
+def _chmod_safe(path: Path, mode: int) -> None:
+    if IS_WINDOWS:
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _fchmod_safe(fd: int, mode: int) -> None:
+    if IS_WINDOWS or not hasattr(os, "fchmod"):
+        return
+    try:
+        os.fchmod(fd, mode)
+    except OSError:
+        pass
+
+
+def _replace_retry(src: str, dst: str) -> None:
+    for attempt in range(5):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if not IS_WINDOWS or attempt == 4:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
+def flock_exclusive(fd: int, *, blocking: bool = True) -> bool:
+    """Cross-platform exclusive file lock (fcntl.flock on POSIX, msvcrt.locking on Windows)."""
+    if not IS_WINDOWS:
+        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, flags)
+            return True
+        except BlockingIOError:
+            return False
+    # Windows: lock byte 0 via msvcrt.locking
+    try:
+        if os.fstat(fd).st_size == 0:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"\0")
+    except OSError:
+        pass
+    deadline = time.monotonic() + (10.0 if blocking else 0.0)
+    while True:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            if not blocking or time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+
+
+def funlock(fd: int) -> None:
+    if not IS_WINDOWS:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+
+
+def is_reparse_or_symlink(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if IS_WINDOWS:
+        if hasattr(os.path, "isjunction"):
+            try:
+                if os.path.isjunction(str(path)):
+                    return True
+            except OSError:
+                pass
+        try:
+            st = os.lstat(str(path))
+            attrs = getattr(st, "st_file_attributes", 0)
+            if attrs & 0x0400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _remove_link(path: Path) -> None:
+    if IS_WINDOWS and is_reparse_or_symlink(path):
+        try:
+            os.rmdir(str(path))
+            return
+        except OSError:
+            pass
+    path.unlink()
+
+
+def _create_shared_link(dest: Path, src: Path) -> None:
+    if not IS_WINDOWS:
+        dest.symlink_to(src)
+        return
+    try:
+        dest.symlink_to(src, target_is_directory=src.is_dir())
+        return
+    except OSError:
+        if src.is_dir():
+            jenv = _c_locale_env()
+            jenv["CAPRUN_J_DST"] = str(dest)
+            jenv["CAPRUN_J_SRC"] = str(src)
+            rc, _, err = _run_cmd(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:CAPRUN_J_DST -Target $env:CAPRUN_J_SRC | Out-Null",
+                ],
+                env=jenv,
+                timeout=10.0,
+            )
+            if rc == 0:
+                return
+            raise RuntimeError(f"Failed to create Windows directory junction {dest} -> {src}: {err.strip()}")
+        raise
+
+
+def _rmtree_safe(path: Path) -> None:
+    """Remove a directory tree safely (never follows symlinks/junctions; clears Windows readonly files)."""
+    if not path.exists() and not is_reparse_or_symlink(path):
+        return
+    if is_reparse_or_symlink(path):
+        try:
+            _remove_link(path)
+        except OSError:
+            pass
+        return
+    if IS_WINDOWS:
+        # Remove any nested junctions/symlinks first without descending into targets!
+        for dirpath, dirnames, _ in os.walk(str(path), topdown=True, followlinks=False):
+            keep: List[str] = []
+            for d in dirnames:
+                dp = Path(dirpath) / d
+                if is_reparse_or_symlink(dp):
+                    try:
+                        _remove_link(dp)
+                    except OSError:
+                        pass
+                else:
+                    keep.append(d)
+            dirnames[:] = keep
+
+        def _clear_ro(func: Any, fpath: str, _exc: Any) -> None:
+            try:
+                os.chmod(fpath, 0o700)
+                func(fpath)
+            except OSError:
+                pass
+
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_clear_ro)
+        else:
+            shutil.rmtree(path, onerror=_clear_ro)
+        return
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def state_root(override: Optional[str] = None) -> Path:
@@ -143,13 +349,12 @@ def state_root(override: Optional[str] = None) -> Path:
         xdg = os.environ.get("XDG_STATE_HOME")
         if xdg:
             p = Path(xdg).expanduser() / "caprun"
+        elif IS_WINDOWS and os.environ.get("LOCALAPPDATA"):
+            p = Path(os.environ["LOCALAPPDATA"]) / "caprun" / "state"
         else:
             p = Path.home() / ".local" / "state" / "caprun"
     p.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(p, 0o700)
-    except OSError:
-        pass
+    _chmod_safe(p, 0o700)
     return p
 
 
@@ -164,12 +369,12 @@ def _atomic_write_json(path: Path, data: Any, mode: Optional[int] = None) -> Non
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
-        os.fchmod(fd, mode if mode is not None else 0o600)
+        _fchmod_safe(fd, mode if mode is not None else 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=True, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_name, str(path))
+        _replace_retry(tmp_name, str(path))
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -182,7 +387,9 @@ def _unlink_quiet(path: Optional[Path]) -> None:
     if not path:
         return
     try:
-        if path.exists() or path.is_symlink():
+        if is_reparse_or_symlink(path):
+            _remove_link(path)
+        elif path.exists():
             path.unlink()
     except OSError:
         pass
@@ -194,6 +401,11 @@ def _unlink_quiet(path: Optional[Path]) -> None:
 
 
 def _c_locale_env() -> Dict[str, str]:
+    if IS_WINDOWS:
+        env = {k: os.environ[k] for k in SAFE_BASE_ENV_KEYS if k in os.environ}
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        return env
     env = {
         k: os.environ[k]
         for k in ("PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
@@ -241,7 +453,7 @@ def _run_cmd(
 
 
 def read_boot_id() -> str:
-    """Stable identifier for the current OS boot (detects rebooted stale POSIX jobs)."""
+    """Stable identifier for the current OS boot (detects rebooted stale jobs)."""
     if sys.platform == "linux":
         try:
             return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
@@ -251,7 +463,26 @@ def read_boot_id() -> str:
         rc, out, _ = _run_cmd(["sysctl", "-n", "kern.boottime"], env=_c_locale_env(), timeout=3.0)
         if rc == 0:
             return " ".join(out.strip().split())
+    if IS_WINDOWS:
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetTickCount64.restype = ctypes.c_uint64
+            uptime_s = float(k32.GetTickCount64()) / 1000.0
+            return f"win:{int(time.time() - uptime_s)}"
+        except Exception:
+            return ""
     return ""
+
+
+def _boots_differ(expected_boot: str, cur_boot: str) -> bool:
+    if not expected_boot or not cur_boot:
+        return False
+    if expected_boot.startswith("win:") and cur_boot.startswith("win:"):
+        try:
+            return abs(int(expected_boot[4:]) - int(cur_boot[4:])) > 120
+        except ValueError:
+            return False
+    return expected_boot != cur_boot
 
 
 def get_allowed_cpus() -> List[int]:
@@ -343,6 +574,32 @@ def read_host_memory() -> Tuple[int, int]:
             )
             avail = min(total, free_pages * page_size) if total else free_pages * page_size
         return (total, avail)
+
+    if IS_WINDOWS:
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", wintypes.DWORD),
+                    ("dwMemoryLoad", wintypes.DWORD),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            ms = MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(ms)
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GlobalMemoryStatusEx.restype = wintypes.BOOL
+            k32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+            if k32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                return (int(ms.ullTotalPhys), int(ms.ullAvailPhys))
+        except Exception:
+            pass
+        return (0, 0)
 
     return (0, 0)
 
@@ -562,6 +819,36 @@ def read_cgroup_pids(cg_path: Optional[Path]) -> set:
 
 def read_proc_start_time(pid: int) -> str:
     """Locale-independent start identifier for PID-reuse detection."""
+    if IS_WINDOWS:
+        try:
+            class FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.GetProcessTimes.restype = wintypes.BOOL
+            k32.GetProcessTimes.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(FILETIME),
+                ctypes.POINTER(FILETIME),
+                ctypes.POINTER(FILETIME),
+                ctypes.POINTER(FILETIME),
+            ]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            h = k32.OpenProcess(0x1000, False, int(pid))
+            if not h:
+                return ""
+            try:
+                ct, et, kt, ut = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+                if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                    val = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+                    return f"win:{val}"
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            pass
+        return ""
     if sys.platform == "linux":
         try:
             raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
@@ -576,6 +863,292 @@ def read_proc_start_time(pid: int) -> str:
     if rc == 0:
         return " ".join(out.strip().split())
     return ""
+
+
+def _win_pid_is_alive(pid: int) -> bool:
+    if not IS_WINDOWS or pid <= 0:
+        return False
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD(0)
+            if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return int(code.value) == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        pass
+    return False
+
+
+def _win_pid_rss_bytes(pid: int) -> int:
+    if not IS_WINDOWS or pid <= 0:
+        return 0
+    try:
+        class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        get_mem = getattr(k32, "K32GetProcessMemoryInfo", None)
+        if get_mem is None:
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            get_mem = psapi.GetProcessMemoryInfo
+        get_mem.restype = wintypes.BOOL
+        get_mem.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
+
+        h = k32.OpenProcess(0x1000 | 0x0010, False, int(pid))
+        if not h:
+            h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return 0
+        try:
+            pmc = PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            if get_mem(h, ctypes.byref(pmc), pmc.cb):
+                return int(pmc.WorkingSetSize)
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        pass
+    return 0
+
+
+def _win_snapshot_process_trees(root_pids: Sequence[int]) -> Dict[int, Dict[str, Any]]:
+    """Single Toolhelp32 pass returning per-root-pid descendant RSS and PID sets on Windows."""
+    if not IS_WINDOWS or not root_pids:
+        return {}
+    children: Dict[int, List[int]] = {}
+    alive_set: set = set()
+    try:
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return {}
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(pe)
+            if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                while True:
+                    p_id = int(pe.th32ProcessID)
+                    pp_id = int(pe.th32ParentProcessID)
+                    alive_set.add(p_id)
+                    if pp_id != p_id:
+                        children.setdefault(pp_id, []).append(p_id)
+                    if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                        break
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return {}
+
+    out: Dict[int, Dict[str, Any]] = {}
+    for rp in root_pids:
+        if rp not in alive_set:
+            continue
+        tree_pids: set = set()
+        stack = [int(rp)]
+        while stack:
+            cur = stack.pop()
+            if cur in tree_pids:
+                continue
+            tree_pids.add(cur)
+            for ch in children.get(cur, ()):
+                if ch not in tree_pids:
+                    stack.append(ch)
+        rss = sum(_win_pid_rss_bytes(p) for p in tree_pids)
+        out[int(rp)] = {"rss_bytes": rss, "cpu_pct": 0.0, "pids": tree_pids}
+    return out
+
+
+def _win_terminate_pid(pid: int) -> None:
+    if not IS_WINDOWS or pid <= 0:
+        return
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.TerminateProcess.restype = wintypes.BOOL
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(0x0001, False, int(pid))
+        if h:
+            try:
+                k32.TerminateProcess(h, 137)
+            finally:
+                k32.CloseHandle(h)
+    except Exception:
+        pass
+    if _win_pid_is_alive(pid):
+        _run_cmd(["taskkill", "/F", "/T", "/PID", str(pid)], env=_c_locale_env(), timeout=5.0)
+
+
+class _WinJobObject:
+    """Native Win32 Job Object enforcing hard memory cap, CPU affinity, and kill-on-close tree cleanup."""
+
+    def __init__(self, *, mem_limit_bytes: int = 0, pinned_cpus: Sequence[int] = ()) -> None:
+        self.handle: Optional[int] = None
+        self.mem_limit_enforced = False
+        if not IS_WINDOWS:
+            return
+        try:
+            class IO_COUNTERS(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_uint64) for n in ("r", "w", "o", "rt", "wt", "ot")]
+
+            class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            self._ext_cls = JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+            k32.QueryInformationJobObject.restype = wintypes.BOOL
+            k32.QueryInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.TerminateJobObject.restype = wintypes.BOOL
+            k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            self._k32 = k32
+
+            h = k32.CreateJobObjectW(None, None)
+            if not h:
+                return
+            flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            if mem_limit_bytes > 0:
+                flags |= 0x0200  # JOB_OBJECT_LIMIT_JOB_MEMORY
+                info.JobMemoryLimit = int(mem_limit_bytes)
+            valid_cpus = [int(c) for c in pinned_cpus if 0 <= int(c) < 64]
+            if valid_cpus:
+                mask = 0
+                for c in valid_cpus:
+                    mask |= 1 << c
+                flags |= 0x0010  # JOB_OBJECT_LIMIT_AFFINITY
+                info.BasicLimitInformation.Affinity = mask
+            info.BasicLimitInformation.LimitFlags = flags
+            if k32.SetInformationJobObject(h, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                self.handle = int(h)
+                self.mem_limit_enforced = mem_limit_bytes > 0
+            else:
+                # Retry without affinity in case process affinity mask is narrower
+                info.BasicLimitInformation.LimitFlags = 0x2000 | (0x0200 if mem_limit_bytes > 0 else 0)
+                info.BasicLimitInformation.Affinity = 0
+                if k32.SetInformationJobObject(h, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                    self.handle = int(h)
+                    self.mem_limit_enforced = mem_limit_bytes > 0
+                else:
+                    k32.CloseHandle(h)
+        except Exception:
+            self.handle = None
+
+    def assign(self, proc_handle: Any) -> bool:
+        if not self.handle or not proc_handle:
+            return False
+        try:
+            return bool(self._k32.AssignProcessToJobObject(self.handle, int(proc_handle)))
+        except Exception:
+            return False
+
+    def peak_memory_bytes(self) -> int:
+        if not self.handle:
+            return 0
+        try:
+            q = self._ext_cls()
+            ret_len = wintypes.DWORD(0)
+            if self._k32.QueryInformationJobObject(self.handle, 9, ctypes.byref(q), ctypes.sizeof(q), ctypes.byref(ret_len)):
+                return int(q.PeakJobMemoryUsed)
+        except Exception:
+            pass
+        return 0
+
+    def terminate(self, code: int = 143) -> None:
+        if not self.handle:
+            return
+        try:
+            self._k32.TerminateJobObject(self.handle, int(code))
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if self.handle:
+            try:
+                self._k32.CloseHandle(self.handle)
+            except Exception:
+                pass
+            self.handle = None
 
 
 def _linux_pid_has_job_env(pid: int, job_id: str) -> Optional[bool]:
@@ -632,6 +1205,8 @@ def snapshot_all_posix_pgids() -> Optional[Dict[int, Dict[str, Any]]]:
 
 
 def pgid_is_alive(pgid: int) -> bool:
+    if IS_WINDOWS:
+        return _win_pid_is_alive(pgid)
     try:
         os.killpg(pgid, 0)
         return True
@@ -1083,14 +1658,14 @@ def populate_warm_slot_unlocked(
         if not src.exists():
             raise RuntimeError(f"shared.{name}: target path does not exist on host: {src}")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.is_symlink():
+        if is_reparse_or_symlink(dest):
             if os.path.realpath(str(dest)) != os.path.realpath(str(src)):
-                dest.unlink()
-                dest.symlink_to(src)
+                _remove_link(dest)
+                _create_shared_link(dest, src)
         elif dest.exists():
             raise RuntimeError(f"shared.{name}: destination exists and is not a symlink: {rel_dest}")
         else:
-            dest.symlink_to(src)
+            _create_shared_link(dest, src)
 
 
 def _apply_git_bundle_to_slot(slot_path: Path, bundle_path: Path, *, clean_all: bool) -> None:
@@ -1122,10 +1697,12 @@ def _apply_git_bundle_to_slot(slot_path: Path, bundle_path: Path, *, clean_all: 
 def _apply_tar_to_slot(slot_path: Path, tar_path: Path, *, clean_all: bool) -> None:
     if clean_all and slot_path.exists():
         for child in list(slot_path.iterdir()):
-            if child.is_symlink() or child.is_file():
+            if is_reparse_or_symlink(child):
+                _remove_link(child)
+            elif child.is_file():
                 child.unlink()
             else:
-                shutil.rmtree(child, ignore_errors=True)
+                _rmtree_safe(child)
     with tarfile.open(str(tar_path), "r:*") as tf:
         for member in tf.getmembers():
             if not (member.isfile() or member.isdir()):
@@ -1160,17 +1737,17 @@ def harvest_artifacts(
 
     work_real = Path(os.path.realpath(str(work_dir)))
     for dirpath, dirnames, filenames in os.walk(str(work_real), followlinks=False):
-        # Never descend into .git or symlinked shared dirs
+        # Never descend into .git or symlinked/junctioned shared dirs
         dirnames[:] = [
-            d for d in dirnames if d != ".git" and not (Path(dirpath) / d).is_symlink()
+            d for d in dirnames if d != ".git" and not is_reparse_or_symlink(Path(dirpath) / d)
         ]
         for fname in filenames:
             fpath = Path(dirpath) / fname
-            if fpath.is_symlink():
+            if is_reparse_or_symlink(fpath):
                 continue
             if not is_within(fpath, work_real):
                 continue
-            rel = str(fpath.relative_to(work_real))
+            rel = fpath.relative_to(work_real).as_posix()
             if not any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(fname, pat) for pat in clean_globs):
                 continue
             try:
@@ -1231,9 +1808,13 @@ def run_shim(job_dir: Path) -> int:
             base_env[k] = os.environ[k]
     # Ensure ~/.local/bin is in PATH on systemd user units where shell rc didn't run
     local_bin = str(Path.home() / ".local" / "bin")
-    cur_path = base_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
-    if local_bin not in cur_path.split(":"):
-        base_env["PATH"] = f"{local_bin}:{cur_path}"
+    default_path = os.environ.get("PATH", "") if IS_WINDOWS else "/usr/local/bin:/usr/bin:/bin"
+    cur_path = base_env.get("PATH", default_path)
+    if local_bin and local_bin not in cur_path.split(os.pathsep):
+        base_env["PATH"] = f"{local_bin}{os.pathsep}{cur_path}" if cur_path else local_bin
+    if IS_WINDOWS:
+        base_env.setdefault("PYTHONUTF8", "1")
+        base_env.setdefault("PYTHONIOENCODING", "utf-8")
 
     base_env.update(
         {
@@ -1273,9 +1854,14 @@ def run_shim(job_dir: Path) -> int:
     redirect_to_file = bool(spec.get("shim_manages_log", False))
     active_child: List[Optional[subprocess.Popen]] = [None]
     term_received = [False]
+    stop_flag_path = job_dir / "stop.flag"
+    req_mem_bytes = int(spec.get("req_mem_bytes") or 0)
+    win_job = _WinJobObject(mem_limit_bytes=req_mem_bytes, pinned_cpus=pinned_cpus) if IS_WINDOWS else None
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         term_received[0] = True
+        if win_job is not None:
+            win_job.terminate(143)
         ch = active_child[0]
         if ch and ch.poll() is None:
             try:
@@ -1285,7 +1871,35 @@ def run_shim(job_dir: Path) -> int:
 
     signal.signal(signal.SIGTERM, _on_sigterm)
 
+    def _wait_child(proc: subprocess.Popen) -> int:
+        if not IS_WINDOWS:
+            return proc.wait()
+        while True:
+            rc_p = proc.poll()
+            if rc_p is not None:
+                return rc_p
+            if stop_flag_path.exists():
+                term_received[0] = True
+                if win_job is not None:
+                    win_job.terminate(143)
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    return proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    return 143
+            time.sleep(0.1)
+
     def _exec_step(cmd_arg: Any, cwd_p: Path, step_env: Dict[str, str], shell: bool = False) -> int:
+        popen_extra: Dict[str, Any] = {}
+        if IS_WINDOWS:
+            popen_extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if redirect_to_file:
             with open(log_path, "ab") as lf:
                 proc = subprocess.Popen(
@@ -1295,9 +1909,12 @@ def run_shim(job_dir: Path) -> int:
                     shell=shell,
                     stdout=lf,
                     stderr=subprocess.STDOUT,
+                    **popen_extra,
                 )
+                if win_job is not None:
+                    win_job.assign(getattr(proc, "_handle", None))
                 active_child[0] = proc
-                rc = proc.wait()
+                rc = _wait_child(proc)
                 active_child[0] = None
                 return rc
         proc = subprocess.Popen(
@@ -1305,9 +1922,12 @@ def run_shim(job_dir: Path) -> int:
             cwd=str(cwd_p),
             env=step_env,
             shell=shell,
+            **popen_extra,
         )
+        if win_job is not None:
+            win_job.assign(getattr(proc, "_handle", None))
         active_child[0] = proc
-        rc = proc.wait()
+        rc = _wait_child(proc)
         active_child[0] = None
         return rc
 
@@ -1321,7 +1941,11 @@ def run_shim(job_dir: Path) -> int:
 
         verify_pkg = str(spec.get("verify_import") or "").strip()
         if exit_code == 0 and verify_pkg and not term_received[0]:
-            py_exe = str(slot_root / ".venv" / "bin" / "python")
+            py_exe = (
+                str(slot_root / ".venv" / "Scripts" / "python.exe")
+                if IS_WINDOWS
+                else str(slot_root / ".venv" / "bin" / "python")
+            )
             if not Path(py_exe).exists():
                 py_exe = sys.executable
             check_code = (
@@ -1358,6 +1982,12 @@ def run_shim(job_dir: Path) -> int:
     if own_cgroup and cg_path:
         _, peak_mem = read_cgroup_mem(cg_path)
         oom_delta = max(0, read_cgroup_oom_kills(cg_path) - baseline_oom_kills)
+    elif win_job is not None:
+        peak_mem = win_job.peak_memory_bytes()
+        if win_job.mem_limit_enforced and req_mem_bytes > 0 and exit_code != 0 and not term_received[0]:
+            if peak_mem > req_mem_bytes:
+                oom_delta = 1
+        win_job.close()
 
     globs_list = spec.get("artifacts_globs") or []
     try:
@@ -1420,6 +2050,7 @@ def launch_job(
         "assigned_gpus": assigned_gpus,
         "assigned_gpu_uuids": assigned_gpu_uuids,
         "req_cpu": int(job_row["req_cpu"]),
+        "req_mem_bytes": int(job_row["req_mem_bytes"]),
         "req_gpu_count": int(job_row["req_gpu_count"]),
         "req_gpu_mem_bytes": int(job_row["req_gpu_mem_bytes"]),
         "setup_cmd": job_row["setup_cmd"],
@@ -1471,8 +2102,16 @@ def launch_job(
             "artifacts_dir": str(artifacts_dir),
         }
 
-    # POSIX launcher
+    # Windows or POSIX launcher
     min_env = _c_locale_env()
+    popen_kw: Dict[str, Any] = {}
+    if launcher == "windows" or IS_WINDOWS:
+        popen_kw["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        popen_kw["start_new_session"] = True
     with open(os.devnull, "rb") as devnull_in, open(log_path, "ab") as log_out:
         proc = subprocess.Popen(
             [python_exe, worker_script, "--state-dir", str(root), "_shim", str(job_dir)],
@@ -1481,12 +2120,12 @@ def launch_job(
             stderr=subprocess.STDOUT,
             cwd=str(root),
             env=min_env,
-            start_new_session=True,
             close_fds=True,
+            **popen_kw,
         )
     start_str = read_proc_start_time(proc.pid)
     return {
-        "launcher": "posix",
+        "launcher": "windows" if (launcher == "windows" or IS_WINDOWS) else "posix",
         "unit_name": "",
         "pid": proc.pid,
         "pgid": proc.pid,
@@ -1505,7 +2144,7 @@ def _classify_posix_pgid(
     cur_boot: str,
 ) -> str:
     """Return 'ours', 'gone' (rebooted/PID-reused/dead), or 'unverified'."""
-    if expected_boot and cur_boot and expected_boot != cur_boot:
+    if _boots_differ(expected_boot, cur_boot):
         return "gone"
     if not pgid_is_alive(pgid):
         return "gone"
@@ -1538,6 +2177,39 @@ def _classify_posix_pgid(
 def stop_running_job(job_row: sqlite3.Row, *, cur_boot: str, escalate_kill: bool = False) -> bool:
     """Stop a running job and return True ONLY when confirmed gone."""
     launcher = job_row["launcher"]
+    if launcher == "windows" or IS_WINDOWS:
+        pid = job_row["pid"]
+        if not pid:
+            return True
+        pid_i = int(pid)
+        if _boots_differ(job_row["boot_id"] or "", cur_boot):
+            return True
+        if not _win_pid_is_alive(pid_i):
+            return True
+        expected_start = job_row["proc_start_time"] or ""
+        cur_start = read_proc_start_time(pid_i)
+        if expected_start and cur_start and cur_start != expected_start:
+            # PID reused by unrelated process => original job is gone!
+            return True
+        # Graceful path: drop stop.flag so shim calls TerminateJobObject and writes result.json
+        if not escalate_kill and job_row["log_path"]:
+            try:
+                (Path(job_row["log_path"]).parent / "stop.flag").write_text("stop\n", encoding="utf-8")
+            except OSError:
+                pass
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if not _win_pid_is_alive(pid_i):
+                    return True
+                time.sleep(0.1)
+        _win_terminate_pid(pid_i)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if not _win_pid_is_alive(pid_i):
+                return True
+            time.sleep(0.1)
+        return not _win_pid_is_alive(pid_i)
+
     if launcher == "systemd":
         unit = job_row["unit_name"]
         if not unit:
@@ -1609,16 +2281,23 @@ def stop_running_job(job_row: sqlite3.Row, *, cur_boot: str, escalate_kill: bool
 def ensure_dispatcher_running(root: Path) -> None:
     lock_path = root / "dispatcher.lock"
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    if not flock_exclusive(fd, blocking=False):
         os.close(fd)
         return
-    fcntl.flock(fd, fcntl.LOCK_UN)
+    funlock(fd)
     os.close(fd)
 
     worker_script = str(Path(__file__).resolve())
     disp_log = root / "dispatcher.log"
+    popen_kw: Dict[str, Any] = {}
+    if IS_WINDOWS:
+        popen_kw["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        popen_kw["start_new_session"] = True
     with open(os.devnull, "rb") as dn, open(disp_log, "ab") as lf:
         subprocess.Popen(
             [sys.executable, worker_script, "--state-dir", str(root), "_dispatch"],
@@ -1627,8 +2306,8 @@ def ensure_dispatcher_running(root: Path) -> None:
             stderr=subprocess.STDOUT,
             cwd=str(root),
             env=_c_locale_env(),
-            start_new_session=True,
             close_fds=True,
+            **popen_kw,
         )
 
 
@@ -1752,7 +2431,7 @@ def _finalize_job(
             log_event(conn, final_state, event_msg, agent_name=fresh["agent_name"], job_id=job_id)
         if fresh["launcher"] == "systemd" and fresh["unit_name"]:
             unit_to_reset = str(fresh["unit_name"])
-        elif fresh["launcher"] == "posix" and fresh["pgid"]:
+        elif fresh["launcher"] in ("posix", "windows") and fresh["pgid"]:
             posix_cleanup_row = fresh
         conn.execute("COMMIT")
     except Exception:
@@ -1779,7 +2458,7 @@ def reconcile_on_startup(conn: sqlite3.Connection, root: Path, *, cur_boot: str)
     ).fetchall()
     for row in live_rows:
         jid = row["job_id"]
-        if row["boot_id"] and cur_boot and row["boot_id"] != cur_boot:
+        if _boots_differ(row["boot_id"] or "", cur_boot):
             _finalize_job(
                 conn,
                 root,
@@ -1802,7 +2481,7 @@ def reconcile_on_startup(conn: sqlite3.Connection, root: Path, *, cur_boot: str)
                 )
                 if rc == 0 and parse_systemd_show(out).get("ActiveState") in ("active", "activating"):
                     alive = True
-            elif row["launcher"] == "posix" and row["pgid"]:
+            elif row["launcher"] in ("posix", "windows") and row["pgid"]:
                 alive = pgid_is_alive(int(row["pgid"]))
             if alive:
                 conn.execute("UPDATE jobs SET state = 'running' WHERE job_id = ? AND state = 'launching'", (jid,))
@@ -1988,7 +2667,7 @@ def _reconcile_one_live_job(
                     final_state="oom_killed",
                     exit_code=137,
                     peak_mem_bytes=max(pm, req_mem),
-                    error_detail=f"OOM-killed by cgroup at {cap_s} RAM cap",
+                    error_detail=f"OOM-killed at {cap_s} RAM cap ({'Win32 Job Object' if launcher == 'windows' else 'cgroup v2'})",
                     retry_hint=_suggest_mem_retry(pm, req_mem),
                     event_msg=(
                         f"{row['agent_name']} job {job_id[:8]} hit {cap_s} RAM cap "
@@ -2112,7 +2791,7 @@ def _reconcile_one_live_job(
                         final_state="oom_killed",
                         exit_code=137,
                         peak_mem_bytes=max(peak_mem, req_mem),
-                        error_detail=f"OOM-killed by cgroup at {cap_s} RAM cap",
+                        error_detail=f"OOM-killed at {cap_s} RAM cap ({'Win32 Job Object' if launcher == 'windows' else 'cgroup v2'})",
                         retry_hint=_suggest_mem_retry(peak_mem, req_mem),
                         event_msg=(
                             f"{row['agent_name']} job {job_id[:8]} hit {cap_s} RAM cap "
@@ -2197,8 +2876,14 @@ def dispatch_tick(
         "SELECT * FROM jobs WHERE state IN ('running', 'stopping') ORDER BY started_at ASC"
     ).fetchall()
     running_count = len(live_rows)
-    has_posix = any(r["launcher"] != "systemd" for r in live_rows)
-    pgid_table = snapshot_all_posix_pgids() if has_posix else None
+    has_non_systemd = any(r["launcher"] != "systemd" for r in live_rows)
+    if has_non_systemd:
+        if IS_WINDOWS:
+            pgid_table = _win_snapshot_process_trees([int(r["pid"]) for r in live_rows if r["pid"]])
+        else:
+            pgid_table = snapshot_all_posix_pgids()
+    else:
+        pgid_table = None
 
     # 1. Sample & Reap live jobs (each isolated in try/except against poison-pill crashes)
     for row in live_rows:
@@ -2241,7 +2926,7 @@ def dispatch_tick(
     active_rows = conn.execute("SELECT * FROM jobs WHERE state IN ('launching', 'running', 'stopping')").fetchall()
     running_dicts = [_row_to_job_dict(r) for r in active_rows]
     queued_rows = conn.execute("SELECT * FROM jobs WHERE state = 'queued' ORDER BY created_at ASC").fetchall()
-    default_launcher = "systemd" if systemd_info["available"] else "posix"
+    default_launcher = "systemd" if systemd_info["available"] else ("windows" if IS_WINDOWS else "posix")
     head_blocked_resources: Optional[Dict[str, Any]] = None
 
     for idx, qrow in enumerate(queued_rows):
@@ -2460,9 +3145,7 @@ def dispatch_tick(
 def run_dispatcher(root: Path) -> int:
     lock_path = root / "dispatcher.lock"
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    if not flock_exclusive(fd, blocking=False):
         os.close(fd)
         return 0
 
@@ -2509,10 +3192,7 @@ def run_dispatcher(root: Path) -> int:
             time.sleep(max(0.15, 1.0 - dt))
     finally:
         conn.close()
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+        funlock(fd)
         os.close(fd)
 
     # Close submit->idle-exit race: re-check active rows AFTER releasing lock
@@ -2639,8 +3319,12 @@ def action_doctor(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
         "platform": platform.platform(),
         "os": sys.platform,
         "python": platform.python_version(),
-        "launcher": "systemd" if sd["available"] else "posix",
-        "enforcement": "hard (cgroup v2)" if sd["available"] else "soft (posix watchdog)",
+        "launcher": "systemd" if sd["available"] else ("windows" if IS_WINDOWS else "posix"),
+        "enforcement": (
+            "hard (cgroup v2)"
+            if sd["available"]
+            else ("hard (win32 job object)" if IS_WINDOWS else "soft (posix watchdog)")
+        ),
         "systemd": sd,
         "cpu_logical": total_cpu,
         "cpu_physical_groups": len(cpu_groups),
@@ -2765,10 +3449,10 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 raise ValueError(f"Unsupported snapshot_ext: {ext!r}")
             snap_file = job_dir / f"snapshot{ext}"
             snap_file.write_bytes(base64.b64decode(req["snapshot_b64"]))
-            os.chmod(snap_file, 0o600)
+            _chmod_safe(snap_file, 0o600)
             snapshot_path = str(snap_file)
     except Exception as exc:
-        shutil.rmtree(job_dir, ignore_errors=True)
+        _rmtree_safe(job_dir)
         conn.close()
         return {"ok": False, "error": f"Invalid snapshot payload: {exc}"}
 
@@ -3129,8 +3813,12 @@ def build_status_snapshot(
         "host": {
             "hostname": socket.gethostname(),
             "os": sys.platform,
-            "launcher": "systemd" if sd["available"] else "posix",
-            "enforcement": "hard (cgroup v2)" if sd["available"] else "soft (posix)",
+            "launcher": "systemd" if sd["available"] else ("windows" if IS_WINDOWS else "posix"),
+            "enforcement": (
+                "hard (cgroup v2)"
+                if sd["available"]
+                else ("hard (win32 job object)" if IS_WINDOWS else "soft (posix)")
+            ),
             "cpu_total": total_cpu,
             "cpu_budget": budget["max_cpu"],
             "cpu_by_agent": cpu_by_agent,
@@ -3254,7 +3942,7 @@ def action_gc(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     removed_jobs = 0
     for r in old_rows:
         jid = r["job_id"]
-        shutil.rmtree(root / "jobs" / jid, ignore_errors=True)
+        _rmtree_safe(root / "jobs" / jid)
         conn.execute("DELETE FROM jobs WHERE job_id = ?", (jid,))
         removed_jobs += 1
     removed_slots = 0
@@ -3277,7 +3965,7 @@ def action_gc(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
             conn.execute("ROLLBACK")
             raise
         for sp in paths_to_remove:
-            shutil.rmtree(sp, ignore_errors=True)
+            _rmtree_safe(sp)
     conn.close()
     return {"ok": True, "removed_jobs": removed_jobs, "removed_slots": removed_slots}
 

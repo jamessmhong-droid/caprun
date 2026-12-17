@@ -27,7 +27,7 @@ class TestPosixLocalIntegration(unittest.TestCase):
     def test_queue_concurrency_ownership_and_invalid_job_ids(self) -> None:
         if (os.cpu_count() or 1) < 2:
             self.skipTest("Need >=2 CPUs to test 2-slot concurrency")
-        with tempfile.TemporaryDirectory(prefix="caprun-test-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="caprun-test-", ignore_cleanup_errors=True) as tmp:
             root = Path(tmp) / "state"
             work = Path(tmp) / "work"
             work.mkdir()
@@ -130,7 +130,7 @@ class TestPosixLocalIntegration(unittest.TestCase):
             self.assertIn("j3-done", "\n".join(w3["tail"]))
 
     def test_startup_reconcile_frees_orphan_slots_and_sweeps_secrets(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="caprun-rec-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="caprun-rec-", ignore_cleanup_errors=True) as tmp:
             root = Path(tmp) / "state"
             conn = worker.open_db(root)
             # Simulate crash leaving a busy slot for a non-live job + stale secret file
@@ -151,7 +151,7 @@ class TestPosixLocalIntegration(unittest.TestCase):
             self.assertFalse(stale_sec.exists())
 
     def test_secret_not_in_setup_not_in_wal_and_artifacts_harvested_on_failure(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="caprun-sec-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="caprun-sec-", ignore_cleanup_errors=True) as tmp:
             root = Path(tmp) / "state"
             work = Path(tmp) / "work"
             work.mkdir()
@@ -210,7 +210,7 @@ class TestPosixLocalIntegration(unittest.TestCase):
                 self.assertEqual(f.read().decode("utf-8"), "partial-report-ok")
 
     def test_auto_detach_exits_75_and_large_logs_drain_completely(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="caprun-cli-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="caprun-cli-", ignore_cleanup_errors=True) as tmp:
             state_dir = str(Path(tmp) / "state")
             # Auto-detach after --wait 0.4 must exit 75 (EX_TEMPFAIL), NOT 0!
             rc = cli.main(
@@ -248,12 +248,12 @@ class TestPosixLocalIntegration(unittest.TestCase):
             self.assertIn("END_MARKER", out_txt)
 
     def test_sigterm_exit_zero_not_succeeded_and_stopping_reason_mapping(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="caprun-term-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="caprun-term-", ignore_cleanup_errors=True) as tmp:
             root = Path(tmp) / "state"
             work = Path(tmp) / "work"
             work.mkdir()
 
-            # 1. A job that catches SIGTERM and exits 0 MUST NOT be marked succeeded!
+            # 1. A job that catches SIGTERM (POSIX) or gets stop.flag (Windows) MUST NOT be marked succeeded!
             script = (
                 "import signal, sys, time; "
                 "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0)); "
@@ -282,17 +282,21 @@ class TestPosixLocalIntegration(unittest.TestCase):
                     and "ready" in (root / "jobs" / jid / "job.log").read_text(encoding="utf-8")
                 )
             )
-            # Send SIGTERM directly to the shim process (simulating external SIGTERM)
             conn = worker.open_db(root)
             row = conn.execute("SELECT pid, pgid FROM jobs WHERE job_id = ?", (jid,)).fetchone()
             conn.close()
             self.assertIsNotNone(row["pid"])
-            import signal as _sig
-            os.kill(int(row["pid"]), _sig.SIGTERM)
+            if sys.platform == "win32":
+                (root / "jobs" / jid / "stop.flag").write_text("stop\n", encoding="utf-8")
+            else:
+                import signal as _sig
+                os.kill(int(row["pid"]), _sig.SIGTERM)
 
             w = worker.handle_rpc("wait", {"job_id": jid, "timeout_s": 10.0}, root)
             self.assertEqual(w["state"], "failed")
-            self.assertEqual(w["exit_code"], 143)
+            self.assertNotEqual(w["exit_code"], 0)
+            if sys.platform != "win32":
+                self.assertEqual(w["exit_code"], 143)
 
             # 2. Stopping finalization maps cancel_requester back to watchdog/timeout terminal states!
             conn = worker.open_db(root)
@@ -332,7 +336,7 @@ class TestPosixLocalIntegration(unittest.TestCase):
             conn.close()
 
     def test_empty_cwd_uses_isolated_job_scratch_dir(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="caprun-scratch-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="caprun-scratch-", ignore_cleanup_errors=True) as tmp:
             root = Path(tmp) / "state"
             res = worker.handle_rpc(
                 "submit",
@@ -353,6 +357,50 @@ class TestPosixLocalIntegration(unittest.TestCase):
             self.assertEqual(res["state"], "succeeded")
             expected_dir = os.path.realpath(str(root / "jobs" / res["job_id"] / "work"))
             self.assertIn(f"PWD={expected_dir}", "\n".join(res["tail"]))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only Win32 Job Object hard OOM test")
+    def test_windows_job_object_hard_oom_containment(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="caprun-winoom-", ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp) / "state"
+            work = Path(tmp) / "work"
+            work.mkdir()
+
+            good = worker.handle_rpc(
+                "submit",
+                {
+                    "command": [sys.executable, "-c", "import time; x=bytearray(16*1024*1024); time.sleep(2.0); print('WIN_GOOD_OK')"],
+                    "cwd": str(work),
+                    "cpu": 1,
+                    "mem": "128M",
+                    "wait_s": 0,
+                    "agent_name": "claude",
+                    "agent_id": "claude-1",
+                    "owner_key": "sess:win1",
+                },
+                root,
+            )
+            bad = worker.handle_rpc(
+                "submit",
+                {
+                    "command": [sys.executable, "-c", "import time; time.sleep(0.3); x=bytearray(150*1024*1024); x[:]=b'a'*len(x)"],
+                    "cwd": str(work),
+                    "cpu": 1,
+                    "mem": "64M",
+                    "wait_s": 0,
+                    "agent_name": "codex",
+                    "agent_id": "codex-1",
+                    "owner_key": "sess:win2",
+                },
+                root,
+            )
+            self.assertTrue(good["ok"] and bad["ok"])
+            wb = worker.handle_rpc("wait", {"job_id": bad["job_id"], "timeout_s": 15.0}, root)
+            wg = worker.handle_rpc("wait", {"job_id": good["job_id"], "timeout_s": 15.0}, root)
+            self.assertEqual(wb["state"], "oom_killed", wb)
+            self.assertEqual(wb["exit_code"], 137)
+            self.assertIn("--mem", wb["retry_hint"])
+            self.assertEqual(wg["state"], "succeeded", wg)
+            self.assertIn("WIN_GOOD_OK", "\n".join(wg["tail"]))
 
 
 if __name__ == "__main__":

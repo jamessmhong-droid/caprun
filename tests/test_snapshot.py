@@ -15,7 +15,7 @@ from caprun.worker import populate_warm_slot_unlocked
 
 def _git(repo: Path, *args: str) -> None:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_AUTHOR_NAME"] = "tester"
     env["GIT_AUTHOR_EMAIL"] = "tester@example.com"
@@ -38,7 +38,7 @@ class TestSnapshotAndSlots(unittest.TestCase):
         return repo
 
     def test_snapshot_respects_info_exclude_preserves_tracked_env_example_and_warm_cache(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             repo = self._init_repo(Path(tmp))
             # Local-only exclude in .git/info/exclude MUST be respected!
             info_ex = repo / ".git" / "info" / "exclude"
@@ -99,7 +99,7 @@ class TestSnapshotAndSlots(unittest.TestCase):
             self.assertEqual((slot / "keep.txt").stat().st_mtime_ns, keep_mtime_before)
 
     def test_nested_gitlink_large_untracked_and_submodules_fail_loudly(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             repo = self._init_repo(Path(tmp))
             big = repo / "huge.bin"
             big.write_bytes(b"x" * (1200 * 1024))
@@ -120,7 +120,7 @@ class TestSnapshotAndSlots(unittest.TestCase):
             self.assertIn("gitlink", str(ctx_gl.exception).lower())
 
     def test_missing_shared_target_fails_loudly(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             repo = self._init_repo(Path(tmp))
             snap = build_snapshot(repo)
             bundle = Path(tmp) / "s.bundle"
@@ -134,6 +134,20 @@ class TestSnapshotAndSlots(unittest.TestCase):
                     shared_links={"data": {"path": "data", "target_path": str(Path(tmp) / "does-not-exist"), "mode": "ro"}},
                 )
             self.assertIn("does not exist", str(ctx.exception))
+
+            # Valid shared directory link works on both POSIX (symlink) and Windows (junction/symlink)
+            shared_src = Path(tmp) / "shared_data"
+            shared_src.mkdir()
+            (shared_src / "sample.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            bundle2 = Path(tmp) / "s2.bundle"
+            bundle2.write_bytes(snap.bundle_bytes or b"")
+            populate_warm_slot_unlocked(
+                slot,
+                snapshot_path=str(bundle2),
+                clean_slot=False,
+                shared_links={"data": {"path": "data", "target_path": str(shared_src), "mode": "ro"}},
+            )
+            self.assertEqual((slot / "data" / "sample.csv").read_text(encoding="utf-8"), "a,b\n1,2\n")
 
 
 if __name__ == "__main__":

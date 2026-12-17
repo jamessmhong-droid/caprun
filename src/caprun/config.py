@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+IS_WINDOWS = sys.platform == "win32"
 
 
 class ConfigError(RuntimeError):
@@ -27,15 +30,15 @@ def load_toml_file(path: Path) -> Dict[str, Any]:
 
 
 def find_project_config(start_dir: Path) -> Tuple[Optional[Path], Dict[str, Any]]:
-    """Search upward for caprun.toml, stopping at the git root or user home (owner-checked)."""
+    """Search upward for caprun.toml, stopping at the git root or user home (owner-checked on POSIX)."""
     cur = start_dir.resolve()
     home = Path.home().resolve()
-    my_uid = os.getuid()
+    my_uid = None if IS_WINDOWS else os.getuid()
     for candidate_dir in [cur] + list(cur.parents):
         cfg = candidate_dir / "caprun.toml"
         if cfg.is_file():
             try:
-                if cfg.stat().st_uid == my_uid:
+                if my_uid is None or cfg.stat().st_uid == my_uid:
                     return (cfg, load_toml_file(cfg))
             except OSError:
                 pass
@@ -46,8 +49,15 @@ def find_project_config(start_dir: Path) -> Tuple[Optional[Path], Dict[str, Any]
 
 def load_user_config() -> Dict[str, Any]:
     xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
-    cfg = base / "caprun" / "config.toml"
+    if xdg:
+        cfg = Path(xdg).expanduser() / "caprun" / "config.toml"
+        if cfg.is_file():
+            return load_toml_file(cfg)
+    if IS_WINDOWS and os.environ.get("APPDATA"):
+        win_cfg = Path(os.environ["APPDATA"]) / "caprun" / "config.toml"
+        if win_cfg.is_file():
+            return load_toml_file(win_cfg)
+    cfg = Path.home() / ".config" / "caprun" / "config.toml"
     if cfg.is_file():
         return load_toml_file(cfg)
     return {}

@@ -51,8 +51,9 @@ Systems measurements of autonomous coding agents (e.g., *AgentCgroup*, 2026) sho
 | Target OS | Launcher | Enforcement | Survives SSH Drop | CPU Pinning | Hard RAM Cap |
 |---|---|---|---|---|---|
 | Linux (user systemd + cgroup v2 + linger) | `systemd` | **Hard (kernel cgroup v2)** | Yes | Yes (`sched_setaffinity` + env) | Yes (`MemoryMax` + `MemorySwapMax=0`) |
+| Windows 10/11 (native, no admin required) | `windows` | **Hard (Win32 Job Object)** | Local session (SSH client to Linux supported) | Yes (`JOB_OBJECT_LIMIT_AFFINITY` + env) | Yes (`JOB_OBJECT_LIMIT_JOB_MEMORY` + kill-on-close tree cleanup) |
 | macOS / non-systemd Linux | `posix` | **Soft (queue + RSS watchdog)** | Local session only | Worker env vars | Soft RSS watchdog (3-tick; no kernel cgroup) |
-| NVIDIA GPU (Linux) | Same as host launcher | **Live free VRAM gate + watchdog** | Depends on host launcher | — | Per-GPU VRAM watchdog stops only the offending job |
+| NVIDIA GPU (Linux / Windows) | Same as host launcher | **Live free VRAM gate + watchdog** | Depends on host launcher | — | Per-GPU VRAM watchdog stops only the offending job |
 
 ---
 
@@ -77,7 +78,7 @@ caprun doctor --target ssh://my-linux-box
 Jobs run inside an isolated **snapshot copy** of your repository (they do not mutate your working tree). Write files to `$CAPRUN_ARTIFACTS` or pass `--artifacts` to pull outputs back afterward.
 
 ```bash
-# Local laptop queue (prevents parallel agents from melting your MacBook)
+# Local laptop queue (macOS, Windows, or Linux — stops parallel agents from melting your machine)
 caprun run --cpu 4 --mem 8G -- pytest -q
 
 # Offload heavy backtest to a Linux workstation with zero remote setup

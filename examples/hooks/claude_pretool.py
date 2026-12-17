@@ -96,6 +96,14 @@ def _tokenize_segment(raw_seg: str):
         return []
 
 
+def _base_exe(tok: str) -> str:
+    b = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for ext in (".exe", ".cmd", ".bat"):
+        if b.endswith(ext):
+            return b[: -len(ext)]
+    return b
+
+
 def _strip_wrappers(tokens):
     i = 0
     n = len(tokens)
@@ -106,7 +114,7 @@ def _strip_wrappers(tokens):
             has_leading_assign = True
             i += 1
             continue
-        base = os.path.basename(t)
+        base = _base_exe(t)
         if base in ("env", "time", "nohup", "nice"):
             i += 1
             continue
@@ -124,7 +132,7 @@ def _strip_wrappers(tokens):
 def _unwrap_runner(argv):
     if not argv:
         return argv
-    b0 = os.path.basename(argv[0])
+    b0 = _base_exe(argv[0])
     if b0 == "uv" and len(argv) >= 3 and argv[1] == "run":
         i = 2
         while i < len(argv) and argv[i].startswith("-"):
@@ -148,7 +156,7 @@ def _classify_segment(tokens):
     argv, has_assign = _strip_wrappers(tokens)
     if not argv:
         return (None, False)
-    if os.path.basename(argv[0]) == "caprun":
+    if _base_exe(argv[0]) == "caprun":
         return (None, False)
     if any(t in INFO_FLAGS for t in argv[1:]):
         return (None, False)
@@ -156,7 +164,7 @@ def _classify_segment(tokens):
     inner = _unwrap_runner(argv)
     if not inner:
         return (None, False)
-    exe = os.path.basename(inner[0]).lower()
+    exe = _base_exe(inner[0])
     rest = inner[1:]
 
     if exe in ("pytest", "vitest", "jest", "tox", "nox"):

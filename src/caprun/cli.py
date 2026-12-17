@@ -36,7 +36,17 @@ from .config import (
 from .identity import detect_agent_identity
 from .snapshot import SnapshotError, build_snapshot
 from .transport import TargetTransport, TransportError
-from .worker import TERMINAL_STATES, format_bytes, parse_bytes, parse_duration, state_root
+from .worker import (
+    TERMINAL_STATES,
+    _fchmod_safe,
+    _replace_retry,
+    flock_exclusive,
+    format_bytes,
+    funlock,
+    parse_bytes,
+    parse_duration,
+    state_root,
+)
 
 EX_USAGE = 2
 EX_UNAVAILABLE = 69
@@ -76,12 +86,12 @@ def record_job_target(job_id: str, alias: str, uri: str) -> None:
         idx_dir = _local_index_dir()
         idx_path = idx_dir / "job_index.json"
         lock_path = idx_dir / "job_index.lock"
-        import fcntl
         import tempfile
 
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = flock_exclusive(fd, blocking=True)
             data: Dict[str, Dict[str, Any]] = {}
             if idx_path.is_file():
                 try:
@@ -95,21 +105,19 @@ def record_job_target(job_id: str, alias: str, uri: str) -> None:
                 data = dict(keep)
             tfd, tmp_name = tempfile.mkstemp(dir=str(idx_dir), prefix=".job_index.", suffix=".tmp")
             try:
-                os.fchmod(tfd, 0o600)
+                _fchmod_safe(tfd, 0o600)
                 with os.fdopen(tfd, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=True)
                     f.flush()
-                os.replace(tmp_name, str(idx_path))
+                _replace_retry(tmp_name, str(idx_path))
             except Exception:
                 try:
                     os.unlink(tmp_name)
                 except OSError:
                     pass
         finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            if locked:
+                funlock(fd)
             os.close(fd)
     except (OSError, ValueError, TypeError):
         pass
