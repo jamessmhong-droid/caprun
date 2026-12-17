@@ -1,0 +1,622 @@
+"""Command-line interface for caprun."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import os
+import sys
+import tarfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+from . import __version__
+from .config import (
+    SAMPLE_CONFIG_TOML,
+    load_effective_config,
+    resolve_env_passthrough,
+    resolve_shared_links,
+    resolve_target,
+)
+from .identity import detect_agent_identity
+from .snapshot import SnapshotError, build_snapshot
+from .transport import TargetTransport, TransportError
+from .worker import TERMINAL_STATES, format_bytes
+
+
+def _print_json(data: Any) -> None:
+    sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    sys.stdout.flush()
+
+
+def _print_job_summary(res: Dict[str, Any]) -> None:
+    jid = res.get("job_id", "?")
+    state = res.get("state", "?")
+    ec = res.get("exit_code")
+    dur = res.get("duration_s")
+    peak = format_bytes(res.get("peak_mem_bytes"))
+    dur_s = f"{dur:.1f}s" if isinstance(dur, (int, float)) else "-"
+    hdr = f"[caprun] job={jid} state={state} exit={ec if ec is not None else '-'} dur={dur_s} peak_ram={peak}"
+    if res.get("slot_id") is not None:
+        hdr += f" slot={res['slot_id']}"
+    if res.get("assigned_gpus"):
+        hdr += f" gpu={res['assigned_gpus']}"
+    print(hdr)
+    if res.get("wait_reason"):
+        print(f"  wait: {res['wait_reason']}")
+    if res.get("error_detail"):
+        print(f"  error: {res['error_detail']}")
+    if res.get("retry_hint"):
+        print(f"  hint: {res['retry_hint']}")
+    tail = res.get("tail") or []
+    if tail:
+        print("  --- tail ---")
+        for line in tail[-20:]:
+            print(f"  {line}")
+    if res.get("detached"):
+        print(f"  (detached) follow: caprun logs -f {jid} | wait: caprun wait {jid}")
+
+
+def _render_status_table(snap: Dict[str, Any], target_label: str) -> str:
+    host = snap.get("host") or {}
+    lines: List[str] = []
+    tot_ram = format_bytes(host.get("ram_total_bytes"))
+    av_ram = format_bytes(host.get("ram_available_bytes"))
+    ext_ram = format_bytes(host.get("ram_external_bytes"))
+    cpu_used = sum((host.get("cpu_by_agent") or {}).values())
+    lines.append(
+        f"caprun target={target_label} ({host.get('hostname', '?')}) "
+        f"[{host.get('enforcement', '?')}]"
+    )
+    lines.append(
+        f"  CPU: {cpu_used}/{host.get('cpu_budget', '?')}c (host {host.get('cpu_total', '?')}c, load {host.get('loadavg')})  "
+        f"RAM: {av_ram} avail / {tot_ram} total (external {ext_ram})"
+    )
+    for g in host.get("gpus") or []:
+        lines.append(
+            f"  GPU {g['index']} ({g['name']}): "
+            f"{format_bytes(g['used_bytes'])}/{format_bytes(g['total_bytes'])} used, "
+            f"{format_bytes(g['free_bytes'])} free (external {format_bytes(g.get('external_bytes', 0))})"
+        )
+
+    running = snap.get("running") or []
+    queued = snap.get("queued") or []
+    recent = snap.get("recent") or []
+
+    lines.append(f"\nRUNNING ({len(running)}):")
+    if not running:
+        lines.append("  (none)")
+    for j in running:
+        elapsed = max(0.0, time.time() - float(j.get("started_at") or j.get("created_at") or time.time()))
+        gpu_s = f" gpu={j['assigned_gpus']}" if j.get("assigned_gpus") else ""
+        lines.append(
+            f"  {j['job_id'][:8]} [{j['agent_name']}] {elapsed:5.0f}s "
+            f"{j['req_cpu']}c {format_bytes(j.get('cur_mem_bytes'))}/{format_bytes(j.get('req_mem_bytes'))}{gpu_s}  "
+            f"{j['command_display'][:65]}"
+        )
+
+    lines.append(f"\nQUEUED ({len(queued)}):")
+    if not queued:
+        lines.append("  (none)")
+    for j in queued:
+        lines.append(
+            f"  {j['job_id'][:8]} [{j['agent_name']}] {j['req_cpu']}c/{format_bytes(j.get('req_mem_bytes'))}  "
+            f"{j['command_display'][:45]}  -- {j.get('wait_reason') or 'queued'}"
+        )
+
+    if recent:
+        lines.append(f"\nRECENT ({min(8, len(recent))}):")
+        for j in recent[:8]:
+            dur = (
+                f"{(j['finished_at'] - j['started_at']):.1f}s"
+                if j.get("started_at") and j.get("finished_at")
+                else "-"
+            )
+            lines.append(
+                f"  {j['job_id'][:8]} [{j['agent_name']}] {j['state']:10s} exit={str(j.get('exit_code')):3s} "
+                f"dur={dur:>6s} peak={format_bytes(j.get('peak_mem_bytes')):>6s}  {j['command_display'][:50]}"
+            )
+    return "\n".join(lines)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cwd = Path.cwd()
+    proj_path, cfg = load_effective_config(cwd)
+    target_alias, target_uri = resolve_target(args.target, cfg)
+
+    command = list(args.command or [])
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        sys.stderr.write("caprun run requires a command after --\n")
+        return 2
+
+    # Merge preset defaults with explicit CLI flags
+    presets = cfg.get("preset") or cfg.get("presets") or {}
+    preset_cfg = presets.get(args.preset, {}) if args.preset and isinstance(presets, dict) else {}
+    if args.preset and not preset_cfg:
+        sys.stderr.write(f"Warning: preset '{args.preset}' not found in caprun.toml\n")
+
+    cpu = args.cpu if args.cpu is not None else preset_cfg.get("cpu", 1)
+    mem = args.mem if args.mem is not None else preset_cfg.get("mem", "4G")
+    gpu = args.gpu if args.gpu is not None else preset_cfg.get("gpu", 0)
+    gpu_mem = args.gpu_mem if args.gpu_mem is not None else preset_cfg.get("gpu_mem", 0)
+    timeout = args.timeout if args.timeout is not None else preset_cfg.get("timeout", "1h")
+    locks = list(preset_cfg.get("locks") or []) + list(args.lock or [])
+    artifacts_globs = list(preset_cfg.get("artifacts") or []) + list(args.artifacts or [])
+
+    env_cfg = cfg.get("env") or {}
+    setup_cmd = args.setup if args.setup is not None else str(env_cfg.get("setup") or "")
+    verify_import = str(env_cfg.get("verify_import") or "")
+    env_secrets = resolve_env_passthrough(cfg, extra_names=args.env_pass)
+    shared_links = resolve_shared_links(cfg, target_alias, target_uri)
+
+    snap_cfg = cfg.get("snapshot") or {}
+    include_paths = list(snap_cfg.get("include") or [])
+    max_untracked_mb = int(snap_cfg.get("max_untracked_mb", 50))
+
+    use_slot = not args.no_snapshot
+    snap_b64 = ""
+    snap_ext = ""
+    project_id = ""
+    subdir = ""
+    git_branch = ""
+    git_commit = ""
+    exec_cwd_fallback = str(cwd)
+
+    if use_slot:
+        try:
+            snap = build_snapshot(
+                cwd,
+                include_paths=include_paths,
+                max_untracked_mb=max_untracked_mb,
+                allow_non_git=(target_uri == "local"),
+            )
+        except SnapshotError as exc:
+            sys.stderr.write(f"[caprun] snapshot error: {exc}\n")
+            return 2
+        if snap.warning:
+            sys.stderr.write(f"[caprun] warning: {snap.warning}\n")
+        if snap.is_git and snap.bundle_bytes is not None:
+            snap_b64 = base64.b64encode(snap.bundle_bytes).decode("ascii")
+            snap_ext = ".bundle"
+            project_id = snap.project_id
+            subdir = snap.subdir
+            git_branch = snap.git_branch
+            git_commit = snap.git_commit
+        else:
+            use_slot = False
+            exec_cwd_fallback = str(cwd)
+
+    ident = detect_agent_identity(explicit_agent=args.agent)
+    wait_s = 0.0 if args.detach else float(args.wait)
+
+    payload: Dict[str, Any] = {
+        "command": command,
+        "cwd": exec_cwd_fallback,
+        "subdir": subdir,
+        "project_id": project_id,
+        "git_branch": git_branch,
+        "git_commit": git_commit,
+        "use_slot": use_slot,
+        "clean_slot": bool(args.clean),
+        "snapshot_b64": snap_b64,
+        "snapshot_ext": snap_ext,
+        "shared_links": shared_links,
+        "locks": locks,
+        "setup_cmd": setup_cmd,
+        "verify_import": verify_import,
+        "artifacts_globs": artifacts_globs,
+        "env_secrets": env_secrets,
+        "cpu": int(cpu),
+        "mem": mem,
+        "gpu": int(gpu),
+        "gpu_mem": gpu_mem,
+        "gpu_indices": [int(x) for x in (args.gpu_index or [])],
+        "timeout": timeout,
+        "preset": args.preset or "",
+        "wait_s": wait_s,
+        **ident,
+    }
+
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    try:
+        res = tr.call("submit", payload, timeout=max(60.0, wait_s + 30.0))
+    except TransportError as exc:
+        sys.stderr.write(f"[caprun] transport error: {exc}\n")
+        return 1
+
+    if args.json:
+        _print_json(res)
+    else:
+        if not res.get("ok"):
+            sys.stderr.write(f"[caprun] error: {res.get('error')}\n")
+            return 1
+        _print_job_summary(res)
+
+    if not res.get("ok"):
+        return 1
+    if res.get("detached"):
+        return 0
+    ec = res.get("exit_code")
+    return int(ec) if isinstance(ec, int) else (0 if res.get("state") == "succeeded" else 1)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    _, cfg = load_effective_config(Path.cwd())
+    target_alias, target_uri = resolve_target(args.target, cfg)
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    if args.watch:
+        try:
+            for snap in tr.stream_status(interval_s=args.interval, limit=args.limit):
+                if args.json:
+                    sys.stdout.write(json.dumps(snap, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                else:
+                    sys.stdout.write("\x1b[2J\x1b[H")
+                    sys.stdout.write(_render_status_table(snap, target_alias) + "\n")
+                    sys.stdout.flush()
+        except KeyboardInterrupt:
+            return 0
+        return 0
+
+    res = tr.call("status", {"limit": args.limit, "ensure_dispatch": True}, timeout=20.0)
+    if args.json:
+        _print_json(res)
+    else:
+        print(_render_status_table(res, target_alias))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    _, cfg = load_effective_config(Path.cwd())
+    _, target_uri = resolve_target(args.target, cfg)
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    res = tr.call(
+        "wait",
+        {"job_id": args.job_id, "timeout_s": float(args.timeout)},
+        timeout=float(args.timeout) + 30.0,
+    )
+    if args.json:
+        _print_json(res)
+    elif res.get("ok"):
+        _print_job_summary(res)
+    else:
+        sys.stderr.write(f"[caprun] error: {res.get('error')}\n")
+    if not res.get("ok"):
+        return 1
+    if not res.get("completed"):
+        return 0
+    ec = res.get("exit_code")
+    return int(ec) if isinstance(ec, int) else (0 if res.get("state") == "succeeded" else 1)
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    _, cfg = load_effective_config(Path.cwd())
+    _, target_uri = resolve_target(args.target, cfg)
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    offset = 0
+    first = True
+    try:
+        while True:
+            payload: Dict[str, Any] = {"job_id": args.job_id, "offset": offset}
+            if first and args.tail is not None:
+                payload["tail"] = args.tail
+            res = tr.call("logs", payload, timeout=20.0)
+            if not res.get("ok"):
+                sys.stderr.write(f"[caprun] error: {res.get('error')}\n")
+                return 1
+            chunk = res.get("chunk") or ""
+            if chunk:
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+            offset = int(res.get("next_offset", offset))
+            first = False
+            if not args.follow or res.get("state") in TERMINAL_STATES:
+                break
+            time.sleep(0.6)
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    _, cfg = load_effective_config(Path.cwd())
+    _, target_uri = resolve_target(args.target, cfg)
+    ident = detect_agent_identity(explicit_agent=args.agent)
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    res = tr.call(
+        "cancel",
+        {
+            "job_id": args.job_id,
+            "owner_key": ident["owner_key"],
+            "agent_name": ident["agent_name"],
+            "force": bool(args.force),
+        },
+        timeout=20.0,
+    )
+    if args.json:
+        _print_json(res)
+    elif res.get("ok"):
+        print(f"[caprun] canceled {res.get('job_id')} (state={res.get('state')})")
+    else:
+        sys.stderr.write(f"[caprun] error: {res.get('error')}\n")
+    return 0 if res.get("ok") else 1
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    _, cfg = load_effective_config(Path.cwd())
+    _, target_uri = resolve_target(args.target, cfg)
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    res = tr.call("tar_artifacts", {"job_id": args.job_id}, timeout=60.0)
+    if not res.get("ok"):
+        sys.stderr.write(f"[caprun] error: {res.get('error')}\n")
+        return 1
+    files = res.get("files") or []
+    if not files:
+        print(f"[caprun] job {res.get('job_id')} has no artifacts.")
+        return 0
+    out_dir = Path(args.out).expanduser() if args.out else (Path.home() / ".local" / "share" / "caprun" / "pulled" / res["job_id"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_tar = base64.b64decode(res["tar_b64"])
+    with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            dest = (out_dir / member.name).resolve()
+            if not str(dest).startswith(str(out_dir.resolve())):
+                continue
+            tf.extract(member, path=str(out_dir))
+    print(f"[caprun] pulled {len(files)} file(s) into {out_dir}")
+    for f in files[:20]:
+        print(f"  {f}")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    _, cfg = load_effective_config(Path.cwd())
+    target_alias, target_uri = resolve_target(args.target, cfg)
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    res = tr.call("doctor", {}, timeout=20.0)
+    if args.json:
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    print(f"caprun doctor — target={target_alias} ({target_uri})")
+    print(f"  host:        {res.get('hostname')} ({res.get('platform')})")
+    print(f"  python:      {res.get('python')}")
+    print(f"  launcher:    {res.get('launcher')} [{res.get('enforcement')}]")
+    sd = res.get("systemd") or {}
+    if res.get("os") == "linux":
+        print(f"  systemd:     available={sd.get('available')} controllers={sd.get('controllers')} linger={sd.get('linger')}")
+    print(
+        f"  CPU:         {res.get('cpu_logical')} logical ({res.get('cpu_physical_groups')} physical groups) "
+        f"| budget={res.get('budget', {}).get('max_cpu')}"
+    )
+    print(
+        f"  RAM:         {format_bytes(res.get('ram_available_bytes'))} avail / "
+        f"{format_bytes(res.get('ram_total_bytes'))} total "
+        f"| budget={format_bytes(res.get('budget', {}).get('max_mem_bytes'))}"
+    )
+    gpus = res.get("gpus") or []
+    if gpus:
+        for g in gpus:
+            print(
+                f"  GPU {g['index']}:       {g['name']} — "
+                f"{format_bytes(g['free_bytes'])} free / {format_bytes(g['total_bytes'])} total"
+            )
+    else:
+        print("  GPU:         none detected")
+    print(f"  tools:       git={res.get('git_available')} uv={res.get('uv_available')}")
+    for w in res.get("warnings") or []:
+        print(f"  [warning]    {w}")
+    return 0
+
+
+def cmd_budget(args: argparse.Namespace) -> int:
+    _, cfg = load_effective_config(Path.cwd())
+    _, target_uri = resolve_target(args.target, cfg)
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    res = tr.call(
+        "set_budget",
+        {
+            "max_cpu": args.max_cpu,
+            "max_mem": args.max_mem,
+            "ram_reserve": args.ram_reserve,
+            "max_slots": args.max_slots,
+        },
+        timeout=15.0,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        b = res.get("budget") or {}
+        print(
+            f"[caprun] budget updated: max_cpu={b.get('max_cpu')} "
+            f"max_mem={format_bytes(b.get('max_mem_bytes'))} "
+            f"reserve={format_bytes(b.get('ram_reserve_bytes'))} "
+            f"max_slots={b.get('max_slots_per_project')}"
+        )
+    return 0 if res.get("ok") else 1
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    dest = Path.cwd() / "caprun.toml"
+    if dest.exists() and not args.force:
+        sys.stderr.write(f"{dest} already exists (use --force to overwrite).\n")
+        return 1
+    dest.write_text(SAMPLE_CONFIG_TOML, encoding="utf-8")
+    print(f"[caprun] created {dest}")
+    return 0
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    from .ui_server import run_ui_server
+
+    _, cfg = load_effective_config(Path.cwd())
+    raw_targets = args.target or []
+    resolved: List[tuple[str, str]] = []
+    if not raw_targets:
+        alias, uri = resolve_target(None, cfg)
+        resolved.append((alias, uri))
+        # Also include configured named targets if present
+        targets_map = cfg.get("targets") or cfg.get("target") or {}
+        if isinstance(targets_map, dict):
+            for name in targets_map:
+                a2, u2 = resolve_target(name, cfg)
+                if all(u != u2 for _, u in resolved):
+                    resolved.append((a2, u2))
+    else:
+        for t in raw_targets:
+            resolved.append(resolve_target(t, cfg))
+
+    return run_ui_server(
+        targets=resolved,
+        port=args.port,
+        state_dir=args.state_dir,
+        open_browser=(not args.no_open),
+    )
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from .mcp_server import run_mcp_stdio
+
+    _, cfg = load_effective_config(Path.cwd())
+    _, default_uri = resolve_target(args.target, cfg)
+    return run_mcp_stdio(default_target_uri=default_uri, state_dir=args.state_dir)
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    from .hooks import HOOK_SCRIPT, AGENTS_SNIPPET
+
+    if args.hook_action == "snippet":
+        print(AGENTS_SNIPPET)
+        return 0
+    if args.hook_action == "script":
+        print(HOOK_SCRIPT)
+        return 0
+    return 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="caprun",
+        description="Resource-capped job queue, warm slot runner, and live visibility board for parallel coding agents.",
+    )
+    p.add_argument("--version", action="version", version=f"caprun {__version__}")
+    p.add_argument("--state-dir", default=None, help="Override target state directory")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    # run
+    pr = sub.add_parser("run", help="Submit a resource-capped job to local or SSH target")
+    pr.add_argument("-t", "--target", default=None, help="Target alias, 'local', or 'ssh://<host>'")
+    pr.add_argument("-p", "--preset", default=None, help="Preset name from caprun.toml")
+    pr.add_argument("--cpu", type=int, default=None, help="CPU cores requested (and capped)")
+    pr.add_argument("--mem", default=None, help="RAM requested/capped (e.g. 8G, 32G, 512M)")
+    pr.add_argument("--gpu", type=int, default=None, help="Number of GPUs requested")
+    pr.add_argument("--gpu-mem", default=None, help="GPU VRAM requested/watched (e.g. 12G)")
+    pr.add_argument("--gpu-index", action="append", default=None, help="Restrict to specific GPU index (repeatable)")
+    pr.add_argument("--timeout", default=None, help="Job timeout (e.g. 15m, 2h)")
+    pr.add_argument("--agent", default=None, help="Override detected agent name")
+    pr.add_argument("--lock", action="append", default=None, help="Acquire named exclusive lock (e.g. port:8000)")
+    pr.add_argument("--artifacts", action="append", default=None, help="Glob pattern(s) to harvest outside slot")
+    pr.add_argument("--env-pass", action="append", default=None, help="Env var name(s) to pass via stdin")
+    pr.add_argument("--setup", default=None, help="Setup command to run in slot before command")
+    pr.add_argument("--wait", type=float, default=25.0, help="Seconds to wait before detaching (default 25s)")
+    pr.add_argument("--detach", action="store_true", help="Return immediately with job_id")
+    pr.add_argument("--clean", action="store_true", help="Run git clean -fdx in slot (clears warm caches)")
+    pr.add_argument("--no-snapshot", action="store_true", help="Run in-place without git snapshot/slot")
+    pr.add_argument("--json", action="store_true", help="Output structured JSON")
+    pr.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (put after --)")
+    pr.set_defaults(func=cmd_run)
+
+    # status
+    ps = sub.add_parser("status", help="Show live resource usage, running/queued/recent jobs")
+    ps.add_argument("-t", "--target", default=None)
+    ps.add_argument("-w", "--watch", action="store_true", help="Stream live 1Hz updates")
+    ps.add_argument("--interval", type=float, default=1.0)
+    ps.add_argument("--limit", type=int, default=20)
+    ps.add_argument("--json", action="store_true")
+    ps.set_defaults(func=cmd_status)
+
+    # wait
+    pw = sub.add_parser("wait", help="Wait for a detached job to complete")
+    pw.add_argument("job_id")
+    pw.add_argument("-t", "--target", default=None)
+    pw.add_argument("--timeout", type=float, default=600.0)
+    pw.add_argument("--json", action="store_true")
+    pw.set_defaults(func=cmd_wait)
+
+    # logs
+    pl = sub.add_parser("logs", help="Read or stream job logs")
+    pl.add_argument("job_id")
+    pl.add_argument("-t", "--target", default=None)
+    pl.add_argument("-f", "--follow", action="store_true")
+    pl.add_argument("--tail", type=int, default=None)
+    pl.set_defaults(func=cmd_logs)
+
+    # cancel
+    pc = sub.add_parser("cancel", help="Cancel a queued or running job (owner-checked)")
+    pc.add_argument("job_id")
+    pc.add_argument("-t", "--target", default=None)
+    pc.add_argument("--agent", default=None)
+    pc.add_argument("--force", action="store_true", help="Human override to cancel another agent's job")
+    pc.add_argument("--json", action="store_true")
+    pc.set_defaults(func=cmd_cancel)
+
+    # pull
+    pp = sub.add_parser("pull", help="Pull harvested artifacts from a job (outside working tree)")
+    pp.add_argument("job_id")
+    pp.add_argument("-t", "--target", default=None)
+    pp.add_argument("-o", "--out", default=None)
+    pp.set_defaults(func=cmd_pull)
+
+    # doctor
+    pd = sub.add_parser("doctor", help="Inspect target OS, systemd cgroup v2, linger, RAM, and GPUs")
+    pd.add_argument("-t", "--target", default=None)
+    pd.add_argument("--json", action="store_true")
+    pd.set_defaults(func=cmd_doctor)
+
+    # budget
+    pb = sub.add_parser("budget", help="Configure target resource budget ceilings")
+    pb.add_argument("-t", "--target", default=None)
+    pb.add_argument("--max-cpu", type=int, default=None)
+    pb.add_argument("--max-mem", default=None)
+    pb.add_argument("--ram-reserve", default=None)
+    pb.add_argument("--max-slots", type=int, default=None)
+    pb.add_argument("--json", action="store_true")
+    pb.set_defaults(func=cmd_budget)
+
+    # ui
+    pu = sub.add_parser("ui", help="Start read-only local live visibility web board (127.0.0.1)")
+    pu.add_argument("-t", "--target", action="append", default=None, help="Target(s) to monitor (repeatable)")
+    pu.add_argument("--port", type=int, default=7421)
+    pu.add_argument("--no-open", action="store_true")
+    pu.set_defaults(func=cmd_ui)
+
+    # mcp
+    pm = sub.add_parser("mcp", help="Run zero-dependency MCP stdio server (5 tools)")
+    pm.add_argument("-t", "--target", default=None)
+    pm.set_defaults(func=cmd_mcp)
+
+    # init
+    pi = sub.add_parser("init", help="Create starter caprun.toml in current directory")
+    pi.add_argument("--force", action="store_true")
+    pi.set_defaults(func=cmd_init)
+
+    # hook
+    ph = sub.add_parser("hook", help="Print PreToolUse hook script or AGENTS.md/CLAUDE.md snippet")
+    ph.add_argument("hook_action", choices=["script", "snippet"])
+    ph.set_defaults(func=cmd_hook)
+
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

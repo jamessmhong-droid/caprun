@@ -1,0 +1,39 @@
+# Example caprun.toml for quant / ML / multi-agent repositories
+default_target = "local"
+
+# Named remote targets (uses ~/.ssh/config aliases)
+# [targets.box]
+# ssh = "ssh://my-linux-box"
+
+[preset.test]
+cpu = 4
+mem = "8G"
+timeout = "15m"
+
+[preset.backtest]
+cpu = 16
+mem = "48G"
+timeout = "2h"
+
+[preset.gpu]
+cpu = 8
+mem = "32G"
+gpu = 1
+gpu_mem = "12G"
+timeout = "2h"
+
+[env]
+setup = "uv sync --frozen"
+verify_import = ""
+passthrough = []
+
+[snapshot]
+include = []
+max_untracked_mb = 50
+
+# Share read-only datasets without copying them into every warm slot
+# [shared.market_data]
+# path = "data/market"
+# local = "~/market-data"
+# box = "/data/market-data"
+# mode = "ro"

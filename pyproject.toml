@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "caprun"
+version = "0.1.0"
+description = "Resource-capped job queue, warm slot runner, and live visibility board for parallel coding agents."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+  {name = "caprun contributors"}
+]
+keywords = [
+  "ai-agents",
+  "coding-agents",
+  "claude-code",
+  "mcp",
+  "cgroup",
+  "job-queue",
+  "remote-execution",
+  "resource-manager"
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Software Development :: Build Tools",
+  "Topic :: System :: Systems Administration",
+]
+dependencies = []
+
+[project.scripts]
+caprun = "caprun.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
