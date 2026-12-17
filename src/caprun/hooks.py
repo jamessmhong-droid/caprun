@@ -5,24 +5,194 @@ from __future__ import annotations
 HOOK_SCRIPT = r'''#!/usr/bin/env python3
 """Claude Code PreToolUse hook: steer heavy builds/tests through `caprun run`.
 
-Add to ~/.claude/settings.json under hooks.PreToolUse (matcher: "Bash"):
-  {"type": "command", "command": "python3 /path/to/claude_pretool.py"}
+Splits raw command text on unquoted shell operators (;, &&, ||, |, newline) while
+preserving the exact original segment text (so `2>&1`, `$VAR`, and globs are never
+corrupted by re-quoting). Rewrites only the heavy segment and prefixes `env` when
+the segment begins with leading `VAR=val` assignments. Set CAPRUN_HOOK=off to bypass.
 """
 
 import json
+import os
 import re
+import shlex
+import shutil
 import sys
 
-HEAVY_PATTERNS = [
-    (r"(^|[;&|]\s*)(uv\s+run\s+)?pytest\b", "test"),
-    (r"(^|[;&|]\s*)cargo\s+(test|build|bench)\b", "test"),
-    (r"(^|[;&|]\s*)make\b.*-j", "test"),
-    (r"(^|[;&|]\s*)(npm|pnpm|yarn|bun)\s+(test|run\s+build)\b", "test"),
-    (r"(^|[;&|]\s*)(python3?|uv\s+run)\b.*(backtest|sweep|train|benchmark)", "backtest"),
-]
+HEAVY_SCRIPT_RE = re.compile(
+    r"(^|[/_.-])(backtest|backtests|sweep|train|trainer|training|benchmark|bench)([._/-]|\.py$|$)",
+    re.IGNORECASE,
+)
+INFO_FLAGS = frozenset({"--version", "-V", "--help", "-h"})
+ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _split_raw_segments(cmd: str):
+    """Split shell command into (raw_segment, raw_separator) respecting quotes & escapes."""
+    segments = []
+    n = len(cmd)
+    i = 0
+    seg_start = 0
+    in_single = False
+    in_double = False
+    escaped = False
+
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+
+        # Do not split on redirections like `2>&1` or `&>`
+        sep = ""
+        if cmd[i : i + 2] in ("&&", "||"):
+            sep = cmd[i : i + 2]
+        elif ch in (";", "\n"):
+            sep = ch
+        elif ch == "|" and (i == 0 or cmd[i - 1] != ">"):
+            sep = "|"
+        elif ch == "&" and (i == 0 or cmd[i - 1] not in (">", "<")) and (i + 1 >= n or cmd[i + 1] != ">"):
+            sep = "&"
+
+        if sep:
+            segments.append((cmd[seg_start:i], sep))
+            i += len(sep)
+            seg_start = i
+            continue
+        i += 1
+
+    if in_single or in_double:
+        return []  # Unbalanced quotes — do not false-block
+    if seg_start < n:
+        segments.append((cmd[seg_start:], ""))
+    return segments
+
+
+def _tokenize_segment(raw_seg: str):
+    try:
+        return shlex.split(raw_seg, posix=True)
+    except ValueError:
+        return []
+
+
+def _strip_wrappers(tokens):
+    i = 0
+    n = len(tokens)
+    has_leading_assign = False
+    while i < n:
+        t = tokens[i]
+        if ASSIGN_RE.match(t):
+            has_leading_assign = True
+            i += 1
+            continue
+        base = os.path.basename(t)
+        if base in ("env", "time", "nohup", "nice"):
+            i += 1
+            continue
+        if base == "timeout":
+            i += 1
+            while i < n and tokens[i].startswith("-"):
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        break
+    return (tokens[i:], has_leading_assign)
+
+
+def _unwrap_runner(argv):
+    if not argv:
+        return argv
+    b0 = os.path.basename(argv[0])
+    if b0 == "uv" and len(argv) >= 3 and argv[1] == "run":
+        i = 2
+        while i < len(argv) and argv[i].startswith("-"):
+            if argv[i] in ("--python", "--extra", "--with", "--group", "--directory", "-p") and i + 1 < len(argv):
+                i += 2
+            else:
+                i += 1
+        return argv[i:]
+    if b0 == "poetry" and len(argv) >= 3 and argv[1] == "run":
+        return argv[2:]
+    if b0 == "npx" and len(argv) >= 2:
+        i = 1
+        while i < len(argv) and argv[i].startswith("-"):
+            i += 1
+        return argv[i:]
+    return argv
+
+
+def _classify_segment(tokens):
+    """Return (preset, has_leading_assign) if segment is heavy, else (None, False)."""
+    argv, has_assign = _strip_wrappers(tokens)
+    if not argv:
+        return (None, False)
+    if os.path.basename(argv[0]) == "caprun":
+        return (None, False)
+    if any(t in INFO_FLAGS for t in argv[1:]):
+        return (None, False)
+
+    inner = _unwrap_runner(argv)
+    if not inner:
+        return (None, False)
+    exe = os.path.basename(inner[0]).lower()
+    rest = inner[1:]
+
+    if exe in ("pytest", "vitest", "jest", "tox", "nox"):
+        return ("test", has_assign)
+    if exe == "cargo" and rest and rest[0] in ("test", "build", "bench", "check"):
+        return ("test", has_assign)
+    if exe == "make":
+        if any(t == "-j" or re.fullmatch(r"-j\d+", t) or t == "test" for t in rest):
+            return ("test", has_assign)
+        return (None, False)
+    if exe in ("npm", "pnpm", "yarn", "bun"):
+        if rest and (rest[0] == "test" or (rest[0] == "run" and len(rest) >= 2 and rest[1] in ("test", "build"))):
+            return ("test", has_assign)
+        return (None, False)
+    if exe in ("python", "python3") or re.fullmatch(r"python3\.\d+", exe):
+        if len(rest) >= 2 and rest[0] == "-m" and rest[1] in ("pytest", "unittest"):
+            return ("test", has_assign)
+        if rest and rest[0] != "-c":
+            for tok in rest:
+                if tok.startswith("-"):
+                    continue
+                if HEAVY_SCRIPT_RE.search(os.path.basename(tok)):
+                    return ("backtest", has_assign)
+                break
+    return (None, False)
 
 
 def main() -> int:
+    if os.environ.get("CAPRUN_HOOK", "").lower() in ("0", "off", "false"):
+        return 0
+    if not shutil.which("caprun"):
+        return 0
     raw = sys.stdin.read().strip()
     if not raw:
         return 0
@@ -32,23 +202,46 @@ def main() -> int:
         return 0
     tool_input = event.get("tool_input") or {}
     cmd = str(tool_input.get("command") or "").strip()
-    if not cmd or "caprun " in cmd:
+    if not cmd:
         return 0
-    for pat, preset in HEAVY_PATTERNS:
-        if re.search(pat, cmd):
-            out = {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": (
-                        f"Heavy command detected. Route it through the shared caprun resource queue "
-                        f"so parallel agents do not oversubscribe CPU/RAM/GPU:\n"
-                        f"  caprun run --preset {preset} -- {cmd}"
-                    ),
-                }
+
+    segments = _split_raw_segments(cmd)
+    if not segments:
+        return 0
+
+    rebuilt = []
+    matched_preset = None
+    for raw_seg, sep in segments:
+        stripped = raw_seg.strip()
+        if not stripped or stripped.startswith("#"):
+            rebuilt.append(raw_seg + sep)
+            continue
+        tokens = _tokenize_segment(stripped)
+        preset, has_assign = _classify_segment(tokens)
+        if preset and matched_preset is None:
+            matched_preset = preset
+            # Preserve exact original segment; prefix `env` when leading VAR=val would break argv[0]
+            lead_ws = raw_seg[: len(raw_seg) - len(raw_seg.lstrip())]
+            trail_ws = raw_seg[len(raw_seg.rstrip()) :]
+            inner_cmd = f"env {stripped}" if has_assign else stripped
+            rebuilt.append(f"{lead_ws}caprun run --preset {preset} -- {inner_cmd}{trail_ws}{sep}")
+        else:
+            rebuilt.append(raw_seg + sep)
+
+    if matched_preset:
+        suggestion = "".join(rebuilt).strip()
+        out = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": (
+                    "Heavy build/test/backtest command detected. Route it through the shared caprun "
+                    "resource queue so parallel agents do not oversubscribe CPU/RAM/GPU:\n"
+                    f"  {suggestion}"
+                ),
             }
-            sys.stdout.write(json.dumps(out) + "\n")
-            return 0
+        }
+        sys.stdout.write(json.dumps(out) + "\n")
     return 0
 
 
@@ -62,7 +255,8 @@ Multiple coding agents may share this machine or remote Linux workstation.
 Never run unbounded heavy builds, test suites, backtests, or GPU jobs directly:
 
 - Run heavy commands via `caprun run --preset <test|backtest|gpu> -- <command>` (or MCP tool `run_job`).
-- If a job detaches, wait with `caprun wait <job_id>` or inspect `caprun logs <job_id>` — never re-submit duplicates.
+- Note exit codes: `0` = succeeded (or explicit `--detach`), `75` = still running after `--wait` timeout (do NOT assume failure or re-submit!).
+- When a job is still active (exit `75` or `--detach`), follow up with `caprun wait <job_id>` or `caprun logs <job_id>` (pass `-t <target>` if needed).
 - Only cancel your own jobs (`caprun cancel <job_id>`). Never use `pkill -f` or `killall`.
-- Check live machine headroom with `caprun status` (or view the local dashboard via `caprun ui`).
+- Check live machine headroom with `caprun status` (humans can open the read-only browser board via `caprun ui`).
 """

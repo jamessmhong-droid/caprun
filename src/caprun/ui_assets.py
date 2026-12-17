@@ -1,9 +1,13 @@
 """Embedded single-file HTML/CSS/JS for the read-only caprun Live Visibility Board.
 
-Security invariants:
-- Strictly read-only UI (no mutation endpoints; copyable `caprun cancel <id>` only).
-- All dynamic values rendered via DOM textContent (never innerHTML with untrusted data).
-- One EventSource (SSE) connection per browser tab.
+Design principles:
+- 10-second human comprehension: 1-line summary -> Active agents first (grouped by agent_id
+  with project & branch visible upfront) -> Agent-colored stacked resource bars -> Factual event feed.
+- Keyed DOM reconciliation (updates in place by job_id so text selection, clicks, and Copy state
+  never flicker or break).
+- Inline log drawer beneath the clicked card with ANSI stripping, pinned-to-bottom auto-scroll,
+  request-id race guard, and error display.
+- Strictly read-only, nonce-protected CSP, textContent-only dynamic rendering, keyboard accessible.
 """
 
 from __future__ import annotations
@@ -14,7 +18,7 @@ UI_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>caprun — Live Agent Compute Board</title>
-<style>
+<style nonce="__CSP_NONCE__">
   :root {
     --bg: #0b0f17;
     --panel: #121826;
@@ -39,16 +43,19 @@ UI_HTML = r"""<!DOCTYPE html>
     font-size: 14px;
     line-height: 1.45;
   }
+  body.disconnected main { opacity: 0.65; }
   header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 14px 22px;
+    padding: 13px 22px;
     background: var(--panel);
     border-bottom: 1px solid var(--border);
     position: sticky;
     top: 0;
     z-index: 10;
+    gap: 12px;
+    flex-wrap: wrap;
   }
   .brand {
     display: flex;
@@ -66,6 +73,11 @@ UI_HTML = r"""<!DOCTYPE html>
     padding: 2px 7px;
     border-radius: 999px;
   }
+  .headline {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+  }
   .live-pill {
     display: inline-flex;
     align-items: center;
@@ -80,11 +92,23 @@ UI_HTML = r"""<!DOCTYPE html>
     background: var(--ok);
     box-shadow: 0 0 8px var(--ok);
   }
+  .dot.stale { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
   .dot.offline { background: var(--err); box-shadow: none; }
+  .banner-err {
+    max-width: 1280px;
+    margin: 12px auto 0;
+    padding: 8px 14px;
+    background: rgba(239,68,68,0.14);
+    border: 1px solid rgba(239,68,68,0.4);
+    border-radius: 8px;
+    color: #fca5a5;
+    font-size: 13px;
+  }
+  .hidden { display: none; }
   main {
     max-width: 1280px;
     margin: 0 auto;
-    padding: 20px 22px 48px;
+    padding: 18px 22px 48px;
     display: grid;
     grid-template-columns: 1fr 330px;
     gap: 18px;
@@ -114,44 +138,41 @@ UI_HTML = r"""<!DOCTYPE html>
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    margin-bottom: 12px;
+    margin-bottom: 11px;
     gap: 8px;
     flex-wrap: wrap;
   }
   .target-name { font-weight: 700; font-size: 15px; }
   .target-meta { font-size: 12px; color: var(--muted); font-family: var(--mono); }
-  .bar-group { margin-bottom: 11px; }
+  .target-stale { color: #fbbf24; font-weight: 600; }
+  .bar-group { margin-bottom: 10px; }
   .bar-label {
     display: flex;
     justify-content: space-between;
     font-size: 12px;
-    margin-bottom: 5px;
+    margin-bottom: 4px;
     color: var(--text);
   }
   .bar-label span.sub { color: var(--muted); font-family: var(--mono); }
   .bar-track {
-    height: 16px;
+    height: 15px;
     background: var(--free);
     border-radius: 6px;
     overflow: hidden;
     display: flex;
     border: 1px solid #1f2b40;
   }
-  .bar-seg {
-    height: 100%;
-    transition: width 0.35s ease;
-    min-width: 0;
-  }
+  .bar-seg { height: 100%; transition: width 0.3s ease; min-width: 0; }
   .legend {
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
-    margin-top: 8px;
+    margin-top: 6px;
     font-size: 12px;
     color: var(--muted);
   }
   .legend-item { display: inline-flex; align-items: center; gap: 5px; }
-  .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+  .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex-shrink: 0; }
 
   .lane {
     margin-bottom: 14px;
@@ -165,8 +186,9 @@ UI_HTML = r"""<!DOCTYPE html>
     gap: 8px;
     margin-bottom: 8px;
     font-weight: 700;
-    font-size: 13px;
+    font-size: 13.5px;
   }
+  .lane-sub { font-weight: 400; color: var(--muted); font-size: 12px; }
   .job-card {
     background: var(--panel-2);
     border: 1px solid var(--border);
@@ -175,10 +197,18 @@ UI_HTML = r"""<!DOCTYPE html>
     padding: 10px 12px;
     margin-bottom: 8px;
     cursor: pointer;
-    transition: border-color 0.15s ease, background 0.15s ease;
+    outline: none;
   }
-  .job-card:hover { background: #1d2840; border-color: #3b4f75; }
+  .job-card:hover, .job-card:focus-visible { background: #1d2840; border-color: #3b4f75; }
   .job-card.selected { border-color: #60a5fa; background: #1b2842; }
+  .job-context {
+    font-size: 12px;
+    color: #93c5fd;
+    margin-bottom: 3px;
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+  }
   .job-top {
     display: flex;
     align-items: center;
@@ -201,8 +231,8 @@ UI_HTML = r"""<!DOCTYPE html>
     text-transform: uppercase;
     letter-spacing: 0.03em;
   }
-  .pill-running { background: rgba(34,197,94,0.16); color: #4ade80; }
-  .pill-queued { background: rgba(245,158,11,0.16); color: #fbbf24; }
+  .pill-running, .pill-launching { background: rgba(34,197,94,0.16); color: #4ade80; }
+  .pill-queued, .pill-stopping { background: rgba(245,158,11,0.16); color: #fbbf24; }
   .pill-succeeded { background: rgba(148,163,184,0.16); color: #cbd5e1; }
   .pill-failed, .pill-oom_killed, .pill-vram_killed, .pill-timed_out {
     background: rgba(239,68,68,0.18); color: #f87171;
@@ -211,57 +241,57 @@ UI_HTML = r"""<!DOCTYPE html>
   .job-meta {
     margin-top: 5px;
     display: flex;
-    gap: 12px;
+    gap: 10px;
     flex-wrap: wrap;
-    font-size: 12px;
+    font-size: 12.5px;
     color: var(--muted);
-    font-family: var(--mono);
   }
   .wait-box {
     margin-top: 6px;
-    padding: 5px 8px;
+    padding: 6px 9px;
     background: rgba(245,158,11,0.10);
     border: 1px solid rgba(245,158,11,0.28);
     border-radius: 6px;
     color: #fcd34d;
-    font-size: 12px;
+    font-size: 12.5px;
   }
   .err-box {
     margin-top: 6px;
-    padding: 5px 8px;
+    padding: 6px 9px;
     background: rgba(239,68,68,0.10);
     border: 1px solid rgba(239,68,68,0.3);
     border-radius: 6px;
     color: #fca5a5;
-    font-size: 12px;
+    font-size: 12.5px;
   }
-  .job-details {
-    margin-top: 8px;
-    padding-top: 8px;
+  .job-drawer {
+    margin-top: 9px;
+    padding-top: 9px;
     border-top: 1px dashed var(--border);
-    font-size: 12px;
-    color: var(--muted);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
   }
+  .drawer-meta { font-size: 12px; color: var(--muted); font-family: var(--mono); }
   .copy-row {
     display: inline-flex;
     align-items: center;
     gap: 8px;
     font-family: var(--mono);
+    font-size: 12px;
     background: #0d1320;
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 4px 8px;
     width: fit-content;
+    flex-wrap: wrap;
   }
   .copy-btn {
     background: #24324d;
     color: var(--text);
     border: none;
     border-radius: 4px;
-    padding: 2px 7px;
+    padding: 3px 8px;
     font-size: 11px;
     cursor: pointer;
   }
@@ -273,11 +303,12 @@ UI_HTML = r"""<!DOCTYPE html>
     padding: 10px 12px;
     font-family: var(--mono);
     font-size: 12px;
-    max-height: 260px;
+    max-height: 240px;
     overflow: auto;
     white-space: pre-wrap;
     word-break: break-word;
     color: #cbd5e1;
+    margin: 0;
   }
   .event-item {
     padding: 8px 10px;
@@ -297,40 +328,35 @@ UI_HTML = r"""<!DOCTYPE html>
     color: var(--muted);
     margin-bottom: 2px;
   }
-  .empty { color: var(--muted); font-size: 13px; padding: 6px 0; }
+  .empty { color: var(--muted); font-size: 13px; padding: 4px 0; }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
     <span>caprun</span>
-    <span class="brand-badge">Read-Only Local Board</span>
+    <span class="brand-badge">Read-Only Board</span>
   </div>
+  <div id="headline" class="headline">Connecting to machines...</div>
   <div class="live-pill">
     <span id="liveDot" class="dot"></span>
     <span id="liveText">Connecting...</span>
   </div>
 </header>
 
+<div id="errorBanner" class="banner-err hidden"></div>
+
 <main>
   <div class="stack">
-    <div id="targetsContainer" class="stack"></div>
-
     <div class="card">
       <div class="section-title">
-        <span>Active &amp; Queued Jobs by Agent</span>
+        <span>Who Is Doing What Right Now</span>
         <span id="activeSummary">0 running · 0 queued</span>
       </div>
       <div id="lanesContainer"><div class="empty">Waiting for live snapshot...</div></div>
     </div>
 
-    <div id="logPanel" class="card" style="display:none;">
-      <div class="section-title">
-        <span id="logTitle">Job Log Tail</span>
-        <span id="logState"></span>
-      </div>
-      <pre id="logContent" class="log-box"></pre>
-    </div>
+    <div id="targetsContainer" class="stack"></div>
 
     <div class="card">
       <div class="section-title">
@@ -350,7 +376,7 @@ UI_HTML = r"""<!DOCTYPE html>
   </div>
 </main>
 
-<script>
+<script nonce="__CSP_NONCE__">
 (function() {
   const AGENT_COLORS = {
     claude: "#f59e0b",
@@ -362,12 +388,16 @@ UI_HTML = r"""<!DOCTYPE html>
     hermes: "#ec4899",
     human: "#f472b6"
   };
+  const TERMINAL = { succeeded: 1, failed: 1, oom_killed: 1, vram_killed: 1, timed_out: 1, canceled: 1 };
+  const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]|\r/g;
 
-  function agentColor(name) {
+  function agentColor(name, seed) {
     const key = (name || "human").toLowerCase();
-    if (AGENT_COLORS[key]) return AGENT_COLORS[key];
+    if (!seed && AGENT_COLORS[key]) return AGENT_COLORS[key];
+    if (AGENT_COLORS[key] && (!seed || seed === key)) return AGENT_COLORS[key];
     let h = 0;
-    for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) % 360;
+    const s = seed || key;
+    for (let i = 0; i < s.length; i++) h = (h * 37 + s.charCodeAt(i)) % 360;
     return "hsl(" + h + ", 72%, 58%)";
   }
 
@@ -392,8 +422,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
   function fmtTime(ts) {
     if (!ts) return "";
-    const d = new Date(ts * 1000);
-    return d.toLocaleTimeString();
+    return new Date(ts * 1000).toLocaleTimeString();
   }
 
   function el(tag, cls, text) {
@@ -403,8 +432,244 @@ UI_HTML = r"""<!DOCTYPE html>
     return node;
   }
 
-  let selectedJob = null; // {target, job_id}
-  let lastLogFetch = 0;
+  function stripAnsi(s) {
+    return String(s || "").replace(ANSI_RE, "");
+  }
+
+  let selected = null; // { target, job_id, state }
+  let logCache = {};   // key -> { text, error, fetchedTerminal, lastFetch }
+  let logReqSeq = 0;
+  let lastRenderSig = "";
+  let lastPayload = null;
+
+  // Keyed card registry so existing DOM nodes are updated in-place without killing selection/clicks!
+  const cardRegistry = new Map(); // "target:job_id" -> { root, refs }
+
+  function jobKey(targetName, jobId) {
+    return targetName + ":" + jobId;
+  }
+
+  function getOrCreateCard(targetName, job) {
+    const key = jobKey(targetName, job.job_id);
+    let entry = cardRegistry.get(key);
+    if (entry) return entry;
+
+    const root = el("div", "job-card");
+    root.tabIndex = 0;
+    root.setAttribute("role", "button");
+
+    const ctx = el("div", "job-context");
+    const ctxLeft = el("span", "");
+    const ctxRight = el("span", "");
+    ctx.appendChild(ctxLeft);
+    ctx.appendChild(ctxRight);
+
+    const top = el("div", "job-top");
+    const cmd = el("span", "job-cmd");
+    const pill = el("span", "pill");
+    top.appendChild(cmd);
+    top.appendChild(pill);
+
+    const meta = el("div", "job-meta");
+    const waitBox = el("div", "wait-box hidden");
+    const errBox = el("div", "err-box hidden");
+
+    const drawer = el("div", "job-drawer hidden");
+    const drawerMeta = el("div", "drawer-meta");
+    const copyRow = el("div", "copy-row hidden");
+    const copyCode = el("span", "");
+    const copyBtn = el("button", "copy-btn", "Copy");
+    copyBtn.type = "button";
+    copyRow.appendChild(copyCode);
+    copyRow.appendChild(copyBtn);
+    const logErr = el("div", "err-box hidden");
+    const logBox = el("pre", "log-box", "(loading logs...)");
+    drawer.appendChild(drawerMeta);
+    drawer.appendChild(copyRow);
+    drawer.appendChild(logErr);
+    drawer.appendChild(logBox);
+
+    root.appendChild(ctx);
+    root.appendChild(top);
+    root.appendChild(meta);
+    root.appendChild(waitBox);
+    root.appendChild(errBox);
+    root.appendChild(drawer);
+
+    copyBtn.addEventListener("click", function(ev) {
+      ev.stopPropagation();
+      const text = copyCode.textContent || "";
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function() {
+          copyBtn.textContent = "Copied";
+          setTimeout(function() { copyBtn.textContent = "Copy"; }, 1400);
+        }).catch(function() {
+          copyBtn.textContent = "Copy failed";
+          setTimeout(function() { copyBtn.textContent = "Copy"; }, 1400);
+        });
+      } else {
+        copyBtn.textContent = "Select & Ctrl+C";
+        setTimeout(function() { copyBtn.textContent = "Copy"; }, 1800);
+      }
+    });
+
+    function toggleSelect() {
+      const selStr = window.getSelection ? String(window.getSelection()) : "";
+      if (selStr.length > 0) return; // Don't collapse when user is dragging to copy text!
+      const isSame = selected && selected.target === targetName && selected.job_id === job.job_id;
+      if (isSame) {
+        selected = null;
+      } else {
+        selected = { target: targetName, job_id: job.job_id, state: job.state };
+        fetchLogForSelected(true);
+      }
+      if (lastPayload) renderAll(lastPayload, true);
+    }
+
+    root.addEventListener("click", toggleSelect);
+    root.addEventListener("keydown", function(ev) {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        toggleSelect();
+      }
+    });
+
+    entry = {
+      root: root,
+      refs: { ctxLeft: ctxLeft, ctxRight: ctxRight, cmd: cmd, pill: pill, meta: meta, waitBox: waitBox, errBox: errBox, drawer: drawer, drawerMeta: drawerMeta, copyRow: copyRow, copyCode: copyCode, logErr: logErr, logBox: logBox }
+    };
+    cardRegistry.set(key, entry);
+    return entry;
+  }
+
+  function updateCard(entry, targetName, job, snapTs) {
+    const r = entry.refs;
+    const isSel = !!(selected && selected.target === targetName && selected.job_id === job.job_id);
+    if (isSel) selected.state = job.state;
+
+    entry.root.className = "job-card" + (isSel ? " selected" : "");
+    entry.root.style.borderLeftColor = agentColor(job.agent_name, job.agent_id);
+
+    const proj = job.project_name || "workspace";
+    const branch = job.git_branch ? " · " + job.git_branch + (job.git_dirty ? "*" : "") : "";
+    r.ctxLeft.textContent = proj + branch + (job.preset ? " · preset: " + job.preset : "");
+    r.ctxRight.textContent = "@" + targetName + " · #" + job.job_id.slice(0, 8);
+
+    r.cmd.textContent = job.command_display;
+    r.pill.className = "pill pill-" + job.state;
+    r.pill.textContent = job.state.replace("_", " ");
+
+    // Plain-English human metadata (using target snapTs to avoid clock skew!)
+    const parts = [];
+    parts.push("CPU " + job.req_cpu + (job.req_cpu === 1 ? " core" : " cores"));
+    if (job.state === "running" || job.state === "launching" || job.state === "stopping") {
+      const elapsed = snapTs - (job.started_at || job.created_at || snapTs);
+      parts.push("RAM " + fmtBytes(job.cur_mem_bytes) + " / " + fmtBytes(job.req_mem_bytes) + " cap");
+      if (job.assigned_gpus && job.assigned_gpus.length) {
+        parts.push("GPU " + job.assigned_gpus.join(",") + " (" + fmtBytes(job.cur_vram_bytes) + ")");
+      }
+      parts.push("running " + fmtDur(elapsed));
+    } else if (job.state === "queued") {
+      const waited = snapTs - (job.created_at || snapTs);
+      parts.push("RAM cap " + fmtBytes(job.req_mem_bytes));
+      if (job.req_gpu_mem_bytes > 0) parts.push("GPU cap " + fmtBytes(job.req_gpu_mem_bytes));
+      parts.push("waiting " + fmtDur(waited));
+    } else {
+      const dur = (job.finished_at && job.started_at) ? (job.finished_at - job.started_at) : null;
+      parts.push("peak RAM " + fmtBytes(job.peak_mem_bytes));
+      if (dur !== null) parts.push("took " + fmtDur(dur));
+      if (job.exit_code !== null && job.exit_code !== undefined) parts.push("exit " + job.exit_code);
+    }
+    r.meta.textContent = parts.join("  ·  ");
+
+    if (job.state === "queued" && job.wait_reason) {
+      r.waitBox.textContent = job.wait_reason;
+      r.waitBox.classList.remove("hidden");
+    } else {
+      r.waitBox.classList.add("hidden");
+    }
+
+    if (job.error_detail) {
+      r.errBox.textContent = job.error_detail + (job.retry_hint ? " — " + job.retry_hint : "");
+      r.errBox.classList.remove("hidden");
+    } else {
+      r.errBox.classList.add("hidden");
+    }
+
+    if (isSel) {
+      r.drawer.classList.remove("hidden");
+      const metaParts = [];
+      if (job.git_commit) metaParts.push("commit " + job.git_commit);
+      if (job.slot_id !== null && job.slot_id !== undefined) metaParts.push("warm slot #" + job.slot_id);
+      metaParts.push("launcher: " + job.launcher);
+      r.drawerMeta.textContent = metaParts.join(" · ");
+
+      if (!TERMINAL[job.state]) {
+        const tflag = targetName !== "local" ? "-t " + targetName + " " : "";
+        r.copyCode.textContent = "caprun cancel --force " + tflag + job.job_id.slice(0, 8);
+        r.copyRow.classList.remove("hidden");
+      } else {
+        r.copyRow.classList.add("hidden");
+      }
+
+      const lc = logCache[jobKey(targetName, job.job_id)];
+      if (lc) {
+        if (lc.error) {
+          r.logErr.textContent = "Log fetch error: " + lc.error;
+          r.logErr.classList.remove("hidden");
+        } else {
+          r.logErr.classList.add("hidden");
+          const newText = lc.text || "(no output yet)";
+          if (r.logBox.textContent !== newText) {
+            const atBottom = (r.logBox.scrollHeight - r.logBox.scrollTop - r.logBox.clientHeight) < 28;
+            r.logBox.textContent = newText;
+            if (atBottom) r.logBox.scrollTop = r.logBox.scrollHeight;
+          }
+        }
+      }
+    } else {
+      r.drawer.classList.add("hidden");
+    }
+  }
+
+  function fetchLogForSelected(force) {
+    if (!selected) return;
+    const key = jobKey(selected.target, selected.job_id);
+    const cached = logCache[key] || {};
+    if (!force && cached.fetchedTerminal) return;
+    const now = Date.now();
+    if (!force && cached.lastFetch && (now - cached.lastFetch < 1800)) return;
+    cached.lastFetch = now;
+    logCache[key] = cached;
+
+    const myReq = ++logReqSeq;
+    const reqTarget = selected.target;
+    const reqJob = selected.job_id;
+    const url = "/api/logs?target=" + encodeURIComponent(reqTarget) + "&job_id=" + encodeURIComponent(reqJob);
+    fetch(url)
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        if (myReq !== logReqSeq) return; // Discard stale response after switching selection!
+        if (!selected || selected.target !== reqTarget || selected.job_id !== reqJob) return;
+        const entry = logCache[key] || {};
+        if (!data.ok) {
+          entry.error = data.error || "failed to read logs";
+        } else {
+          entry.error = "";
+          entry.text = stripAnsi(data.chunk || "");
+          if (TERMINAL[data.state]) entry.fetchedTerminal = true;
+        }
+        logCache[key] = entry;
+        if (lastPayload) renderAll(lastPayload, true);
+      })
+      .catch(function(err) {
+        if (myReq !== logReqSeq) return;
+        const entry = logCache[key] || {};
+        entry.error = String(err);
+        logCache[key] = entry;
+        if (lastPayload) renderAll(lastPayload, true);
+      });
+  }
 
   function makeStackedBar(label, subText, total, slices) {
     const grp = el("div", "bar-group");
@@ -432,28 +697,38 @@ UI_HTML = r"""<!DOCTYPE html>
     box.textContent = "";
     const names = Object.keys(targets);
     if (names.length === 0) {
-      box.appendChild(el("div", "card empty", "No targets connected."));
+      box.appendChild(el("div", "card empty", "No machines configured."));
       return;
     }
     names.forEach(function(tname) {
-      const snap = targets[tname];
+      const snap = targets[tname] || {};
       const card = el("div", "card");
       const hdr = el("div", "target-header");
-      const h = (snap && snap.host) || {};
+      const h = snap.host || {};
       hdr.appendChild(el("span", "target-name", tname + (h.hostname ? " (" + h.hostname + ")" : "")));
-      const metaStr = snap && snap.error
-        ? "ERROR: " + snap.error
-        : (h.enforcement || "connecting") + " · load " + ((h.loadavg || []).join(" "));
-      hdr.appendChild(el("span", "target-meta", metaStr));
+      const metaSpan = el("span", "target-meta");
+      if (snap.connecting) {
+        metaSpan.textContent = "connecting...";
+      } else if (snap.error) {
+        metaSpan.classList.add("target-stale");
+        metaSpan.textContent = "ERROR: " + snap.error;
+      } else if ((snap.age_s || 0) > 5.0) {
+        metaSpan.classList.add("target-stale");
+        metaSpan.textContent = "stale (" + Math.round(snap.age_s) + "s old) · " + (h.enforcement || "");
+      } else {
+        metaSpan.textContent = (h.enforcement || "") + " · load " + ((h.loadavg || []).join(" "));
+      }
+      hdr.appendChild(metaSpan);
       card.appendChild(hdr);
-      if (!snap || snap.error || !snap.host) {
+
+      if (!snap.host) {
         box.appendChild(card);
         return;
       }
 
       const legendAgents = new Set();
 
-      // CPU stacked bar
+      // CPU stacked bar (consistent budget denominator!)
       const cpuSlices = [];
       let cpuUsed = 0;
       const cpuMap = h.cpu_by_agent || {};
@@ -461,12 +736,13 @@ UI_HTML = r"""<!DOCTYPE html>
         const v = cpuMap[ag];
         cpuUsed += v;
         legendAgents.add(ag);
-        cpuSlices.push({ label: ag, val: v, color: agentColor(ag), display: v + "c" });
+        cpuSlices.push({ label: ag, val: v, color: agentColor(ag), display: v + " cores" });
       });
+      const cpuDenom = h.cpu_budget || h.cpu_total || 1;
       card.appendChild(makeStackedBar(
         "CPU Budget",
-        cpuUsed + " / " + (h.cpu_budget || h.cpu_total) + " cores (host " + h.cpu_total + "c)",
-        h.cpu_total || 1,
+        cpuUsed + " / " + cpuDenom + " cores (host total " + h.cpu_total + "c)",
+        cpuDenom,
         cpuSlices
       ));
 
@@ -479,17 +755,12 @@ UI_HTML = r"""<!DOCTYPE html>
         ramSlices.push({ label: ag, val: v, color: agentColor(ag), display: fmtBytes(v) });
       });
       if (h.ram_external_bytes > 0) {
-        ramSlices.push({
-          label: "external",
-          val: h.ram_external_bytes,
-          color: "var(--ext)",
-          display: fmtBytes(h.ram_external_bytes)
-        });
+        ramSlices.push({ label: "external", val: h.ram_external_bytes, color: "var(--ext)", display: fmtBytes(h.ram_external_bytes) });
       }
       const ramUsed = Math.max(0, (h.ram_total_bytes || 0) - (h.ram_available_bytes || 0));
       card.appendChild(makeStackedBar(
-        "RAM",
-        fmtBytes(ramUsed) + " used / " + fmtBytes(h.ram_total_bytes) + " total (" + fmtBytes(h.ram_available_bytes) + " free)",
+        "Memory (RAM)",
+        fmtBytes(ramUsed) + " used / " + fmtBytes(h.ram_total_bytes) + " (" + fmtBytes(h.ram_available_bytes) + " free)",
         h.ram_total_bytes || 1,
         ramSlices
       ));
@@ -504,12 +775,7 @@ UI_HTML = r"""<!DOCTYPE html>
           gSlices.push({ label: ag, val: v, color: agentColor(ag), display: fmtBytes(v) });
         });
         if (g.external_bytes > 0) {
-          gSlices.push({
-            label: "external (LLMs / OS)",
-            val: g.external_bytes,
-            color: "var(--ext)",
-            display: fmtBytes(g.external_bytes)
-          });
+          gSlices.push({ label: "external (LLMs/OS)", val: g.external_bytes, color: "var(--ext)", display: fmtBytes(g.external_bytes) });
         }
         card.appendChild(makeStackedBar(
           "GPU " + g.index + " · " + g.name,
@@ -532,169 +798,101 @@ UI_HTML = r"""<!DOCTYPE html>
       const extSw = el("span", "swatch");
       extSw.style.background = "var(--ext)";
       extItem.appendChild(extSw);
-      extItem.appendChild(document.createTextNode("external"));
+      extItem.appendChild(document.createTextNode("external (OS / LLMs)"));
       leg.appendChild(extItem);
       card.appendChild(leg);
-
       box.appendChild(card);
     });
   }
 
-  function makeJobCard(targetName, job, nowTs) {
-    const isSel = selectedJob && selectedJob.job_id === job.job_id && selectedJob.target === targetName;
-    const card = el("div", "job-card" + (isSel ? " selected" : ""));
-    card.style.borderLeftColor = agentColor(job.agent_name);
-
-    const top = el("div", "job-top");
-    top.appendChild(el("span", "job-cmd", job.command_display));
-    const pill = el("span", "pill pill-" + job.state, job.state.replace("_", " "));
-    top.appendChild(pill);
-    card.appendChild(top);
-
-    const meta = el("div", "job-meta");
-    meta.appendChild(el("span", "", "#" + job.job_id.slice(0, 8)));
-    meta.appendChild(el("span", "", "@" + targetName));
-    if (job.preset) meta.appendChild(el("span", "", "preset:" + job.preset));
-    meta.appendChild(el("span", "", job.req_cpu + "c / " + fmtBytes(job.req_mem_bytes)));
-    if (job.state === "running") {
-      const elapsed = nowTs - (job.started_at || job.created_at || nowTs);
-      meta.appendChild(el("span", "", "elapsed " + fmtDur(elapsed)));
-      if (job.cur_mem_bytes > 0) meta.appendChild(el("span", "", "rss " + fmtBytes(job.cur_mem_bytes)));
-      if (job.assigned_gpus && job.assigned_gpus.length) {
-        meta.appendChild(el("span", "", "gpu:" + job.assigned_gpus.join(",")));
-      }
-    } else if (job.finished_at && job.started_at) {
-      meta.appendChild(el("span", "", "dur " + fmtDur(job.finished_at - job.started_at)));
-      meta.appendChild(el("span", "", "peak " + fmtBytes(job.peak_mem_bytes)));
-      if (job.exit_code !== null && job.exit_code !== undefined) {
-        meta.appendChild(el("span", "", "exit " + job.exit_code));
-      }
-    }
-    card.appendChild(meta);
-
-    if (job.state === "queued" && job.wait_reason) {
-      card.appendChild(el("div", "wait-box", job.wait_reason));
-    }
-    if (job.error_detail) {
-      const msg = job.error_detail + (job.retry_hint ? " · " + job.retry_hint : "");
-      card.appendChild(el("div", "err-box", msg));
-    }
-
-    if (isSel) {
-      const det = el("div", "job-details");
-      const infoParts = [];
-      if (job.git_branch) infoParts.push("branch=" + job.git_branch);
-      if (job.git_commit) infoParts.push("commit=" + job.git_commit);
-      if (job.slot_id !== null && job.slot_id !== undefined) infoParts.push("slot=" + job.slot_id);
-      infoParts.push("launcher=" + job.launcher);
-      det.appendChild(el("div", "", infoParts.join("  ·  ")));
-
-      if (job.state === "running" || job.state === "queued") {
-        const cancelCmd = "caprun cancel -t " + targetName + " " + job.job_id.slice(0, 8);
-        const row = el("div", "copy-row");
-        row.appendChild(el("span", "", cancelCmd));
-        const btn = el("button", "copy-btn", "Copy");
-        btn.addEventListener("click", function(ev) {
-          ev.stopPropagation();
-          if (navigator.clipboard) navigator.clipboard.writeText(cancelCmd);
-          btn.textContent = "Copied";
-          setTimeout(function() { btn.textContent = "Copy"; }, 1200);
-        });
-        row.appendChild(btn);
-        det.appendChild(row);
-      }
-      card.appendChild(det);
-    }
-
-    card.addEventListener("click", function() {
-      if (isSel) {
-        selectedJob = null;
-        document.getElementById("logPanel").style.display = "none";
-      } else {
-        selectedJob = { target: targetName, job_id: job.job_id };
-        fetchSelectedLog(true);
-      }
-      renderAll(window.__lastPayload);
-    });
-    return card;
-  }
-
-  function renderLanes(targets, nowTs) {
+  function renderLanes(targets) {
     const box = document.getElementById("lanesContainer");
-    box.textContent = "";
-    const byAgent = {};
+    const bySession = {};
     let runCnt = 0;
     let qCnt = 0;
     Object.keys(targets).forEach(function(tname) {
       const snap = targets[tname];
-      if (!snap || snap.error) return;
+      if (!snap || !snap.host) return;
+      const snapTs = snap.ts || (Date.now() / 1000);
       (snap.running || []).forEach(function(j) {
         runCnt++;
-        const ag = j.agent_name || "human";
-        (byAgent[ag] = byAgent[ag] || []).push({ target: tname, job: j });
+        const sid = j.agent_id || j.agent_name || "human";
+        (bySession[sid] = bySession[sid] || { name: j.agent_name, items: [] }).items.push({ target: tname, job: j, snapTs: snapTs });
       });
       (snap.queued || []).forEach(function(j) {
         qCnt++;
-        const ag = j.agent_name || "human";
-        (byAgent[ag] = byAgent[ag] || []).push({ target: tname, job: j });
+        const sid = j.agent_id || j.agent_name || "human";
+        (bySession[sid] = bySession[sid] || { name: j.agent_name, items: [] }).items.push({ target: tname, job: j, snapTs: snapTs });
       });
     });
+
     document.getElementById("activeSummary").textContent = runCnt + " running · " + qCnt + " queued";
-    const agents = Object.keys(byAgent).sort();
-    if (agents.length === 0) {
+    const sids = Object.keys(bySession).sort();
+    document.getElementById("headline").textContent =
+      sids.length === 0
+        ? "All machines idle — ready for agent jobs"
+        : sids.length + (sids.length === 1 ? " agent active" : " agents active") +
+          " · " + runCnt + " running · " + qCnt + " waiting";
+
+    // Rebuild lane containers while REUSING keyed job card DOM nodes!
+    box.textContent = "";
+    if (sids.length === 0) {
       box.appendChild(el("div", "empty", "Idle — no agents currently running or waiting."));
       return;
     }
-    agents.forEach(function(ag) {
+    sids.forEach(function(sid) {
+      const grp = bySession[sid];
       const lane = el("div", "lane");
       const head = el("div", "lane-head");
       const sw = el("span", "swatch");
-      sw.style.background = agentColor(ag);
+      sw.style.background = agentColor(grp.name, sid);
       head.appendChild(sw);
-      head.appendChild(el("span", "", ag + " (" + byAgent[ag].length + ")"));
+      head.appendChild(el("span", "", sid));
+      head.appendChild(el("span", "lane-sub", "(" + grp.items.length + (grp.items.length === 1 ? " job)" : " jobs)")));
       lane.appendChild(head);
-      byAgent[ag].forEach(function(entry) {
-        lane.appendChild(makeJobCard(entry.target, entry.job, nowTs));
+      grp.items.forEach(function(it) {
+        const entry = getOrCreateCard(it.target, it.job);
+        updateCard(entry, it.target, it.job, it.snapTs);
+        lane.appendChild(entry.root);
       });
       box.appendChild(lane);
     });
   }
 
-  function renderRecent(targets, nowTs) {
+  function renderRecent(targets) {
     const box = document.getElementById("recentContainer");
-    box.textContent = "";
     const items = [];
     Object.keys(targets).forEach(function(tname) {
       const snap = targets[tname];
-      if (!snap || snap.error) return;
+      if (!snap || !snap.host) return;
+      const snapTs = snap.ts || (Date.now() / 1000);
       (snap.recent || []).forEach(function(j) {
-        items.push({ target: tname, job: j });
+        items.push({ target: tname, job: j, snapTs: snapTs });
       });
     });
-    items.sort(function(a, b) {
-      return (b.job.finished_at || 0) - (a.job.finished_at || 0);
-    });
+    items.sort(function(a, b) { return (b.job.finished_at || 0) - (a.job.finished_at || 0); });
+    box.textContent = "";
     if (items.length === 0) {
       box.appendChild(el("div", "empty", "No completed jobs yet."));
       return;
     }
-    items.slice(0, 12).forEach(function(entry) {
-      box.appendChild(makeJobCard(entry.target, entry.job, nowTs));
+    items.slice(0, 12).forEach(function(it) {
+      const entry = getOrCreateCard(it.target, it.job);
+      updateCard(entry, it.target, it.job, it.snapTs);
+      box.appendChild(entry.root);
     });
   }
 
   function renderEvents(targets) {
     const box = document.getElementById("eventsContainer");
-    box.textContent = "";
     const all = [];
     Object.keys(targets).forEach(function(tname) {
       const snap = targets[tname];
-      if (!snap || snap.error) return;
-      (snap.events || []).forEach(function(e) {
-        all.push({ target: tname, ev: e });
-      });
+      if (!snap || !snap.host) return;
+      (snap.events || []).forEach(function(e) { all.push({ target: tname, ev: e }); });
     });
     all.sort(function(a, b) { return (b.ev.ts || 0) - (a.ev.ts || 0); });
+    box.textContent = "";
     if (all.length === 0) {
       box.appendChild(el("div", "empty", "No events recorded yet."));
       return;
@@ -708,48 +906,57 @@ UI_HTML = r"""<!DOCTYPE html>
     });
   }
 
-  function fetchSelectedLog(force) {
-    if (!selectedJob) return;
-    const now = Date.now();
-    if (!force && now - lastLogFetch < 1500) return;
-    lastLogFetch = now;
-    const url = "/api/logs?target=" + encodeURIComponent(selectedJob.target) +
-      "&job_id=" + encodeURIComponent(selectedJob.job_id);
-    fetch(url).then(function(r) { return r.json(); }).then(function(data) {
-      const panel = document.getElementById("logPanel");
-      panel.style.display = "block";
-      document.getElementById("logTitle").textContent =
-        "Log Tail · @" + selectedJob.target + " #" + selectedJob.job_id.slice(0, 8);
-      document.getElementById("logState").textContent = data.state || "";
-      document.getElementById("logContent").textContent = data.chunk || "(no output yet)";
-    }).catch(function() {});
-  }
-
-  function renderAll(payload) {
+  function renderAll(payload, force) {
     if (!payload) return;
-    window.__lastPayload = payload;
-    const nowTs = payload.ts || (Date.now() / 1000);
-    const targets = payload.targets || {};
-    renderTargets(targets);
-    renderLanes(targets, nowTs);
-    renderRecent(targets, nowTs);
-    renderEvents(targets);
-    if (selectedJob) fetchSelectedLog(false);
+    lastPayload = payload;
+    const banner = document.getElementById("errorBanner");
+    try {
+      const targets = payload.targets || {};
+      let anyStale = false;
+      Object.keys(targets).forEach(function(k) {
+        if ((targets[k].age_s || 0) > 5.0 || targets[k].error) anyStale = true;
+      });
+      if (!document.body.classList.contains("disconnected")) {
+        document.getElementById("liveDot").className = anyStale ? "dot stale" : "dot";
+        document.getElementById("liveText").textContent = anyStale ? "Degraded / stale target" : "Live (1Hz)";
+      }
+
+      // Skip full pass if payload unchanged and no active running timers
+      const sig = JSON.stringify(targets);
+      if (!force && sig === lastRenderSig) return;
+      lastRenderSig = sig;
+
+      renderLanes(targets);
+      renderTargets(targets);
+      renderRecent(targets);
+      renderEvents(targets);
+      if (selected && !TERMINAL[selected.state]) fetchLogForSelected(false);
+      banner.classList.add("hidden");
+    } catch (err) {
+      banner.textContent = "Board render error: " + String(err);
+      banner.classList.remove("hidden");
+    }
   }
 
   const es = new EventSource("/api/events");
   es.onopen = function() {
+    document.body.classList.remove("disconnected");
     document.getElementById("liveDot").className = "dot";
-    document.getElementById("liveText").textContent = "Live (1Hz SSE)";
+    document.getElementById("liveText").textContent = "Live (1Hz)";
   };
   es.onmessage = function(ev) {
     try {
-      renderAll(JSON.parse(ev.data));
-    } catch (_) {}
+      renderAll(JSON.parse(ev.data), false);
+    } catch (err) {
+      const b = document.getElementById("errorBanner");
+      b.textContent = "Invalid stream payload: " + String(err);
+      b.classList.remove("hidden");
+    }
   };
   es.onerror = function() {
+    document.body.classList.add("disconnected");
     document.getElementById("liveDot").className = "dot offline";
-    document.getElementById("liveText").textContent = "Reconnecting...";
+    document.getElementById("liveText").textContent = "Disconnected — reconnecting...";
   };
 })();
 </script>

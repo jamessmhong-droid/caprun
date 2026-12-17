@@ -1,93 +1,104 @@
-"""Tests for MCP server JSON-RPC tools, read-only Live UI security, and PreToolUse hook."""
+"""Tests for MCP stdio framing, UI security (--port 0, CSP nonce, cross-site), hooks, config, identity."""
 
 from __future__ import annotations
 
 import http.client
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from caprun import cli, config, hooks, identity
 from caprun.mcp_server import TOOLS_SPEC, dispatch_jsonrpc
-from caprun.ui_server import TargetHub, make_handler
+from caprun.ui_server import create_ui_server
 
 
 class TestMCPAndUI(unittest.TestCase):
-    def test_mcp_5_tools_and_no_force_on_cancel(self) -> None:
+    def test_mcp_5_tools_framing_and_error_resilience(self) -> None:
         names = [t["name"] for t in TOOLS_SPEC]
         self.assertEqual(names, ["run_job", "wait_job", "get_logs", "get_status", "cancel_job"])
         cancel_spec = [t for t in TOOLS_SPEC if t["name"] == "cancel_job"][0]
         self.assertNotIn("force", cancel_spec["inputSchema"]["properties"])
 
+        # Malformed params list must return JSON-RPC error, not crash
+        bad = dispatch_jsonrpc(
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": [1]},
+            default_target_uri="local",
+        )
+        assert bad is not None
+        self.assertIn("error", bad)
+
+        # Real stdio roundtrip with Content-Length framing -> response MUST be Content-Length framed!
+        req_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}).encode("utf-8")
+        framed_in = f"Content-Length: {len(req_body)}\r\n\r\n".encode("ascii") + req_body
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+        proc = subprocess.run(
+            [sys.executable, "-m", "caprun.cli", "mcp"],
+            input=framed_in,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=10.0,
+            check=True,
+        )
+        self.assertTrue(proc.stdout.startswith(b"Content-Length:"), proc.stdout[:100])
+        _, body = proc.stdout.split(b"\r\n\r\n", 1)
+        resp = json.loads(body.decode("utf-8"))
+        self.assertEqual(resp["result"]["protocolVersion"], "2025-03-26")
+
+        # Real stdio roundtrip with newline framing -> response MUST be newline framed!
+        nl_in = req_body + b"\n"
+        proc2 = subprocess.run(
+            [sys.executable, "-m", "caprun.cli", "mcp"],
+            input=nl_in,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=10.0,
+            check=True,
+        )
+        self.assertTrue(proc2.stdout.startswith(b"{"))
+        self.assertEqual(json.loads(proc2.stdout.decode("utf-8"))["result"]["serverInfo"]["name"], "caprun")
+
+    def test_ui_port_zero_wiring_csp_nonce_and_security(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = str(Path(tmp) / "state")
-            init_resp = dispatch_jsonrpc(
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-                default_target_uri="local",
-                state_dir=state_dir,
-            )
-            assert init_resp is not None
-            self.assertEqual(init_resp["result"]["serverInfo"]["name"], "caprun")
-
-            run_resp = dispatch_jsonrpc(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "run_job",
-                        "arguments": {
-                            "command": [sys.executable, "-c", "print('hello-mcp')"],
-                            "cwd": tmp,
-                            "no_snapshot": True,
-                            "wait_s": 10.0,
-                        },
-                    },
-                },
-                default_target_uri="local",
-                state_dir=state_dir,
-            )
-            assert run_resp is not None
-            self.assertFalse(run_resp["result"]["isError"])
-            body = json.loads(run_resp["result"]["content"][0]["text"])
-            self.assertEqual(body["state"], "succeeded")
-            self.assertIn("hello-mcp", "\n".join(body["tail"]))
-
-    def test_ui_readonly_and_host_header_protection(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            state_dir = str(Path(tmp) / "state")
-            hub = TargetHub([("local", "local")], state_dir=state_dir)
-            hub.start()
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(hub, 0))
-            port = srv.server_address[1]
-            # Rebind handler with exact bound port
-            srv.RequestHandlerClass = make_handler(hub, port)
+            srv, hub, port = create_ui_server(targets=[("local", "local")], port=0, state_dir=state_dir)
+            self.assertGreater(port, 0)
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
             try:
-                time.sleep(0.4)
-                # Valid GET /
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
                 r1 = conn.getresponse()
                 html = r1.read().decode("utf-8")
+                hdrs = {k.lower(): v for k, v in r1.getheaders()}
                 self.assertEqual(r1.status, 200)
-                self.assertIn("Read-Only Local Board", html)
-                self.assertIn("Content-Security-Policy", dict(r1.getheaders()))
+                self.assertIn("Who Is Doing What Right Now", html)
+                csp = hdrs.get("content-security-policy", "")
+                self.assertIn("nonce-", csp)
+                self.assertNotIn("unsafe-inline", csp)
+                self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
 
-                # Valid GET /api/snapshot
-                conn.request("GET", "/api/snapshot", headers={"Host": f"127.0.0.1:{port}"})
-                r2 = conn.getresponse()
-                snap = json.loads(r2.read().decode("utf-8"))
-                self.assertEqual(r2.status, 200)
-                self.assertIn("targets", snap)
+                # Poll snapshot until local stream populates host
+                deadline = time.monotonic() + 5.0
+                snap = {}
+                while time.monotonic() < deadline:
+                    conn.request("GET", "/api/snapshot", headers={"Host": f"127.0.0.1:{port}"})
+                    r2 = conn.getresponse()
+                    snap = json.loads(r2.read().decode("utf-8"))
+                    if snap.get("targets", {}).get("local", {}).get("host"):
+                        break
+                    time.sleep(0.1)
+                self.assertIn("host", snap["targets"]["local"])
 
-                # Mutation rejected (405)
+                # Mutation blocked (405)
                 conn.request("POST", "/api/snapshot", headers={"Host": f"127.0.0.1:{port}"})
                 r3 = conn.getresponse()
                 r3.read()
@@ -98,35 +109,177 @@ class TestMCPAndUI(unittest.TestCase):
                 r4 = conn.getresponse()
                 r4.read()
                 self.assertEqual(r4.status, 403)
+
+                # Cross-site fetch blocked (403)
+                conn.request(
+                    "GET",
+                    "/api/snapshot",
+                    headers={"Host": f"127.0.0.1:{port}", "Sec-Fetch-Site": "cross-site"},
+                )
+                r5 = conn.getresponse()
+                r5.read()
+                self.assertEqual(r5.status, 403)
                 conn.close()
             finally:
                 hub.stop()
                 srv.shutdown()
                 srv.server_close()
 
-    def test_pretool_hook_blocks_bare_pytest_and_allows_caprun(self) -> None:
+    def test_pretool_hook_precision_recall_and_file_sync(self) -> None:
         hook_path = Path(__file__).resolve().parents[1] / "examples" / "hooks" / "claude_pretool.py"
-        ev_block = json.dumps({"tool_input": {"command": "pytest -n auto tests/"}})
-        p1 = subprocess.run(
-            [sys.executable, str(hook_path)],
-            input=ev_block,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        out1 = json.loads(p1.stdout)
-        self.assertEqual(out1["hookSpecificOutput"]["permissionDecision"], "deny")
-        self.assertIn("caprun run --preset test", out1["hookSpecificOutput"]["permissionDecisionReason"])
+        # Byte-identical sync between hooks.py and examples/hooks/claude_pretool.py
+        self.assertEqual(hook_path.read_text(encoding="utf-8"), hooks.HOOK_SCRIPT)
 
-        ev_allow = json.dumps({"tool_input": {"command": "caprun run --preset test -- pytest -q"}})
-        p2 = subprocess.run(
-            [sys.executable, str(hook_path)],
-            input=ev_allow,
-            text=True,
-            capture_output=True,
-            check=True,
+        # Ensure a fake caprun binary is in PATH for hook test
+        with tempfile.TemporaryDirectory() as fake_bin:
+            cap = Path(fake_bin) / "caprun"
+            cap.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(cap, 0o755)
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+            def run_hook(cmd: str) -> str:
+                p = subprocess.run(
+                    [sys.executable, str(hook_path)],
+                    input=json.dumps({"tool_input": {"command": cmd}}),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=True,
+                )
+                return p.stdout.strip()
+
+            # MUST ALLOW (zero false positives!)
+            for ok_cmd in (
+                'git commit -m "lint; pytest flaky"',
+                'rg "unittest|pytest" .',
+                "pytest --version",
+                "python scripts/constraint_check.py",
+                "uv run ruff check src/trainer.py",
+                "make build-js",
+                "caprun run --preset test -- pytest -q",
+            ):
+                self.assertEqual(run_hook(ok_cmd), "", f"False positive on: {ok_cmd}")
+
+            # MUST DENY & REWRITE ONLY MATCHED SEGMENT (preserving 2>&1, globs, and env VAR=val!)
+            for heavy_cmd, expected_sub in (
+                ("pytest -n auto", "caprun run --preset test -- pytest -n auto"),
+                ("pytest 2>&1 | tail -20", "caprun run --preset test -- pytest 2>&1 | tail -20"),
+                ("python -m pytest tests/", "caprun run --preset test -- python -m pytest tests/"),
+                ("PYTHONPATH=src pytest -q", "caprun run --preset test -- env PYTHONPATH=src pytest -q"),
+                ("uv run --extra dev pytest", "caprun run --preset test -- uv run --extra dev pytest"),
+                ("caprun status; pytest -n auto", "caprun status; caprun run --preset test -- pytest -n auto"),
+                ("cd backend && pytest -q", "cd backend && caprun run --preset test -- pytest -q"),
+                ("python run_backtest.py --days 30", "caprun run --preset backtest -- python run_backtest.py --days 30"),
+            ):
+                out = run_hook(heavy_cmd)
+                self.assertTrue(out, f"False negative on: {heavy_cmd}")
+                parsed = json.loads(out)
+                self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertIn(expected_sub, parsed["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_config_and_identity_hardening(self) -> None:
+        # Target normalization rejects option injection & unknown schemes
+        with self.assertRaises(config.ConfigError):
+            config.normalize_target_uri("-oProxyCommand=id")
+        with self.assertRaises(config.ConfigError):
+            config.normalize_target_uri("http://example.com")
+        self.assertEqual(config.normalize_target_uri("mybox"), "ssh://mybox")
+
+        # Reverse-lookup alias for [shared.data] when user passes ssh://my-linux-box
+        cfg = {
+            "targets": {"box": {"ssh": "ssh://my-linux-box"}},
+            "shared": {"data": {"path": "data", "box": "/data/quant", "mode": "ro"}},
+        }
+        alias, uri = config.resolve_target("ssh://my-linux-box", cfg)
+        self.assertEqual((alias, uri), ("box", "ssh://my-linux-box"))
+        links = config.resolve_shared_links(cfg, alias, uri)
+        self.assertEqual(links["data"]["target_path"], "/data/quant")
+
+        # Identity basename matching: path with spaces containing 'claude' does NOT match as claude agent!
+        self.assertIsNone(
+            identity._match_agent_from_proc(
+                "/Users/me/claude projects/.venv/bin/python",
+                "/Users/me/claude projects/.venv/bin/python app.py",
+            )
         )
-        self.assertEqual(p2.stdout.strip(), "")
+        self.assertEqual(
+            identity._match_agent_from_proc("/usr/local/bin/node", "/usr/local/bin/node /usr/local/bin/gemini --help"),
+            "gemini",
+        )
+        self.assertEqual(identity._match_agent_from_proc("/opt/bin/claude", "/opt/bin/claude -p hello"), "claude")
+
+    def test_job_index_isolation_and_mcp_auto_resolve(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="caprun-idx-") as tmp:
+            xdg = str(Path(tmp) / "xdg_state")
+            state_dir = str(Path(tmp) / "worker_state")
+            work = Path(tmp) / "work"
+            work.mkdir()
+            old_xdg = os.environ.get("XDG_STATE_HOME")
+            old_cap = os.environ.get("CAPRUN_STATE_DIR")
+            os.environ["XDG_STATE_HOME"] = xdg
+            os.environ.pop("CAPRUN_STATE_DIR", None)
+            try:
+                # 1. Record a remote job target and verify lookup works cleanly in local XDG_STATE_HOME
+                cli.record_job_target("abcdef123456", "box", "ssh://my-box")
+                self.assertEqual(cli.find_indexed_job_target("abcdef"), ("box", "ssh://my-box"))
+                self.assertTrue((Path(xdg) / "caprun" / "job_index.json").is_file())
+                self.assertIsNone(cli.find_indexed_job_target("ffffff"))
+
+                # 2. MCP run_job on explicit target="local" records job_id -> local;
+                #    follow-up wait_job WITHOUT target auto-resolves to local even if default_target_uri is remote!
+                run_resp = dispatch_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "run_job",
+                            "arguments": {
+                                "command": [sys.executable, "-c", "print('mcp-auto-ok')"],
+                                "cwd": str(work),
+                                "target": "local",
+                                "no_snapshot": True,
+                                "wait_s": 0,
+                            },
+                        },
+                    },
+                    default_target_alias="box",
+                    default_target_uri="ssh://unreachable.invalid",
+                    state_dir=state_dir,
+                )
+                assert run_resp is not None
+                payload = json.loads(run_resp["result"]["content"][0]["text"])
+                self.assertTrue(payload["ok"], payload)
+                jid = payload["job_id"]
+                self.assertEqual(cli.find_indexed_job_target(jid), ("local", "local"))
+
+                wait_resp = dispatch_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "wait_job",
+                            "arguments": {"job_id": jid, "timeout_s": 10.0},
+                        },
+                    },
+                    default_target_alias="box",
+                    default_target_uri="ssh://unreachable.invalid",
+                    state_dir=state_dir,
+                )
+                assert wait_resp is not None
+                wdata = json.loads(wait_resp["result"]["content"][0]["text"])
+                self.assertTrue(wdata["ok"], wdata)
+                self.assertEqual(wdata["state"], "succeeded")
+                self.assertIn("mcp-auto-ok", "\n".join(wdata["tail"]))
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_STATE_HOME", None)
+                else:
+                    os.environ["XDG_STATE_HOME"] = old_xdg
+                if old_cap is not None:
+                    os.environ["CAPRUN_STATE_DIR"] = old_cap
 
 
 if __name__ == "__main__":

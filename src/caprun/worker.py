@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """Self-contained caprun target worker (Python 3.9+ stdlib only, zero external imports).
 
-This file runs both locally (imported or invoked directly) and on remote Linux hosts
-(uploaded atomically by content hash over SSH into ~/.local/share/caprun/).
-All persistent job state lives on the target machine in SQLite WAL.
+Runs both locally and on remote Linux hosts (uploaded atomically by content hash over SSH).
+All persistent state lives on the target machine in SQLite WAL; the dispatcher is the
+sole state-transition writer for launching/running/stopping jobs and reconciles on startup.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
-import errno
 import fcntl
-import glob
+import fnmatch
 import hashlib
 import io
 import json
@@ -33,22 +32,29 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-WORKER_PROTOCOL_VERSION = 1
+WORKER_PROTOCOL_VERSION = 2
+SCHEMA_VERSION = 2
 DISPATCH_IDLE_GRACE_S = 20.0
+STARVATION_HEAD_WAIT_S = 30.0
 DEFAULT_RAM_RESERVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety headroom
+DEFAULT_MEM_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB fallback cap
+MAX_PULL_TAR_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap for inline pull
 TERMINAL_STATES = frozenset(
     {"succeeded", "failed", "oom_killed", "vram_killed", "timed_out", "canceled"}
 )
-ACTIVE_STATES = frozenset({"queued", "running"})
+LIVE_STATES = frozenset({"launching", "running", "stopping"})
+ACTIVE_STATES = frozenset({"queued", "launching", "running", "stopping"})
+JOB_ID_RE = re.compile(r"^[0-9a-f]{6,12}$")
+PROJECT_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+SAFE_BASE_ENV_KEYS = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "SHELL")
 
 
 # ---------------------------------------------------------------------------
-# Formatting & Parsing Helpers
+# Formatting, Parsing & Path Helpers
 # ---------------------------------------------------------------------------
 
 
 def parse_bytes(val: Any) -> int:
-    """Parse human memory string like '32G', '512M', '1.5GiB', or integer bytes."""
     if val is None or val == "":
         return 0
     if isinstance(val, (int, float)):
@@ -91,7 +97,6 @@ def format_bytes(n: Optional[int]) -> str:
 
 
 def parse_duration(val: Any) -> int:
-    """Parse duration like '30m', '2h', '90s', or integer seconds."""
     if val is None or val == "":
         return 3600
     if isinstance(val, (int, float)):
@@ -110,6 +115,25 @@ def now_ts() -> float:
     return time.time()
 
 
+def is_within(child: Path, parent: Path) -> bool:
+    """Safe path containment check (avoids prefix collision like slots/1 vs slots/10)."""
+    try:
+        c = os.path.realpath(str(child))
+        p = os.path.realpath(str(parent))
+        return os.path.commonpath([c, p]) == p
+    except ValueError:
+        return False
+
+
+def validate_rel_subpath(rel: str) -> str:
+    if not rel:
+        return ""
+    p = Path(rel)
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Unsafe relative path: {rel!r}")
+    return str(p)
+
+
 def state_root(override: Optional[str] = None) -> Path:
     if override:
         p = Path(override).expanduser()
@@ -121,18 +145,28 @@ def state_root(override: Optional[str] = None) -> Path:
             p = Path(xdg).expanduser() / "caprun"
         else:
             p = Path.home() / ".local" / "state" / "caprun"
-    p.mkdir(parents=True, exist_ok=True)
+    p.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(p, 0o700)
+    except OSError:
+        pass
     return p
+
+
+def _worker_self_hash() -> str:
+    try:
+        return hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()[:16]
+    except OSError:
+        return "unknown"
 
 
 def _atomic_write_json(path: Path, data: Any, mode: Optional[int] = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
-        if mode is not None:
-            os.fchmod(fd, mode)
+        os.fchmod(fd, mode if mode is not None else 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+            json.dump(data, f, ensure_ascii=True, indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_name, str(path))
@@ -144,9 +178,34 @@ def _atomic_write_json(path: Path, data: Any, mode: Optional[int] = None) -> Non
         raise
 
 
+def _unlink_quiet(path: Optional[Path]) -> None:
+    if not path:
+        return
+    try:
+        if path.exists() or path.is_symlink():
+            path.unlink()
+    except OSError:
+        pass
+
+
 # ---------------------------------------------------------------------------
-# System & Hardware Telemetry (Linux cgroup v2 + macOS/POSIX + NVIDIA)
+# System & Hardware Telemetry
 # ---------------------------------------------------------------------------
+
+
+def _c_locale_env() -> Dict[str, str]:
+    env = {
+        k: os.environ[k]
+        for k in ("PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+        if k in os.environ
+    }
+    if sys.platform == "linux" and "XDG_RUNTIME_DIR" not in env:
+        rt = f"/run/user/{os.getuid()}"
+        if os.path.isdir(rt):
+            env["XDG_RUNTIME_DIR"] = rt
+    env["LC_ALL"] = "C"
+    env["TZ"] = "UTC"
+    return env
 
 
 def _run_cmd(
@@ -181,14 +240,41 @@ def _run_cmd(
         return (1, "", str(exc))
 
 
+def read_boot_id() -> str:
+    """Stable identifier for the current OS boot (detects rebooted stale POSIX jobs)."""
+    if sys.platform == "linux":
+        try:
+            return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    if sys.platform == "darwin":
+        rc, out, _ = _run_cmd(["sysctl", "-n", "kern.boottime"], env=_c_locale_env(), timeout=3.0)
+        if rc == 0:
+            return " ".join(out.strip().split())
+    return ""
+
+
+def get_allowed_cpus() -> List[int]:
+    """Return logical CPUs available to this process (respects container cpusets)."""
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            cpus = sorted(os.sched_getaffinity(0))
+            if cpus:
+                return cpus
+        except OSError:
+            pass
+    return list(range(os.cpu_count() or 1))
+
+
 def detect_cpu_groups() -> List[List[int]]:
-    """Group logical CPU IDs by physical core (SMT siblings together) on Linux."""
-    ncpu = os.cpu_count() or 1
+    """Group allowed logical CPU IDs by physical core (SMT siblings together) on Linux."""
+    allowed = get_allowed_cpus()
+    allowed_set = set(allowed)
     if sys.platform != "linux":
-        return [[i] for i in range(ncpu)]
+        return [[c] for c in allowed]
     groups: List[List[int]] = []
     seen = set()
-    for cpu_id in range(ncpu):
+    for cpu_id in allowed:
         if cpu_id in seen:
             continue
         sib_file = Path(f"/sys/devices/system/cpu/cpu{cpu_id}/topology/thread_siblings_list")
@@ -205,13 +291,13 @@ def detect_cpu_groups() -> List[List[int]]:
                         siblings.append(int(part))
             except Exception:
                 siblings = [cpu_id]
+        siblings = sorted(c for c in set(siblings or [cpu_id]) if c in allowed_set)
         if not siblings:
             siblings = [cpu_id]
-        siblings = sorted(set(siblings))
         for s in siblings:
             seen.add(s)
         groups.append(siblings)
-    return groups or [[i] for i in range(ncpu)]
+    return groups or [[c] for c in allowed]
 
 
 def read_host_memory() -> Tuple[int, int]:
@@ -232,24 +318,23 @@ def read_host_memory() -> Tuple[int, int]:
 
     if sys.platform == "darwin":
         total = 0
-        rc, out, _ = _run_cmd(["sysctl", "-n", "hw.memsize"])
+        rc, out, _ = _run_cmd(["sysctl", "-n", "hw.memsize"], env=_c_locale_env())
         if rc == 0 and out.strip().isdigit():
             total = int(out.strip())
         avail = 0
-        rc2, vm_out, _ = _run_cmd(["vm_stat"])
+        rc2, vm_out, _ = _run_cmd(["vm_stat"], env=_c_locale_env())
         if rc2 == 0:
             page_size = 4096
             m_ps = re.search(r"page size of (\d+) bytes", vm_out)
             if m_ps:
                 page_size = int(m_ps.group(1))
-            pages = {}
+            pages: Dict[str, int] = {}
             for line in vm_out.splitlines():
                 if ":" in line:
                     k, v = line.split(":", 1)
                     v_clean = v.strip().rstrip(".")
                     if v_clean.isdigit():
                         pages[k.strip()] = int(v_clean)
-            # Free + inactive + speculative + purgeable approximates immediately reclaimable RAM
             free_pages = (
                 pages.get("Pages free", 0)
                 + pages.get("Pages inactive", 0)
@@ -270,7 +355,6 @@ def read_host_loadavg() -> Tuple[float, float, float]:
 
 
 def read_nvidia_gpus() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Return (gpus, compute_procs) from nvidia-smi, or ([], []) if unavailable."""
     if not shutil.which("nvidia-smi"):
         return ([], [])
     rc, out, _ = _run_cmd(
@@ -279,6 +363,7 @@ def read_nvidia_gpus() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
             "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu",
             "--format=csv,noheader,nounits",
         ],
+        env=_c_locale_env(),
         timeout=4.0,
     )
     if rc != 0 or not out.strip():
@@ -319,6 +404,7 @@ def read_nvidia_gpus() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
             "--query-compute-apps=pid,gpu_uuid,used_gpu_memory",
             "--format=csv,noheader,nounits",
         ],
+        env=_c_locale_env(),
         timeout=4.0,
     )
     if rc2 == 0 and out2.strip():
@@ -339,9 +425,10 @@ def read_nvidia_gpus() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
 
 
 def detect_systemd_capabilities() -> Dict[str, Any]:
-    """Check whether rootless systemd user transient service + cgroup v2 cpu/memory work."""
+    """Check whether rootless systemd user transient service + cgroup v2 memory work."""
     info: Dict[str, Any] = {
         "available": False,
+        "has_cpu_controller": False,
         "controllers": [],
         "linger": "unknown",
         "reason": "",
@@ -352,7 +439,7 @@ def detect_systemd_capabilities() -> Dict[str, Any]:
     if not shutil.which("systemd-run") or not shutil.which("systemctl"):
         info["reason"] = "systemd-run or systemctl not found"
         return info
-    rc, out, err = _run_cmd(["systemctl", "--user", "is-system-running"], timeout=4.0)
+    rc, out, err = _run_cmd(["systemctl", "--user", "is-system-running"], env=_c_locale_env(), timeout=4.0)
     state = (out or err).strip()
     if state not in ("running", "degraded"):
         info["reason"] = f"systemd user manager state={state!r}"
@@ -366,18 +453,27 @@ def detect_systemd_capabilities() -> Dict[str, Any]:
         except OSError:
             pass
     info["controllers"] = controllers
-    if "memory" not in controllers or "cpu" not in controllers:
-        info["reason"] = f"cgroup v2 controllers missing cpu/memory: {controllers}"
+    if "memory" not in controllers:
+        info["reason"] = f"cgroup v2 memory controller not delegated: {controllers}"
         return info
-    rc_l, out_l, _ = _run_cmd(["loginctl", "show-user", str(uid), "-p", "Linger"], timeout=3.0)
+    info["has_cpu_controller"] = "cpu" in controllers
+    rc_l, out_l, _ = _run_cmd(["loginctl", "show-user", str(uid), "-p", "Linger"], env=_c_locale_env(), timeout=3.0)
     if rc_l == 0 and "=" in out_l:
         info["linger"] = out_l.strip().split("=", 1)[1].strip()
     info["available"] = True
     return info
 
 
+def parse_systemd_show(output: str) -> Dict[str, str]:
+    kv: Dict[str, str] = {}
+    for line in output.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+    return kv
+
+
 def read_self_cgroup_path() -> Optional[Path]:
-    """Return /sys/fs/cgroup/<rel> for the current process on Linux cgroup v2."""
     if sys.platform != "linux":
         return None
     try:
@@ -394,8 +490,7 @@ def read_self_cgroup_path() -> Optional[Path]:
 
 
 def read_unit_cgroup_path(unit_name: str) -> Optional[Path]:
-    """Return /sys/fs/cgroup/<rel> for a systemd user service unit."""
-    if sys.platform != "linux":
+    if sys.platform != "linux" or not unit_name:
         return None
     uid = os.getuid()
     direct = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit_name}")
@@ -403,6 +498,7 @@ def read_unit_cgroup_path(unit_name: str) -> Optional[Path]:
         return direct
     rc, out, _ = _run_cmd(
         ["systemctl", "--user", "show", unit_name, "-p", "ControlGroup", "--value"],
+        env=_c_locale_env(),
         timeout=3.0,
     )
     if rc == 0 and out.strip():
@@ -413,7 +509,6 @@ def read_unit_cgroup_path(unit_name: str) -> Optional[Path]:
 
 
 def read_cgroup_mem(cg_path: Optional[Path]) -> Tuple[int, int]:
-    """Return (current_bytes, peak_bytes) from a Linux cgroup v2 directory."""
     if not cg_path or not cg_path.exists():
         return (0, 0)
     cur = 0
@@ -434,7 +529,6 @@ def read_cgroup_mem(cg_path: Optional[Path]) -> Tuple[int, int]:
 
 
 def read_cgroup_oom_kills(cg_path: Optional[Path]) -> int:
-    """Return count of kernel cgroup v2 OOM kills from memory.events."""
     if not cg_path or not cg_path.exists():
         return 0
     total = 0
@@ -467,22 +561,57 @@ def read_cgroup_pids(cg_path: Optional[Path]) -> set:
 
 
 def read_proc_start_time(pid: int) -> str:
-    """Read OS process start timestamp string for PID-reuse-safe verification."""
-    rc, out, _ = _run_cmd(["ps", "-o", "lstart=", "-p", str(pid)], timeout=3.0)
+    """Locale-independent start identifier for PID-reuse detection."""
+    if sys.platform == "linux":
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            rp = raw.rfind(")")
+            if rp > 0:
+                fields = raw[rp + 2 :].split()
+                if len(fields) > 19:
+                    return f"linux:{fields[19]}"
+        except OSError:
+            return ""
+    rc, out, _ = _run_cmd(["ps", "-o", "lstart=", "-p", str(pid)], env=_c_locale_env(), timeout=3.0)
     if rc == 0:
         return " ".join(out.strip().split())
     return ""
 
 
-def read_pgid_stats(pgid: int) -> Tuple[bool, int, float, set]:
-    """Return (alive, total_rss_bytes, total_cpu_pct, pids) for a POSIX process group."""
-    rc, out, _ = _run_cmd(["ps", "-ax", "-o", "pid=,pgid=,rss=,%cpu="], timeout=4.0)
+def _linux_pid_has_job_env(pid: int, job_id: str) -> Optional[bool]:
+    """Return True/False if /proc/<pid>/environ readable, or None if inaccessible."""
+    if sys.platform != "linux":
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+        needle = f"CAPRUN_JOB_ID={job_id}".encode("utf-8")
+        return needle in raw.split(b"\x00")
+    except OSError:
+        return None
+
+
+def _linux_pid_pss_bytes(pid: int) -> Optional[int]:
+    if sys.platform != "linux":
+        return None
+    try:
+        for line in Path(f"/proc/{pid}/smaps_rollup").read_text(encoding="utf-8").splitlines():
+            if line.startswith("Pss:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def snapshot_all_posix_pgids() -> Optional[Dict[int, Dict[str, Any]]]:
+    """Single `ps` pass per tick returning per-pgid rss/cpu/pids, or None if ps failed."""
+    rc, out, _ = _run_cmd(
+        ["ps", "-ax", "-o", "pid=", "-o", "pgid=", "-o", "rss=", "-o", "%cpu="],
+        env=_c_locale_env(),
+        timeout=4.0,
+    )
     if rc != 0:
-        return (False, 0, 0.0, set())
-    alive = False
-    rss_kb = 0
-    cpu_pct = 0.0
-    pids = set()
+        return None
+    by_pgid: Dict[int, Dict[str, Any]] = {}
     for line in out.splitlines():
         parts = line.split()
         if len(parts) < 4:
@@ -490,19 +619,30 @@ def read_pgid_stats(pgid: int) -> Tuple[bool, int, float, set]:
         try:
             pid_i = int(parts[0])
             pg_i = int(parts[1])
-            if pg_i != pgid:
-                continue
-            alive = True
-            pids.add(pid_i)
-            rss_kb += int(parts[2])
-            cpu_pct += float(parts[3])
+            rss_b = int(parts[2]) * 1024
+            cpu_p = float(parts[3])
         except ValueError:
             continue
-    return (alive, rss_kb * 1024, cpu_pct, pids)
+        entry = by_pgid.setdefault(pg_i, {"rss_bytes": 0, "cpu_pct": 0.0, "pids": set()})
+        entry["pids"].add(pid_i)
+        pss = _linux_pid_pss_bytes(pid_i)
+        entry["rss_bytes"] += pss if pss is not None else rss_b
+        entry["cpu_pct"] += cpu_p
+    return by_pgid
+
+
+def pgid_is_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 # ---------------------------------------------------------------------------
-# SQLite WAL Ledger (Target-Local Single Source of Truth)
+# SQLite WAL Ledger & Schema Migration
 # ---------------------------------------------------------------------------
 
 SCHEMA_SQL = """
@@ -517,13 +657,16 @@ CREATE TABLE IF NOT EXISTS jobs (
     cwd TEXT NOT NULL,
     subdir TEXT NOT NULL DEFAULT '',
     project_id TEXT NOT NULL DEFAULT '',
+    project_name TEXT NOT NULL DEFAULT '',
     git_branch TEXT NOT NULL DEFAULT '',
     git_commit TEXT NOT NULL DEFAULT '',
+    git_dirty INTEGER NOT NULL DEFAULT 0,
     use_slot INTEGER NOT NULL DEFAULT 0,
     slot_id INTEGER,
     clean_slot INTEGER NOT NULL DEFAULT 0,
     snapshot_path TEXT NOT NULL DEFAULT '',
     shared_links_json TEXT NOT NULL DEFAULT '{}',
+    base_env_json TEXT NOT NULL DEFAULT '{}',
     locks_json TEXT NOT NULL DEFAULT '[]',
     setup_cmd TEXT NOT NULL DEFAULT '',
     verify_import TEXT NOT NULL DEFAULT '',
@@ -536,7 +679,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     timeout_s INTEGER NOT NULL DEFAULT 3600,
     launcher TEXT NOT NULL DEFAULT 'posix',
     state TEXT NOT NULL DEFAULT 'queued',
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    cancel_requester TEXT NOT NULL DEFAULT '',
     wait_reason TEXT NOT NULL DEFAULT '',
+    boot_id TEXT NOT NULL DEFAULT '',
     unit_name TEXT NOT NULL DEFAULT '',
     pid INTEGER,
     pgid INTEGER,
@@ -548,6 +694,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     cur_cpu_pct REAL NOT NULL DEFAULT 0.0,
     cur_vram_bytes INTEGER NOT NULL DEFAULT 0,
     peak_vram_bytes INTEGER NOT NULL DEFAULT 0,
+    ram_over_ticks INTEGER NOT NULL DEFAULT 0,
     vram_over_ticks INTEGER NOT NULL DEFAULT 0,
     exit_code INTEGER,
     error_detail TEXT NOT NULL DEFAULT '',
@@ -588,11 +735,26 @@ CREATE TABLE IF NOT EXISTS host_budget (
     ram_reserve_bytes INTEGER,
     max_slots_per_project INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
+
+MIGRATE_V2_COLUMNS = [
+    ("project_name", "TEXT NOT NULL DEFAULT ''"),
+    ("git_dirty", "INTEGER NOT NULL DEFAULT 0"),
+    ("base_env_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
+    ("cancel_requester", "TEXT NOT NULL DEFAULT ''"),
+    ("boot_id", "TEXT NOT NULL DEFAULT ''"),
+    ("ram_over_ticks", "INTEGER NOT NULL DEFAULT 0"),
+]
 
 
 def open_db(root: Path) -> sqlite3.Connection:
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
     db_path = root / "state.db"
     conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
@@ -600,6 +762,14 @@ def open_db(root: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=10000;")
     conn.executescript(SCHEMA_SQL)
+
+    ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if ver < SCHEMA_VERSION:
+        existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        for col_name, col_def in MIGRATE_V2_COLUMNS:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_def}")
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     return conn
 
 
@@ -608,7 +778,6 @@ def log_event(conn: sqlite3.Connection, kind: str, message: str, agent_name: str
         "INSERT INTO events (ts, kind, agent_name, job_id, message) VALUES (?, ?, ?, ?, ?)",
         (now_ts(), kind, agent_name, job_id, message),
     )
-    # Keep event log bounded
     conn.execute(
         "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 400)"
     )
@@ -640,7 +809,7 @@ def get_host_budget(conn: sqlite3.Connection, total_cpu: int, total_ram: int) ->
 
 
 # ---------------------------------------------------------------------------
-# Admission Control Math (min(ledger, measured) across CPU, RAM, GPU, Locks)
+# Admission Control Math (min(ledger, measured) + unallocated lease accounting)
 # ---------------------------------------------------------------------------
 
 
@@ -660,7 +829,6 @@ def select_pinned_cpus(
     total_free = sum(len(g) for g in free_groups)
     if total_free < requested_cpus:
         return None
-    # Prefer intact physical cores first (largest free sibling group first)
     free_groups.sort(key=lambda g: (-len(g), g[0]))
     picked: List[int] = []
     for grp in free_groups:
@@ -682,19 +850,20 @@ def evaluate_admission(
     cpu_groups: List[List[int]],
     gpus: List[Dict[str, Any]],
     has_idle_or_creatable_slot: bool,
-) -> Tuple[bool, str, List[int], List[int]]:
-    """Pure admission decision using min(ledger, measured).
+) -> Tuple[bool, str, str, List[int], List[int]]:
+    """Pure admission decision using min(ledger, measured) including unallocated leases.
 
-    Returns (admitted, wait_reason, pinned_cpus, assigned_gpus).
+    Returns (admitted, block_kind, wait_reason, pinned_cpus, assigned_gpus)
+    where block_kind is one of '', 'lock', 'slot', 'cpu', 'ram', 'gpu'.
     """
     req_cpu = max(1, int(job["req_cpu"]))
     req_mem = max(0, int(job["req_mem_bytes"]))
     req_gpu_count = max(0, int(job["req_gpu_count"]))
     req_gpu_mem = max(0, int(job["req_gpu_mem_bytes"]))
-    req_gpu_indices = list(job.get("req_gpu_indices") or [])
+    req_gpu_indices = [int(x) for x in (job.get("req_gpu_indices") or [])]
     req_locks = set(job.get("locks") or [])
 
-    # 1. Named locks (exclusive shared links, ports, custom locks)
+    # 1. Named locks
     held_locks: Dict[str, Dict[str, Any]] = {}
     for rj in running_jobs:
         for lk in rj.get("locks") or []:
@@ -704,14 +873,15 @@ def evaluate_admission(
             holder = held_locks[lk]
             return (
                 False,
+                "lock",
                 f"Waiting for lock '{lk}' (held by {holder['agent_name']} job {holder['job_id'][:8]})",
                 [],
                 [],
             )
 
-    # 2. Warm slot availability
+    # 2. Warm slot
     if job.get("use_slot") and not has_idle_or_creatable_slot:
-        return (False, "Waiting for a warm project slot to free up", [], [])
+        return (False, "slot", "Waiting for a warm project slot to free up", [], [])
 
     # 3. CPU budget + core pinning
     used_cpu_count = sum(max(1, int(rj["req_cpu"])) for rj in running_jobs)
@@ -723,6 +893,7 @@ def evaluate_admission(
     if req_cpu > avail_cpu_budget:
         return (
             False,
+            "cpu",
             f"Waiting for CPU: needs {req_cpu}c, {max(0, avail_cpu_budget)}c free in budget ({used_cpu_count}c used)",
             [],
             [],
@@ -731,17 +902,21 @@ def evaluate_admission(
     if pinned is None:
         return (
             False,
+            "cpu",
             f"Waiting for CPU cores: needs {req_cpu}c, {max(0, host_total_cpu - len(used_cpus))}c unpinned",
             [],
             [],
         )
 
-    # 4. RAM: min(budget - sum(req_mem), measured_avail - reserve)
+    # 4. RAM: min(budget - sum(req_mem), measured_avail - reserve - unallocated_leases)
     if req_mem > 0:
         ledger_used_ram = sum(max(0, int(rj["req_mem_bytes"])) for rj in running_jobs)
         ledger_free_ram = budget["max_mem_bytes"] - ledger_used_ram
-        measured_free_ram = host_avail_ram - budget["ram_reserve_bytes"]
-        # External RAM estimate for human-friendly wait reason
+        unallocated_ram_leases = sum(
+            max(0, int(rj["req_mem_bytes"]) - int(rj.get("cur_mem_bytes", 0)))
+            for rj in running_jobs
+        )
+        measured_free_ram = host_avail_ram - budget["ram_reserve_bytes"] - unallocated_ram_leases
         active_actual_ram = sum(max(0, int(rj.get("cur_mem_bytes", 0))) for rj in running_jobs)
         used_total_ram = max(0, host_total_ram - host_avail_ram)
         ext_ram = max(0, used_total_ram - active_actual_ram)
@@ -753,14 +928,21 @@ def evaluate_admission(
             )
             if ext_ram > 512 * 1024 * 1024:
                 reason += f" ({format_bytes(ext_ram)} external)"
-            return (False, reason, [], [])
+            return (False, "ram", reason, [], [])
 
-    # 5. GPU: measured_free - sum(max(0, req_i - cur_usage_i))
+    # 5. GPU: whole-GPU exclusivity + per-GPU free VRAM minus unallocated leases
     assigned_gpus: List[int] = []
     if req_gpu_count > 0 or req_gpu_mem > 0:
         needed_gpus = max(1, req_gpu_count)
         if not gpus:
-            return (False, "Waiting for GPU: no NVIDIA GPUs detected on target", [], [])
+            return (False, "gpu", "Waiting for GPU: no NVIDIA GPUs detected on target", [], [])
+
+        exclusive_gpus = set()
+        for rj in running_jobs:
+            ag = [int(x) for x in (rj.get("assigned_gpus") or [])]
+            if ag and int(rj.get("req_gpu_mem_bytes", 0)) == 0:
+                exclusive_gpus.update(ag)
+
         candidates = []
         best_eff_free = 0
         best_ext = 0
@@ -768,11 +950,15 @@ def evaluate_admission(
             gidx = int(g["index"])
             if req_gpu_indices and gidx not in req_gpu_indices:
                 continue
+            if gidx in exclusive_gpus:
+                continue
             unallocated_reserved = 0
             managed_cur = 0
+            has_any_managed = False
             for rj in running_jobs:
                 ag = [int(x) for x in (rj.get("assigned_gpus") or [])]
                 if gidx in ag:
+                    has_any_managed = True
                     per_gpu_req = int(rj["req_gpu_mem_bytes"])
                     per_gpu_cur = int(rj.get("cur_vram_bytes", 0)) // max(1, len(ag))
                     managed_cur += per_gpu_cur
@@ -784,9 +970,8 @@ def evaluate_admission(
                 best_ext = ext_vram
             elif best_eff_free == 0 and ext_vram > best_ext:
                 best_ext = ext_vram
-            # Also honor exclusive GPU request when req_gpu_mem == 0 (whole GPU)
             if req_gpu_mem == 0:
-                if any(gidx in [int(x) for x in (rj.get("assigned_gpus") or [])] for rj in running_jobs):
+                if has_any_managed:
                     continue
                 if int(g["free_bytes"]) < int(g["total_bytes"] * 0.5):
                     continue
@@ -803,31 +988,27 @@ def evaluate_admission(
             )
             if best_ext > 256 * 1024 * 1024:
                 reason += f" ({format_bytes(best_ext)} external)"
-            return (False, reason, [], [])
+            return (False, "gpu", reason, [], [])
         assigned_gpus = [c[1] for c in candidates[:needed_gpus]]
 
-    return (True, "", pinned, assigned_gpus)
+    return (True, "", "", pinned, assigned_gpus)
 
 
 # ---------------------------------------------------------------------------
-# Warm Slot Pool & Snapshot Extraction
+# Warm Slot Pool & Snapshot Extraction (Lock-Free Checkout!)
 # ---------------------------------------------------------------------------
 
 
-def prepare_warm_slot(
+def claim_warm_slot_in_tx(
     conn: sqlite3.Connection,
     root: Path,
-    job_row: sqlite3.Row,
+    project_id: str,
+    job_id: str,
     budget: Dict[str, int],
 ) -> Tuple[int, Path]:
-    """Claim an idle warm slot (preferring non-failed slots) and unpack snapshot into it."""
-    project_id = job_row["project_id"]
-    job_id = job_row["job_id"]
-    clean_slot = bool(job_row["clean_slot"])
-    snapshot_path = job_row["snapshot_path"]
-    shared_links = json.loads(job_row["shared_links_json"] or "{}")
-
-    # Prefer idle slots that have never failed (last_failed_at = 0), then most recently used
+    """Claim an idle warm slot inside an already-open BEGIN IMMEDIATE transaction."""
+    if not PROJECT_ID_RE.fullmatch(project_id):
+        raise ValueError(f"Invalid project_id: {project_id!r}")
     row = conn.execute(
         """
         SELECT slot_id, path FROM slots
@@ -839,7 +1020,6 @@ def prepare_warm_slot(
         """,
         (project_id,),
     ).fetchone()
-
     if row:
         slot_id = int(row["slot_id"])
         slot_path = Path(row["path"])
@@ -847,53 +1027,70 @@ def prepare_warm_slot(
             "UPDATE slots SET status = 'busy', job_id = ?, last_used_at = ? WHERE project_id = ? AND slot_id = ?",
             (job_id, now_ts(), project_id, slot_id),
         )
-    else:
-        existing = conn.execute(
-            "SELECT COUNT(*) AS cnt, COALESCE(MAX(slot_id), -1) AS mx FROM slots WHERE project_id = ?",
-            (project_id,),
-        ).fetchone()
-        cnt = int(existing["cnt"])
-        if cnt >= budget["max_slots_per_project"]:
-            raise RuntimeError("No idle slot available")
-        slot_id = int(existing["mx"]) + 1
-        slot_path = root / "projects" / project_id / "slots" / str(slot_id)
-        slot_path.mkdir(parents=True, exist_ok=True)
-        conn.execute(
-            """
-            INSERT INTO slots (project_id, slot_id, path, status, job_id, last_used_at, last_failed_at)
-            VALUES (?, ?, ?, 'busy', ?, ?, 0)
-            """,
-            (project_id, slot_id, str(slot_path), job_id, now_ts()),
-        )
+        return (slot_id, slot_path)
 
+    existing = conn.execute(
+        "SELECT COUNT(*) AS cnt, COALESCE(MAX(slot_id), -1) AS mx FROM slots WHERE project_id = ?",
+        (project_id,),
+    ).fetchone()
+    if int(existing["cnt"]) >= budget["max_slots_per_project"]:
+        raise RuntimeError("No idle slot available")
+    slot_id = int(existing["mx"]) + 1
+    slot_path = root / "projects" / project_id / "slots" / str(slot_id)
+    conn.execute(
+        """
+        INSERT INTO slots (project_id, slot_id, path, status, job_id, last_used_at, last_failed_at)
+        VALUES (?, ?, ?, 'busy', ?, ?, 0)
+        """,
+        (project_id, slot_id, str(slot_path), job_id, now_ts()),
+    )
+    return (slot_id, slot_path)
+
+
+def populate_warm_slot_unlocked(
+    slot_path: Path,
+    *,
+    snapshot_path: str,
+    clean_slot: bool,
+    shared_links: Dict[str, Any],
+) -> None:
+    """Apply snapshot bundle + shared symlinks into slot OUTSIDE any SQLite write lock."""
     slot_path.mkdir(parents=True, exist_ok=True)
-    # Apply git bundle snapshot into slot while preserving ignored caches (.venv, target/, .pytest_cache)
-    if snapshot_path and Path(snapshot_path).exists():
-        snap = Path(snapshot_path)
-        if snap.suffix == ".bundle":
-            _apply_git_bundle_to_slot(slot_path, snap, clean_all=clean_slot)
-        elif snap.name.endswith(".tar.gz") or snap.suffix == ".tar":
-            _apply_tar_to_slot(slot_path, snap, clean_all=clean_slot)
+    if not snapshot_path or not Path(snapshot_path).exists():
+        raise RuntimeError(f"Snapshot file missing for warm slot job: {snapshot_path!r}")
+    snap = Path(snapshot_path)
+    if snap.suffix == ".bundle":
+        _apply_git_bundle_to_slot(slot_path, snap, clean_all=clean_slot)
+    elif snap.name.endswith(".tar.gz") or snap.suffix == ".tar":
+        _apply_tar_to_slot(slot_path, snap, clean_all=clean_slot)
+    else:
+        raise RuntimeError(f"Unsupported snapshot format: {snap.name}")
 
-    # Refresh shared_links symlinks inside slot
-    for _name, spec in shared_links.items():
-        rel_dest = spec.get("path")
-        src_target = spec.get("target_path")
+    # Remove one-time snapshot bundle immediately after successful checkout (saves disk!)
+    _unlink_quiet(snap)
+
+    # Refresh shared_links strictly inside slot_path; fail loudly if target missing
+    for name, spec in shared_links.items():
+        rel_dest = str(spec.get("path") or "").strip()
+        src_target = str(spec.get("target_path") or "").strip()
         if not rel_dest or not src_target:
-            continue
+            raise RuntimeError(f"shared.{name}: missing path or target_path")
+        validate_rel_subpath(rel_dest)
         dest = slot_path / rel_dest
+        if not is_within(dest.parent, slot_path):
+            raise RuntimeError(f"shared.{name}: path escapes slot directory: {rel_dest!r}")
         src = Path(src_target).expanduser()
         if not src.exists():
-            continue
+            raise RuntimeError(f"shared.{name}: target path does not exist on host: {src}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.is_symlink():
-            if dest.resolve() != src.resolve():
+            if os.path.realpath(str(dest)) != os.path.realpath(str(src)):
                 dest.unlink()
                 dest.symlink_to(src)
-        elif not dest.exists():
+        elif dest.exists():
+            raise RuntimeError(f"shared.{name}: destination exists and is not a symlink: {rel_dest}")
+        else:
             dest.symlink_to(src)
-
-    return (slot_id, slot_path)
 
 
 def _apply_git_bundle_to_slot(slot_path: Path, bundle_path: Path, *, clean_all: bool) -> None:
@@ -916,7 +1113,7 @@ def _apply_git_bundle_to_slot(slot_path: Path, bundle_path: Path, *, clean_all: 
     )
     if rc != 0:
         raise RuntimeError(f"git checkout snapshot failed: {err}")
-    clean_flags = ["-fdx"] if clean_all else ["-fd"]
+    clean_flags = ["-ffdx"] if clean_all else ["-ffd"]
     rc, _, err = _run_cmd(["git", "clean", "-q"] + clean_flags, cwd=str(slot_path), timeout=60.0)
     if rc != 0:
         raise RuntimeError(f"git clean failed: {err}")
@@ -931,44 +1128,63 @@ def _apply_tar_to_slot(slot_path: Path, tar_path: Path, *, clean_all: bool) -> N
                 shutil.rmtree(child, ignore_errors=True)
     with tarfile.open(str(tar_path), "r:*") as tf:
         for member in tf.getmembers():
-            # Prevent path traversal
-            member_path = (slot_path / member.name).resolve()
-            if not str(member_path).startswith(str(slot_path.resolve())):
+            if not (member.isfile() or member.isdir()):
                 continue
-            tf.extract(member, path=str(slot_path))
+            member_path = slot_path / member.name
+            if not is_within(member_path, slot_path):
+                continue
+            if sys.version_info >= (3, 12):
+                tf.extract(member, path=str(slot_path), filter="data")
+            else:
+                tf.extract(member, path=str(slot_path))
 
 
 # ---------------------------------------------------------------------------
-# Artifact Harvester
+# Artifact Harvester (No symlink traversal, mtime filtered, strictly inside work_dir)
 # ---------------------------------------------------------------------------
 
 
-def harvest_artifacts(work_dir: Path, artifacts_dir: Path, globs_list: List[str]) -> List[str]:
-    """Copy matched glob patterns into artifacts_dir (outside the warm slot)."""
+def harvest_artifacts(
+    work_dir: Path,
+    artifacts_dir: Path,
+    globs_list: List[str],
+    *,
+    min_mtime: float = 0.0,
+) -> List[str]:
+    """Copy matched glob patterns into artifacts_dir without following symlinks outside work_dir."""
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     collected: List[str] = []
-    for pat in globs_list:
-        if not pat:
-            continue
-        full_pat = str(work_dir / pat) if not os.path.isabs(pat) else pat
-        for match in sorted(glob.glob(full_pat, recursive=True)):
-            src = Path(match)
-            if not src.exists():
+    clean_globs = [g for g in globs_list if g and not os.path.isabs(g) and ".." not in Path(g).parts]
+    if not clean_globs:
+        return collected
+
+    work_real = Path(os.path.realpath(str(work_dir)))
+    for dirpath, dirnames, filenames in os.walk(str(work_real), followlinks=False):
+        # Never descend into .git or symlinked shared dirs
+        dirnames[:] = [
+            d for d in dirnames if d != ".git" and not (Path(dirpath) / d).is_symlink()
+        ]
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink():
+                continue
+            if not is_within(fpath, work_real):
+                continue
+            rel = str(fpath.relative_to(work_real))
+            if not any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(fname, pat) for pat in clean_globs):
                 continue
             try:
-                rel = src.resolve().relative_to(work_dir.resolve())
-            except ValueError:
-                rel = Path(src.name)
+                if min_mtime > 0 and fpath.stat().st_mtime < (min_mtime - 1.0):
+                    continue
+            except OSError:
+                continue
             dst = artifacts_dir / rel
+            if not is_within(dst, artifacts_dir):
+                continue
             dst.parent.mkdir(parents=True, exist_ok=True)
-            if src.is_dir():
-                if dst.exists():
-                    shutil.rmtree(dst, ignore_errors=True)
-                shutil.copytree(src, dst, symlinks=True)
-            else:
-                shutil.copy2(src, dst)
-            collected.append(str(rel))
-    return collected
+            shutil.copy2(fpath, dst)
+            collected.append(rel)
+    return sorted(collected)
 
 
 # ---------------------------------------------------------------------------
@@ -985,18 +1201,19 @@ def run_shim(job_dir: Path) -> int:
         try:
             secret_env = json.loads(secrets_path.read_text(encoding="utf-8"))
         finally:
-            try:
-                secrets_path.unlink()
-            except OSError:
-                pass
+            _unlink_quiet(secrets_path)
+
+    own_cgroup = bool(spec.get("own_cgroup", False))
+    cg_path = read_self_cgroup_path() if own_cgroup else None
+    baseline_oom_kills = read_cgroup_oom_kills(cg_path) if own_cgroup else 0
 
     pinned_cpus: List[int] = [int(c) for c in (spec.get("pinned_cpus") or [])]
     req_cpu = max(1, int(spec.get("req_cpu", 1)))
     if sys.platform == "linux" and pinned_cpus and hasattr(os, "sched_setaffinity"):
         try:
             os.sched_setaffinity(0, set(pinned_cpus))
-        except OSError:
-            pass
+        except OSError as exc:
+            sys.stderr.write(f"[caprun-shim] warning: sched_setaffinity({pinned_cpus}) failed: {exc}\n")
 
     slot_root = Path(spec["slot_root"])
     exec_cwd = Path(spec["exec_cwd"])
@@ -1004,8 +1221,21 @@ def run_shim(job_dir: Path) -> int:
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     log_path = Path(spec["log_path"])
 
-    env = os.environ.copy()
-    env.update(
+    # Assemble clean base env from captured submit whitelist + caprun env (secrets ONLY for main cmd!)
+    base_env: Dict[str, str] = {}
+    captured_base = spec.get("base_env") or {}
+    for k in SAFE_BASE_ENV_KEYS:
+        if k in captured_base:
+            base_env[k] = str(captured_base[k])
+        elif k in os.environ:
+            base_env[k] = os.environ[k]
+    # Ensure ~/.local/bin is in PATH on systemd user units where shell rc didn't run
+    local_bin = str(Path.home() / ".local" / "bin")
+    cur_path = base_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    if local_bin not in cur_path.split(":"):
+        base_env["PATH"] = f"{local_bin}:{cur_path}"
+
+    base_env.update(
         {
             "CAPRUN_JOB_ID": spec["job_id"],
             "CAPRUN_ARTIFACTS": str(artifacts_dir),
@@ -1021,98 +1251,130 @@ def run_shim(job_dir: Path) -> int:
             "PYTHONUNBUFFERED": "1",
         }
     )
+    assigned_gpu_uuids = list(spec.get("assigned_gpu_uuids") or [])
     assigned_gpus = [int(g) for g in (spec.get("assigned_gpus") or [])]
-    if assigned_gpus:
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in assigned_gpus)
+    if assigned_gpu_uuids:
+        base_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        base_env["CUDA_VISIBLE_DEVICES"] = ",".join(str(u) for u in assigned_gpu_uuids)
+    elif assigned_gpus:
+        base_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        base_env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in assigned_gpus)
     elif int(spec.get("req_gpu_count", 0)) == 0 and int(spec.get("req_gpu_mem_bytes", 0)) == 0:
-        # Prevent CPU-only jobs from accidentally initializing CUDA contexts on GPUs
         if spec.get("isolate_no_gpu", False):
-            env["CUDA_VISIBLE_DEVICES"] = ""
+            base_env["CUDA_VISIBLE_DEVICES"] = ""
+
+    main_env = dict(base_env)
     for k, v in secret_env.items():
-        env[str(k)] = str(v)
+        main_env[str(k)] = str(v)
 
     exit_code = 0
     error_detail = ""
     started = now_ts()
     redirect_to_file = bool(spec.get("shim_manages_log", False))
+    active_child: List[Optional[subprocess.Popen]] = [None]
+    term_received = [False]
 
-    def _exec_step(cmd_arg: Any, cwd_p: Path, shell: bool = False) -> int:
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        term_received[0] = True
+        ch = active_child[0]
+        if ch and ch.poll() is None:
+            try:
+                ch.terminate()
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+    def _exec_step(cmd_arg: Any, cwd_p: Path, step_env: Dict[str, str], shell: bool = False) -> int:
         if redirect_to_file:
             with open(log_path, "ab") as lf:
                 proc = subprocess.Popen(
                     cmd_arg,
                     cwd=str(cwd_p),
-                    env=env,
+                    env=step_env,
                     shell=shell,
                     stdout=lf,
                     stderr=subprocess.STDOUT,
                 )
-                return proc.wait()
-        else:
-            proc = subprocess.Popen(
-                cmd_arg,
-                cwd=str(cwd_p),
-                env=env,
-                shell=shell,
-            )
-            return proc.wait()
+                active_child[0] = proc
+                rc = proc.wait()
+                active_child[0] = None
+                return rc
+        proc = subprocess.Popen(
+            cmd_arg,
+            cwd=str(cwd_p),
+            env=step_env,
+            shell=shell,
+        )
+        active_child[0] = proc
+        rc = proc.wait()
+        active_child[0] = None
+        return rc
 
     try:
-        setup_cmd = spec.get("setup_cmd", "").strip()
+        setup_cmd = str(spec.get("setup_cmd") or "").strip()
         if setup_cmd:
-            rc_s = _exec_step(setup_cmd, slot_root, shell=True)
+            rc_s = _exec_step(setup_cmd, slot_root, base_env, shell=True)
             if rc_s != 0:
-                exit_code = rc_s
-                error_detail = f"env.setup failed with exit code {rc_s}"
+                exit_code = 128 + abs(rc_s) if rc_s < 0 else rc_s
+                error_detail = f"env.setup failed with exit code {exit_code}"
 
-        verify_pkg = spec.get("verify_import", "").strip()
-        if exit_code == 0 and verify_pkg:
+        verify_pkg = str(spec.get("verify_import") or "").strip()
+        if exit_code == 0 and verify_pkg and not term_received[0]:
             py_exe = str(slot_root / ".venv" / "bin" / "python")
             if not Path(py_exe).exists():
                 py_exe = sys.executable
             check_code = (
-                f"import importlib, pathlib, sys; "
-                f"m = importlib.import_module({verify_pkg!r}); "
-                f"p = pathlib.Path(getattr(m, '__file__', '') or '').resolve(); "
-                f"root = pathlib.Path({str(slot_root)!r}).resolve(); "
-                f"ok = str(p).startswith(str(root)); "
-                f"print(f'verify_import {verify_pkg}: {{p}} (in_slot={{ok}})'); "
+                f"import importlib, os, pathlib, sys; "
+                f"pkg = {verify_pkg!r}; "
+                f"m = importlib.import_module(pkg); "
+                f"p = os.path.realpath(getattr(m, '__file__', '') or ''); "
+                f"root = os.path.realpath({str(slot_root)!r}); "
+                f"ok = bool(p) and os.path.commonpath([p, root]) == root; "
+                f"print(f'verify_import {{pkg}}: {{p}} (in_slot={{ok}})'); "
                 f"sys.exit(0 if ok else 77)"
             )
-            rc_v = _exec_step([py_exe, "-c", check_code], exec_cwd, shell=False)
+            rc_v = _exec_step([py_exe, "-c", check_code], exec_cwd, base_env, shell=False)
             if rc_v != 0:
-                exit_code = rc_v
+                exit_code = 128 + abs(rc_v) if rc_v < 0 else rc_v
                 error_detail = (
-                    f"verify_import failed: '{verify_pkg}' imported outside slot "
+                    f"verify_import failed: {verify_pkg!r} imported outside slot "
                     f"(editable install leak)"
                 )
 
-        if exit_code == 0:
+        if exit_code == 0 and not term_received[0]:
             cmd = spec["command"]
             if isinstance(cmd, str):
-                exit_code = _exec_step(cmd, exec_cwd, shell=True)
+                rc_m = _exec_step(cmd, exec_cwd, main_env, shell=True)
             else:
-                exit_code = _exec_step([str(c) for c in cmd], exec_cwd, shell=False)
+                rc_m = _exec_step([str(c) for c in cmd], exec_cwd, main_env, shell=False)
+            exit_code = 128 + abs(rc_m) if rc_m < 0 else rc_m
     except Exception as exc:
         exit_code = 1
         error_detail = f"shim exception: {exc}"
 
-    # Read cgroup v2 memory.peak & memory.events BEFORE shim exits (systemd GCs cgroup on exit!)
-    cg_path = read_self_cgroup_path()
-    _, peak_mem = read_cgroup_mem(cg_path)
-    oom_kills = read_cgroup_oom_kills(cg_path)
+    peak_mem = 0
+    oom_delta = 0
+    if own_cgroup and cg_path:
+        _, peak_mem = read_cgroup_mem(cg_path)
+        oom_delta = max(0, read_cgroup_oom_kills(cg_path) - baseline_oom_kills)
 
-    # Harvest glob artifacts outside slot even on failure
     globs_list = spec.get("artifacts_globs") or []
     try:
-        harvest_artifacts(exec_cwd, artifacts_dir, globs_list)
+        harvest_artifacts(exec_cwd, artifacts_dir, globs_list, min_mtime=started)
     except Exception:
         pass
+
+    if term_received[0] and exit_code == 0:
+        exit_code = 143
+        if not error_detail:
+            error_detail = "Terminated by SIGTERM"
 
     result = {
         "exit_code": int(exit_code),
         "peak_mem_bytes": int(peak_mem),
-        "cgroup_oom_kills": int(oom_kills),
+        "cgroup_oom_kills": int(oom_delta),
+        "term_received": bool(term_received[0]),
         "started_at": started,
         "finished_at": now_ts(),
         "error_detail": error_detail,
@@ -1122,7 +1384,7 @@ def run_shim(job_dir: Path) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Launchers (systemd transient service vs POSIX setsid/pgid)
+# Launchers & Safe Stopping
 # ---------------------------------------------------------------------------
 
 
@@ -1131,14 +1393,17 @@ def launch_job(
     job_row: sqlite3.Row,
     *,
     launcher: str,
+    unit_name: str,
+    systemd_has_cpu: bool,
     slot_root: Path,
     exec_cwd: Path,
     pinned_cpus: List[int],
     assigned_gpus: List[int],
+    assigned_gpu_uuids: List[str],
 ) -> Dict[str, Any]:
     job_id = job_row["job_id"]
     job_dir = root / "jobs" / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
+    job_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     log_path = job_dir / "job.log"
     log_path.touch(exist_ok=True)
     artifacts_dir = job_dir / "artifacts"
@@ -1153,12 +1418,15 @@ def launch_job(
         "log_path": str(log_path),
         "pinned_cpus": pinned_cpus,
         "assigned_gpus": assigned_gpus,
+        "assigned_gpu_uuids": assigned_gpu_uuids,
         "req_cpu": int(job_row["req_cpu"]),
         "req_gpu_count": int(job_row["req_gpu_count"]),
         "req_gpu_mem_bytes": int(job_row["req_gpu_mem_bytes"]),
         "setup_cmd": job_row["setup_cmd"],
         "verify_import": job_row["verify_import"],
         "artifacts_globs": json.loads(job_row["artifacts_globs_json"] or "[]"),
+        "base_env": json.loads(job_row["base_env_json"] or "{}"),
+        "own_cgroup": (launcher == "systemd"),
         "shim_manages_log": (launcher != "systemd"),
     }
     _atomic_write_json(job_dir / "shim_spec.json", shim_spec)
@@ -1167,7 +1435,6 @@ def launch_job(
     python_exe = sys.executable
 
     if launcher == "systemd":
-        unit_name = f"caprun-{job_id}.service"
         cmd = [
             "systemd-run",
             "--user",
@@ -1175,6 +1442,8 @@ def launch_job(
             "--property=Type=exec",
             "--property=MemoryAccounting=yes",
             "--property=OOMPolicy=stop",
+            "--property=TimeoutStopSec=10",
+            "--property=SendSIGKILL=yes",
             f"--property=StandardOutput=file:{log_path}",
             f"--property=StandardError=file:{log_path}",
         ]
@@ -1182,12 +1451,16 @@ def launch_job(
         if req_mem > 0:
             cmd.append(f"--property=MemoryMax={req_mem}")
             cmd.append("--property=MemorySwapMax=0")
-        req_cpu = max(1, int(job_row["req_cpu"]))
-        cmd.append(f"--property=CPUQuota={req_cpu * 100}%")
+        if systemd_has_cpu:
+            req_cpu = max(1, int(job_row["req_cpu"]))
+            cmd.append(f"--property=CPUQuota={req_cpu * 100}%")
         cmd.extend(["--", python_exe, worker_script, "--state-dir", str(root), "_shim", str(job_dir)])
-        rc, _, err = _run_cmd(cmd, timeout=15.0)
+        rc, _, err = _run_cmd(cmd, env=_c_locale_env(), timeout=15.0)
         if rc != 0:
-            raise RuntimeError(f"systemd-run failed: {err.strip()}")
+            # Ensure partial unit on timeout/error is stopped cleanly
+            _run_cmd(["systemctl", "--user", "stop", "--no-block", unit_name], env=_c_locale_env(), timeout=5.0)
+            _run_cmd(["systemctl", "--user", "reset-failed", unit_name], env=_c_locale_env(), timeout=3.0)
+            raise RuntimeError(f"systemd-run failed (rc={rc}): {err.strip()}")
         return {
             "launcher": "systemd",
             "unit_name": unit_name,
@@ -1198,13 +1471,16 @@ def launch_job(
             "artifacts_dir": str(artifacts_dir),
         }
 
-    # POSIX launcher (macOS & Linux without delegated user systemd)
+    # POSIX launcher
+    min_env = _c_locale_env()
     with open(os.devnull, "rb") as devnull_in, open(log_path, "ab") as log_out:
         proc = subprocess.Popen(
             [python_exe, worker_script, "--state-dir", str(root), "_shim", str(job_dir)],
             stdin=devnull_in,
             stdout=log_out,
             stderr=subprocess.STDOUT,
+            cwd=str(root),
+            env=min_env,
             start_new_session=True,
             close_fds=True,
         )
@@ -1220,52 +1496,117 @@ def launch_job(
     }
 
 
-def stop_running_job(job_row: sqlite3.Row) -> None:
-    """Safely terminate a running job (systemd unit stop OR pgid+start_time verified kill)."""
+def _classify_posix_pgid(
+    job_id: str,
+    pid: Optional[int],
+    pgid: int,
+    expected_start: str,
+    expected_boot: str,
+    cur_boot: str,
+) -> str:
+    """Return 'ours', 'gone' (rebooted/PID-reused/dead), or 'unverified'."""
+    if expected_boot and cur_boot and expected_boot != cur_boot:
+        return "gone"
+    if not pgid_is_alive(pgid):
+        return "gone"
+    if pid:
+        cur_start = read_proc_start_time(int(pid))
+        if cur_start:
+            if expected_start and cur_start == expected_start:
+                return "ours"
+            if expected_start and cur_start != expected_start:
+                # Leader PID was reused by an unrelated process => original job is gone!
+                return "gone"
+    # Leader exited while pgid is still alive: POSIX kernels cannot reuse a pgid while any
+    # process remains in that process group. On Linux also cross-check environ if readable.
+    if sys.platform == "linux":
+        pg_map = snapshot_all_posix_pgids() or {}
+        info = pg_map.get(pgid)
+        if not info:
+            return "gone"
+        saw_false_only = False
+        for member_pid in info["pids"]:
+            chk = _linux_pid_has_job_env(member_pid, job_id)
+            if chk is True:
+                return "ours"
+            if chk is False:
+                saw_false_only = True
+        return "gone" if saw_false_only else "ours"
+    return "ours"
+
+
+def stop_running_job(job_row: sqlite3.Row, *, cur_boot: str, escalate_kill: bool = False) -> bool:
+    """Stop a running job and return True ONLY when confirmed gone."""
     launcher = job_row["launcher"]
     if launcher == "systemd":
         unit = job_row["unit_name"]
-        if unit:
-            _run_cmd(["systemctl", "--user", "stop", unit], timeout=10.0)
-        return
+        if not unit:
+            return True
+        if escalate_kill:
+            _run_cmd(["systemctl", "--user", "kill", "-s", "SIGKILL", unit], env=_c_locale_env(), timeout=5.0)
+        else:
+            _run_cmd(["systemctl", "--user", "stop", "--no-block", unit], env=_c_locale_env(), timeout=5.0)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            rc, out, _ = _run_cmd(
+                ["systemctl", "--user", "show", unit, "-p", "ActiveState", "-p", "LoadState"],
+                env=_c_locale_env(),
+                timeout=3.0,
+            )
+            if rc == 0:
+                kv = parse_systemd_show(out)
+                if kv.get("LoadState") == "not-found" or kv.get("ActiveState") in ("inactive", "failed"):
+                    return True
+            time.sleep(0.15)
+        return False
 
-    pid = job_row["pid"]
     pgid = job_row["pgid"]
-    expected_start = job_row["proc_start_time"] or ""
     if not pgid:
-        return
-    # Verify PID start time before signaling to avoid PID-reuse accidents
-    if pid and expected_start:
-        cur_start = read_proc_start_time(int(pid))
-        if cur_start and cur_start != expected_start:
-            # Original session leader already exited and PID was reused!
-            return
+        return True
+    pgid_i = int(pgid)
+    status = _classify_posix_pgid(
+        job_row["job_id"],
+        job_row["pid"],
+        pgid_i,
+        job_row["proc_start_time"] or "",
+        job_row["boot_id"] or "",
+        cur_boot,
+    )
+    if status == "gone":
+        return True
+    if status != "ours":
+        return False
+
+    sig = signal.SIGKILL if escalate_kill else signal.SIGTERM
     try:
-        os.killpg(int(pgid), signal.SIGTERM)
+        os.killpg(pgid_i, sig)
     except ProcessLookupError:
-        return
+        return True
     except PermissionError:
-        return
-    # Brief grace period, then SIGKILL process group
-    deadline = time.time() + 2.0
-    while time.time() < deadline:
-        alive, _, _, _ = read_pgid_stats(int(pgid))
-        if not alive:
-            return
+        return False
+
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if not pgid_is_alive(pgid_i):
+            return True
         time.sleep(0.1)
-    try:
-        os.killpg(int(pgid), signal.SIGKILL)
-    except OSError:
-        pass
+    if not escalate_kill:
+        try:
+            os.killpg(pgid_i, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.2)
+    return not pgid_is_alive(pgid_i)
 
 
 # ---------------------------------------------------------------------------
-# Disposable Stateless Dispatcher Loop (flock-guarded)
+# Disposable Stateless Dispatcher Loop (Single Writer + Startup Reconcile)
 # ---------------------------------------------------------------------------
 
 
 def ensure_dispatcher_running(root: Path) -> None:
-    """Auto-start disposable dispatcher if no live instance holds dispatcher.lock."""
     lock_path = root / "dispatcher.lock"
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -1273,7 +1614,6 @@ def ensure_dispatcher_running(root: Path) -> None:
     except BlockingIOError:
         os.close(fd)
         return
-    # Lock acquired => no dispatcher is running; release and spawn detached
     fcntl.flock(fd, fcntl.LOCK_UN)
     os.close(fd)
 
@@ -1285,6 +1625,8 @@ def ensure_dispatcher_running(root: Path) -> None:
             stdin=dn,
             stdout=lf,
             stderr=subprocess.STDOUT,
+            cwd=str(root),
+            env=_c_locale_env(),
             start_new_session=True,
             close_fds=True,
         )
@@ -1294,7 +1636,6 @@ def _suggest_mem_retry(peak_bytes: int, req_bytes: int) -> str:
     base = max(peak_bytes, req_bytes)
     if base <= 0:
         return ""
-    # Suggest 1.5x rounded up to nearest 128M (or 1G if >= 2G)
     target = int(base * 1.5)
     if target >= 2 * 1024**3:
         gigs = (target + 1024**3 - 1) // (1024**3)
@@ -1303,20 +1644,19 @@ def _suggest_mem_retry(peak_bytes: int, req_bytes: int) -> str:
     return f"Retry with --mem {megs}M"
 
 
-def _row_to_job_dict(row: sqlite3.Row) -> Dict[str, Any]:
-    return {
+def _row_to_job_dict(row: sqlite3.Row, *, public: bool = False) -> Dict[str, Any]:
+    d: Dict[str, Any] = {
         "job_id": row["job_id"],
         "agent_name": row["agent_name"],
         "agent_id": row["agent_id"],
-        "owner_key": row["owner_key"],
         "preset": row["preset"],
-        "command": json.loads(row["command_json"]),
         "command_display": row["command_display"],
-        "cwd": row["cwd"],
         "subdir": row["subdir"],
         "project_id": row["project_id"],
+        "project_name": row["project_name"],
         "git_branch": row["git_branch"],
         "git_commit": row["git_commit"],
+        "git_dirty": bool(row["git_dirty"]),
         "use_slot": bool(row["use_slot"]),
         "slot_id": row["slot_id"],
         "clean_slot": bool(row["clean_slot"]),
@@ -1329,10 +1669,8 @@ def _row_to_job_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "timeout_s": int(row["timeout_s"]),
         "launcher": row["launcher"],
         "state": row["state"],
+        "cancel_requested": bool(row["cancel_requested"]),
         "wait_reason": row["wait_reason"],
-        "unit_name": row["unit_name"],
-        "pid": row["pid"],
-        "pgid": row["pgid"],
         "pinned_cpus": json.loads(row["pinned_cpus_json"] or "[]"),
         "assigned_gpus": json.loads(row["assigned_gpus_json"] or "[]"),
         "cur_mem_bytes": int(row["cur_mem_bytes"]),
@@ -1343,18 +1681,26 @@ def _row_to_job_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "exit_code": row["exit_code"],
         "error_detail": row["error_detail"],
         "retry_hint": row["retry_hint"],
-        "log_path": row["log_path"],
-        "artifacts_dir": row["artifacts_dir"],
         "created_at": row["created_at"],
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
     }
+    if not public:
+        d["owner_key"] = row["owner_key"]
+        d["command"] = json.loads(row["command_json"])
+        d["cwd"] = row["cwd"]
+        d["unit_name"] = row["unit_name"]
+        d["pid"] = row["pid"]
+        d["pgid"] = row["pgid"]
+        d["log_path"] = row["log_path"]
+        d["artifacts_dir"] = row["artifacts_dir"]
+    return d
 
 
 def _finalize_job(
     conn: sqlite3.Connection,
     root: Path,
-    row: sqlite3.Row,
+    job_id: str,
     *,
     final_state: str,
     exit_code: Optional[int],
@@ -1362,298 +1708,447 @@ def _finalize_job(
     error_detail: str = "",
     retry_hint: str = "",
     event_msg: str = "",
-) -> None:
-    job_id = row["job_id"]
+    cur_boot: str = "",
+) -> str:
+    """Atomically finalize job by re-reading fresh row inside BEGIN IMMEDIATE."""
     finished_at = now_ts()
-    # Best-effort artifact harvest before releasing slot (important for OOM/cancel/timeout)
-    if row["slot_id"] is not None and row["project_id"]:
-        srow = conn.execute(
-            "SELECT path FROM slots WHERE project_id = ? AND slot_id = ?",
-            (row["project_id"], row["slot_id"]),
-        ).fetchone()
-        if srow:
-            work_dir = Path(srow["path"])
-            if row["subdir"]:
-                work_dir = work_dir / row["subdir"]
-            globs_list = json.loads(row["artifacts_globs_json"] or "[]")
-            if globs_list and row["artifacts_dir"]:
-                try:
-                    harvest_artifacts(work_dir, Path(row["artifacts_dir"]), globs_list)
-                except Exception:
-                    pass
+    unit_to_reset = ""
+    posix_cleanup_row: Optional[sqlite3.Row] = None
 
     conn.execute("BEGIN IMMEDIATE")
     try:
-        cur = conn.execute("SELECT state, peak_mem_bytes FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
-        if not cur or cur["state"] in TERMINAL_STATES:
+        fresh = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not fresh:
             conn.execute("COMMIT")
-            return
-        best_peak = max(int(cur["peak_mem_bytes"] or 0), int(peak_mem_bytes or 0))
+            return final_state
+        if fresh["state"] in TERMINAL_STATES:
+            existing_state = str(fresh["state"])
+            conn.execute("COMMIT")
+            return existing_state
+
+        best_peak = max(int(fresh["peak_mem_bytes"] or 0), int(peak_mem_bytes or 0))
         conn.execute(
             """
             UPDATE jobs
             SET state = ?, exit_code = ?, peak_mem_bytes = ?, cur_mem_bytes = 0,
                 cur_cpu_pct = 0.0, cur_vram_bytes = 0, error_detail = ?,
-                retry_hint = ?, wait_reason = '', finished_at = ?
+                retry_hint = ?, wait_reason = '', cancel_requested = 0, finished_at = ?
             WHERE job_id = ?
             """,
             (final_state, exit_code, best_peak, error_detail, retry_hint, finished_at, job_id),
         )
-        if row["slot_id"] is not None and row["project_id"]:
-            failed_ts = finished_at if final_state != "succeeded" else 0.0
-            if failed_ts > 0:
-                conn.execute(
-                    """
-                    UPDATE slots SET status = 'idle', job_id = '', last_failed_at = ?
-                    WHERE project_id = ? AND slot_id = ? AND job_id = ?
-                    """,
-                    (failed_ts, row["project_id"], row["slot_id"], job_id),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE slots SET status = 'idle', job_id = '', last_failed_at = 0
-                    WHERE project_id = ? AND slot_id = ? AND job_id = ?
-                    """,
-                    (row["project_id"], row["slot_id"], job_id),
-                )
+        # Release ANY slot held by this job_id (immune to stale row.slot_id!)
+        if final_state != "succeeded":
+            conn.execute(
+                "UPDATE slots SET status = 'idle', job_id = '', last_failed_at = ? WHERE job_id = ?",
+                (finished_at, job_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE slots SET status = 'idle', job_id = '', last_failed_at = 0 WHERE job_id = ?",
+                (job_id,),
+            )
         if event_msg:
-            log_event(conn, final_state, event_msg, agent_name=row["agent_name"], job_id=job_id)
+            log_event(conn, final_state, event_msg, agent_name=fresh["agent_name"], job_id=job_id)
+        if fresh["launcher"] == "systemd" and fresh["unit_name"]:
+            unit_to_reset = str(fresh["unit_name"])
+        elif fresh["launcher"] == "posix" and fresh["pgid"]:
+            posix_cleanup_row = fresh
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
         raise
 
-    # Reset failed systemd unit state cleanly (do not collect before reading Result)
-    if row["launcher"] == "systemd" and row["unit_name"]:
-        _run_cmd(["systemctl", "--user", "reset-failed", row["unit_name"]], timeout=3.0)
+    # Always unlink secrets & one-time bundle on terminal transition
+    job_dir = root / "jobs" / job_id
+    _unlink_quiet(job_dir / "secrets_env.json")
+    _unlink_quiet(job_dir / "snapshot.bundle")
+    if unit_to_reset:
+        _run_cmd(["systemctl", "--user", "reset-failed", unit_to_reset], env=_c_locale_env(), timeout=3.0)
+    if posix_cleanup_row is not None and cur_boot:
+        # Clean up any leftover background children in the verified job pgid
+        stop_running_job(posix_cleanup_row, cur_boot=cur_boot, escalate_kill=False)
+    return final_state
 
 
-def dispatch_tick(
-    conn: sqlite3.Connection,
-    root: Path,
-    *,
-    systemd_info: Dict[str, Any],
-    cpu_groups: List[List[int]],
-) -> bool:
-    """Run one 1Hz reconciliation + admission tick. Returns True if any active jobs remain."""
-    total_cpu = os.cpu_count() or 1
-    total_ram, avail_ram = read_host_memory()
-    budget = get_host_budget(conn, total_cpu, total_ram)
-    gpus, gpu_procs = read_nvidia_gpus()
-
-    running_rows = conn.execute("SELECT * FROM jobs WHERE state = 'running' ORDER BY started_at ASC").fetchall()
-    running_count = len(running_rows)
-
-    # 1. Sample & Reap running jobs
-    for row in running_rows:
-        job_id = row["job_id"]
-        job_dir = root / "jobs" / job_id
-        res_file = job_dir / "result.json"
-        launcher = row["launcher"]
-        cur_mem = int(row["cur_mem_bytes"] or 0)
-        peak_mem = int(row["peak_mem_bytes"] or 0)
-        cur_cpu = 0.0
-        cur_vram = 0
-        job_pids: set = set()
-
-        if launcher == "systemd":
-            cg = read_unit_cgroup_path(row["unit_name"])
-            c_m, p_m = read_cgroup_mem(cg)
-            if c_m > 0:
-                cur_mem = c_m
-            peak_mem = max(peak_mem, p_m, cur_mem)
-            job_pids = read_cgroup_pids(cg)
-        else:
-            pgid = row["pgid"]
-            alive, rss_b, cpu_p, pg_pids = read_pgid_stats(int(pgid)) if pgid else (False, 0, 0.0, set())
-            cur_mem = rss_b
-            peak_mem = max(peak_mem, cur_mem)
-            cur_cpu = cpu_p
-            job_pids = pg_pids
-
-        # Match GPU compute PIDs to this job's PIDs
-        if job_pids and gpu_procs:
-            cur_vram = sum(int(p["used_bytes"]) for p in gpu_procs if int(p["pid"]) in job_pids)
-        peak_vram = max(int(row["peak_vram_bytes"] or 0), cur_vram)
-
-        # Persist latest live telemetry
-        vram_over_ticks = int(row["vram_over_ticks"] or 0)
-        req_gpu_mem = int(row["req_gpu_mem_bytes"] or 0)
-        if req_gpu_mem > 0 and cur_vram > int(req_gpu_mem * 1.05):
-            vram_over_ticks += 1
-        else:
-            vram_over_ticks = 0
-
-        conn.execute(
-            """
-            UPDATE jobs
-            SET cur_mem_bytes = ?, peak_mem_bytes = ?, cur_cpu_pct = ?,
-                cur_vram_bytes = ?, peak_vram_bytes = ?, vram_over_ticks = ?
-            WHERE job_id = ? AND state = 'running'
-            """,
-            (cur_mem, peak_mem, cur_cpu, cur_vram, peak_vram, vram_over_ticks, job_id),
-        )
-
-        # Check shim result.json first (normal exit path)
-        if res_file.exists():
-            try:
-                res = json.loads(res_file.read_text(encoding="utf-8"))
-                ec = int(res.get("exit_code", 1))
-                pm = max(peak_mem, int(res.get("peak_mem_bytes", 0)))
-                err_d = str(res.get("error_detail", ""))
-                oom_k = int(res.get("cgroup_oom_kills", 0))
-                if oom_k > 0:
-                    others = max(0, running_count - 1)
-                    req_m = int(row["req_mem_bytes"] or 0)
-                    cap_s = format_bytes(req_m) if req_m > 0 else format_bytes(pm)
-                    _finalize_job(
-                        conn,
-                        root,
-                        row,
-                        final_state="oom_killed",
-                        exit_code=137,
-                        peak_mem_bytes=max(pm, req_m),
-                        error_detail=f"OOM-killed by cgroup at {cap_s} RAM cap",
-                        retry_hint=_suggest_mem_retry(pm, req_m),
-                        event_msg=(
-                            f"{row['agent_name']} job {job_id[:8]} hit {cap_s} RAM cap "
-                            f"and stopped — {others} other job(s) kept running"
-                        ),
-                    )
-                    continue
-                fstate = "succeeded" if ec == 0 else "failed"
-                dur = max(0.0, now_ts() - float(row["started_at"] or row["created_at"]))
-                ev = (
-                    f"{row['agent_name']} job {job_id[:8]} "
-                    f"{'finished' if ec == 0 else f'failed (exit {ec})'} "
-                    f"in {dur:.1f}s (peak {format_bytes(pm)})"
-                )
-                _finalize_job(
-                    conn,
-                    root,
-                    row,
-                    final_state=fstate,
-                    exit_code=ec,
-                    peak_mem_bytes=pm,
-                    error_detail=err_d,
-                    event_msg=ev,
-                )
-                continue
-            except (OSError, ValueError):
-                pass
-
-        # Check timeout watchdog
-        elapsed = now_ts() - float(row["started_at"] or row["created_at"])
-        if elapsed > int(row["timeout_s"]):
-            stop_running_job(row)
-            others = max(0, running_count - 1)
+def reconcile_on_startup(conn: sqlite3.Connection, root: Path, *, cur_boot: str) -> None:
+    """Recover cleanly from prior dispatcher crashes or host reboots."""
+    # 1. Recover any jobs left in 'launching' or 'running'/'stopping' across a host reboot
+    live_rows = conn.execute(
+        "SELECT * FROM jobs WHERE state IN ('launching', 'running', 'stopping')"
+    ).fetchall()
+    for row in live_rows:
+        jid = row["job_id"]
+        if row["boot_id"] and cur_boot and row["boot_id"] != cur_boot:
             _finalize_job(
                 conn,
                 root,
-                row,
+                jid,
+                final_state="failed",
+                exit_code=1,
+                peak_mem_bytes=int(row["peak_mem_bytes"] or 0),
+                error_detail="Host rebooted while job was active",
+                event_msg=f"{row['agent_name']} job {jid[:8]} marked failed (host rebooted)",
+            )
+            continue
+        if row["state"] == "launching":
+            # Check if unit/process actually started before crash
+            alive = False
+            if row["launcher"] == "systemd" and row["unit_name"]:
+                rc, out, _ = _run_cmd(
+                    ["systemctl", "--user", "show", row["unit_name"], "-p", "ActiveState"],
+                    env=_c_locale_env(),
+                    timeout=3.0,
+                )
+                if rc == 0 and parse_systemd_show(out).get("ActiveState") in ("active", "activating"):
+                    alive = True
+            elif row["launcher"] == "posix" and row["pgid"]:
+                alive = pgid_is_alive(int(row["pgid"]))
+            if alive:
+                conn.execute("UPDATE jobs SET state = 'running' WHERE job_id = ? AND state = 'launching'", (jid,))
+            else:
+                _finalize_job(
+                    conn,
+                    root,
+                    jid,
+                    final_state="failed",
+                    exit_code=1,
+                    peak_mem_bytes=0,
+                    error_detail="Dispatcher crashed before launch completed",
+                    event_msg=f"{row['agent_name']} job {jid[:8]} failed during interrupted launch",
+                )
+
+    # 2. Free any orphaned busy slots whose job is no longer live
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute(
+        """
+        UPDATE slots SET status = 'idle', job_id = ''
+        WHERE status = 'busy'
+          AND job_id NOT IN (SELECT job_id FROM jobs WHERE state IN ('launching', 'running', 'stopping'))
+        """
+    )
+    conn.execute("COMMIT")
+
+    # 3. Sweep any stale secrets_env.json for missing or terminal jobs
+    jobs_dir = root / "jobs"
+    if jobs_dir.is_dir():
+        active_ids = {
+            r["job_id"]
+            for r in conn.execute("SELECT job_id FROM jobs WHERE state IN ('queued','launching','running','stopping')").fetchall()
+        }
+        for child in jobs_dir.iterdir():
+            if not child.is_dir():
+                continue
+            sec = child / "secrets_env.json"
+            if sec.exists() and child.name not in active_ids:
+                _unlink_quiet(sec)
+
+
+def _reconcile_one_live_job(
+    conn: sqlite3.Connection,
+    root: Path,
+    row: sqlite3.Row,
+    *,
+    running_count: int,
+    cur_boot: str,
+    pgid_table: Optional[Dict[int, Dict[str, Any]]],
+    gpu_procs: List[Dict[str, Any]],
+) -> None:
+    job_id = row["job_id"]
+    job_dir = root / "jobs" / job_id
+    res_file = job_dir / "result.json"
+    launcher = row["launcher"]
+    state = row["state"]
+
+    # Handle pending cancellation or stopping state FIRST (preserving watchdog final states!)
+    if state == "stopping" or int(row["cancel_requested"] or 0):
+        escalate = (state == "stopping")
+        stopped = stop_running_job(row, cur_boot=cur_boot, escalate_kill=escalate)
+        if stopped:
+            req_by = row["cancel_requester"] or row["agent_name"]
+            pm = int(row["peak_mem_bytes"] or 0)
+            req_m = int(row["req_mem_bytes"] or 0)
+            req_gm = int(row["req_gpu_mem_bytes"] or 0)
+            others = max(0, running_count - 1)
+            if req_by == "timeout":
+                f_state, f_ec = "timed_out", 124
+                f_err = f"Exceeded timeout {row['timeout_s']}s"
+                f_hint = ""
+                f_ev = f"{row['agent_name']} job {job_id[:8]} timed out after {row['timeout_s']}s"
+            elif req_by == "ram-watchdog":
+                cap_s = format_bytes(req_m)
+                f_state, f_ec = "oom_killed", 137
+                f_err = f"Soft RAM watchdog stopped job (cap {cap_s})"
+                f_hint = _suggest_mem_retry(pm, req_m)
+                f_ev = f"{row['agent_name']} job {job_id[:8]} hit {cap_s} soft RAM cap and stopped — {others} other job(s) kept running"
+            elif req_by == "vram-watchdog":
+                cap_s = format_bytes(req_gm)
+                f_state, f_ec = "vram_killed", 137
+                f_err = f"VRAM watchdog stopped job (cap {cap_s})"
+                f_hint = f"Retry with --gpu-mem {format_bytes(int(max(req_gm, int(row['peak_vram_bytes'] or 0)) * 1.3))}"
+                f_ev = f"{row['agent_name']} job {job_id[:8]} hit {cap_s} VRAM cap and stopped — {others} other job(s) kept running"
+            elif req_by in ("reconcile-error", "launch-failed"):
+                f_state, f_ec = "failed", 1
+                f_err = row["error_detail"] or f"Stopped due to {req_by}"
+                f_hint = ""
+                f_ev = f"{row['agent_name']} job {job_id[:8]} failed ({req_by})"
+            else:
+                f_state, f_ec = "canceled", 130
+                f_err = f"Canceled by {req_by}"
+                f_hint = ""
+                f_ev = f"{row['agent_name']} job {job_id[:8]} canceled by {req_by}"
+            _finalize_job(
+                conn,
+                root,
+                job_id,
+                final_state=f_state,
+                exit_code=f_ec,
+                peak_mem_bytes=pm,
+                error_detail=f_err,
+                retry_hint=f_hint,
+                event_msg=f_ev,
+                cur_boot=cur_boot,
+            )
+        else:
+            conn.execute("UPDATE jobs SET state = 'stopping' WHERE job_id = ? AND state IN ('running','launching')", (job_id,))
+        return
+
+    cur_mem = int(row["cur_mem_bytes"] or 0)
+    peak_mem = int(row["peak_mem_bytes"] or 0)
+    cur_cpu = 0.0
+    job_pids: set = set()
+
+    if launcher == "systemd":
+        cg = read_unit_cgroup_path(row["unit_name"])
+        c_m, p_m = read_cgroup_mem(cg)
+        if c_m > 0:
+            cur_mem = c_m
+        peak_mem = max(peak_mem, p_m, cur_mem)
+        job_pids = read_cgroup_pids(cg)
+    else:
+        pgid = row["pgid"]
+        if pgid and pgid_table is not None:
+            info = pgid_table.get(int(pgid))
+            if info:
+                cur_mem = int(info["rss_bytes"])
+                peak_mem = max(peak_mem, cur_mem)
+                cur_cpu = float(info["cpu_pct"])
+                job_pids = set(info["pids"])
+
+    # Per-GPU VRAM attribution (avoids false kills on multi-GPU jobs!)
+    vram_per_gpu: Dict[int, int] = {}
+    if job_pids and gpu_procs:
+        for p in gpu_procs:
+            if int(p["pid"]) in job_pids:
+                gi = int(p["gpu_index"])
+                vram_per_gpu[gi] = vram_per_gpu.get(gi, 0) + int(p["used_bytes"])
+    cur_vram = sum(vram_per_gpu.values())
+    max_single_gpu_vram = max(vram_per_gpu.values()) if vram_per_gpu else 0
+    peak_vram = max(int(row["peak_vram_bytes"] or 0), cur_vram)
+
+    vram_over_ticks = int(row["vram_over_ticks"] or 0)
+    req_gpu_mem = int(row["req_gpu_mem_bytes"] or 0)
+    if req_gpu_mem > 0 and max_single_gpu_vram > int(req_gpu_mem * 1.05):
+        vram_over_ticks += 1
+    else:
+        vram_over_ticks = 0
+
+    ram_over_ticks = int(row["ram_over_ticks"] or 0)
+    req_mem = int(row["req_mem_bytes"] or 0)
+    if launcher != "systemd" and req_mem > 0 and cur_mem > req_mem:
+        ram_over_ticks += 1
+    else:
+        ram_over_ticks = 0
+
+    conn.execute(
+        """
+        UPDATE jobs
+        SET cur_mem_bytes = ?, peak_mem_bytes = ?, cur_cpu_pct = ?,
+            cur_vram_bytes = ?, peak_vram_bytes = ?, ram_over_ticks = ?, vram_over_ticks = ?
+        WHERE job_id = ? AND state = 'running'
+        """,
+        (cur_mem, peak_mem, cur_cpu, cur_vram, peak_vram, ram_over_ticks, vram_over_ticks, job_id),
+    )
+
+    # 1. Check shim result.json (ONLY source of 'succeeded'!)
+    if res_file.exists():
+        try:
+            res = json.loads(res_file.read_text(encoding="utf-8"))
+            ec = int(res.get("exit_code", 1))
+            pm = max(peak_mem, int(res.get("peak_mem_bytes", 0)))
+            err_d = str(res.get("error_detail", ""))
+            oom_k = int(res.get("cgroup_oom_kills", 0))
+            if oom_k > 0:
+                others = max(0, running_count - 1)
+                cap_s = format_bytes(req_mem) if req_mem > 0 else format_bytes(pm)
+                _finalize_job(
+                    conn,
+                    root,
+                    job_id,
+                    final_state="oom_killed",
+                    exit_code=137,
+                    peak_mem_bytes=max(pm, req_mem),
+                    error_detail=f"OOM-killed by cgroup at {cap_s} RAM cap",
+                    retry_hint=_suggest_mem_retry(pm, req_mem),
+                    event_msg=(
+                        f"{row['agent_name']} job {job_id[:8]} hit {cap_s} RAM cap "
+                        f"and stopped — {others} other job(s) kept running"
+                    ),
+                    cur_boot=cur_boot,
+                )
+                return
+            term_rec = bool(res.get("term_received", False))
+            if term_rec:
+                fstate = "failed"
+                ec = ec if ec != 0 else 143
+                if not err_d:
+                    err_d = "Terminated by SIGTERM"
+            else:
+                fstate = "succeeded" if ec == 0 else "failed"
+            dur = max(0.0, now_ts() - float(row["started_at"] or row["created_at"]))
+            ev = (
+                f"{row['agent_name']} job {job_id[:8]} "
+                f"{'finished' if fstate == 'succeeded' else f'failed (exit {ec})'} "
+                f"in {dur:.1f}s (peak {format_bytes(pm)})"
+            )
+            _finalize_job(
+                conn,
+                root,
+                job_id,
+                final_state=fstate,
+                exit_code=ec,
+                peak_mem_bytes=pm,
+                error_detail=err_d,
+                event_msg=ev,
+                cur_boot=cur_boot,
+            )
+            return
+        except (OSError, ValueError):
+            pass
+
+    # 2. Timeout watchdog
+    elapsed = now_ts() - float(row["started_at"] or row["created_at"])
+    if elapsed > int(row["timeout_s"]):
+        if stop_running_job(row, cur_boot=cur_boot):
+            _finalize_job(
+                conn,
+                root,
+                job_id,
                 final_state="timed_out",
                 exit_code=124,
                 peak_mem_bytes=peak_mem,
                 error_detail=f"Exceeded timeout {row['timeout_s']}s",
                 event_msg=f"{row['agent_name']} job {job_id[:8]} timed out after {int(elapsed)}s",
+                cur_boot=cur_boot,
             )
-            continue
+        else:
+            conn.execute("UPDATE jobs SET state = 'stopping', cancel_requested = 1, cancel_requester = 'timeout' WHERE job_id = ?", (job_id,))
+        return
 
-        # Check GPU VRAM watchdog (cgroup cannot cap VRAM)
-        if vram_over_ticks >= 2 and req_gpu_mem > 0:
-            stop_running_job(row)
+    # 3. GPU VRAM watchdog (per-GPU check, 2 consecutive ticks)
+    if vram_over_ticks >= 2 and req_gpu_mem > 0:
+        if stop_running_job(row, cur_boot=cur_boot):
             others = max(0, running_count - 1)
             _finalize_job(
                 conn,
                 root,
-                row,
+                job_id,
                 final_state="vram_killed",
                 exit_code=137,
                 peak_mem_bytes=peak_mem,
                 error_detail=(
-                    f"VRAM watchdog stopped job: used {format_bytes(cur_vram)} "
+                    f"VRAM watchdog stopped job: per-GPU {format_bytes(max_single_gpu_vram)} "
                     f"> cap {format_bytes(req_gpu_mem)}"
                 ),
-                retry_hint=f"Retry with --gpu-mem {format_bytes(int(cur_vram * 1.3))}",
+                retry_hint=f"Retry with --gpu-mem {format_bytes(int(max_single_gpu_vram * 1.3))}",
                 event_msg=(
                     f"{row['agent_name']} job {job_id[:8]} hit {format_bytes(req_gpu_mem)} VRAM cap "
                     f"and stopped — {others} other job(s) kept running"
                 ),
+                cur_boot=cur_boot,
             )
-            continue
-
-        # Launcher-specific liveness & OOM checks
-        if launcher == "systemd":
-            rc_s, out_s, _ = _run_cmd(
-                [
-                    "systemctl",
-                    "--user",
-                    "show",
-                    row["unit_name"],
-                    "-p",
-                    "ActiveState",
-                    "-p",
-                    "Result",
-                    "-p",
-                    "ExecMainStatus",
-                ],
-                timeout=4.0,
-            )
-            if rc_s == 0:
-                kv = {}
-                for line in out_s.splitlines():
-                    if "=" in line:
-                        k, v = line.split("=", 1)
-                        kv[k.strip()] = v.strip()
-                astate = kv.get("ActiveState", "")
-                ures = kv.get("Result", "")
-                em_status = kv.get("ExecMainStatus", "")
-                if astate in ("inactive", "failed"):
-                    # Re-check result.json in case shim just wrote it
-                    if res_file.exists():
-                        continue
-                    others = max(0, running_count - 1)
-                    if ures == "oom-kill":
-                        cap_s = format_bytes(int(row["req_mem_bytes"]))
-                        _finalize_job(
-                            conn,
-                            root,
-                            row,
-                            final_state="oom_killed",
-                            exit_code=137,
-                            peak_mem_bytes=max(peak_mem, int(row["req_mem_bytes"])),
-                            error_detail=f"OOM-killed by cgroup at {cap_s} RAM cap",
-                            retry_hint=_suggest_mem_retry(peak_mem, int(row["req_mem_bytes"])),
-                            event_msg=(
-                                f"{row['agent_name']} job {job_id[:8]} hit {cap_s} RAM cap "
-                                f"and stopped — {others} other job(s) kept running"
-                            ),
-                        )
-                    else:
-                        ec_i = int(em_status) if em_status.lstrip("-").isdigit() else 1
-                        fstate = "succeeded" if ec_i == 0 and ures == "success" else "failed"
-                        _finalize_job(
-                            conn,
-                            root,
-                            row,
-                            final_state=fstate,
-                            exit_code=ec_i,
-                            peak_mem_bytes=peak_mem,
-                            error_detail=f"systemd unit ended with Result={ures}",
-                            event_msg=f"{row['agent_name']} job {job_id[:8]} ended ({ures}, exit {ec_i})",
-                        )
         else:
-            # POSIX soft RAM watchdog + liveness check
-            req_mem = int(row["req_mem_bytes"] or 0)
-            if req_mem > 0 and cur_mem > req_mem:
-                stop_running_job(row)
+            conn.execute("UPDATE jobs SET state = 'stopping', cancel_requested = 1, cancel_requester = 'vram-watchdog' WHERE job_id = ?", (job_id,))
+        return
+
+    # 4. Launcher-specific liveness & OOM checks
+    if launcher == "systemd":
+        rc_s, out_s, _ = _run_cmd(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                row["unit_name"],
+                "-p",
+                "LoadState",
+                "-p",
+                "ActiveState",
+                "-p",
+                "Result",
+                "-p",
+                "ExecMainStatus",
+                "-p",
+                "ExecMainCode",
+            ],
+            env=_c_locale_env(),
+            timeout=4.0,
+        )
+        if rc_s == 0:
+            kv = parse_systemd_show(out_s)
+            lstate = kv.get("LoadState", "")
+            astate = kv.get("ActiveState", "")
+            ures = kv.get("Result", "")
+            em_status = kv.get("ExecMainStatus", "")
+            if lstate == "not-found" or astate in ("inactive", "failed"):
+                if res_file.exists():
+                    return
+                others = max(0, running_count - 1)
+                if ures == "oom-kill":
+                    cap_s = format_bytes(req_mem)
+                    _finalize_job(
+                        conn,
+                        root,
+                        job_id,
+                        final_state="oom_killed",
+                        exit_code=137,
+                        peak_mem_bytes=max(peak_mem, req_mem),
+                        error_detail=f"OOM-killed by cgroup at {cap_s} RAM cap",
+                        retry_hint=_suggest_mem_retry(peak_mem, req_mem),
+                        event_msg=(
+                            f"{row['agent_name']} job {job_id[:8]} hit {cap_s} RAM cap "
+                            f"and stopped — {others} other job(s) kept running"
+                        ),
+                        cur_boot=cur_boot,
+                    )
+                else:
+                    # NEVER mark succeeded without result.json!
+                    ec_i = int(em_status) if em_status.lstrip("-").isdigit() and int(em_status) != 0 else 1
+                    reason = (
+                        "unit vanished (reboot / logout without linger / external stop)"
+                        if lstate == "not-found" or ures == "success"
+                        else f"systemd unit ended without result.json (Result={ures})"
+                    )
+                    _finalize_job(
+                        conn,
+                        root,
+                        job_id,
+                        final_state="failed",
+                        exit_code=ec_i,
+                        peak_mem_bytes=peak_mem,
+                        error_detail=reason,
+                        event_msg=f"{row['agent_name']} job {job_id[:8]} stopped unexpectedly ({reason})",
+                        cur_boot=cur_boot,
+                    )
+    else:
+        # POSIX soft RAM watchdog (require 3 consecutive ticks to avoid fork-CoW spikes)
+        if ram_over_ticks >= 3 and req_mem > 0:
+            if stop_running_job(row, cur_boot=cur_boot):
                 others = max(0, running_count - 1)
                 cap_s = format_bytes(req_mem)
                 _finalize_job(
                     conn,
                     root,
-                    row,
+                    job_id,
                     final_state="oom_killed",
                     exit_code=137,
                     peak_mem_bytes=peak_mem,
@@ -1663,142 +2158,302 @@ def dispatch_tick(
                         f"{row['agent_name']} job {job_id[:8]} hit {cap_s} soft RAM cap "
                         f"and stopped — {others} other job(s) kept running"
                     ),
+                    cur_boot=cur_boot,
                 )
-                continue
-            pgid = row["pgid"]
-            alive, _, _, _ = read_pgid_stats(int(pgid)) if pgid else (False, 0, 0.0, set())
-            if not alive and not res_file.exists():
+            else:
+                conn.execute("UPDATE jobs SET state = 'stopping', cancel_requested = 1, cancel_requester = 'ram-watchdog' WHERE job_id = ?", (job_id,))
+            return
+        pgid = row["pgid"]
+        if pgid and not pgid_is_alive(int(pgid)) and not res_file.exists():
+            _finalize_job(
+                conn,
+                root,
+                job_id,
+                final_state="failed",
+                exit_code=1,
+                peak_mem_bytes=peak_mem,
+                error_detail="Process group exited without writing result.json",
+                event_msg=f"{row['agent_name']} job {job_id[:8]} exited unexpectedly",
+                cur_boot=cur_boot,
+            )
+
+
+def dispatch_tick(
+    conn: sqlite3.Connection,
+    root: Path,
+    *,
+    systemd_info: Dict[str, Any],
+    cpu_groups: List[List[int]],
+    cur_boot: str,
+) -> bool:
+    """Run one 1Hz reconciliation + admission tick. Per-job errors are quarantined."""
+    total_cpu = sum(len(g) for g in cpu_groups) or (os.cpu_count() or 1)
+    total_ram, avail_ram = read_host_memory()
+    budget = get_host_budget(conn, total_cpu, total_ram)
+    gpus, gpu_procs = read_nvidia_gpus()
+    gpu_uuid_by_idx = {int(g["index"]): str(g["uuid"]) for g in gpus}
+
+    live_rows = conn.execute(
+        "SELECT * FROM jobs WHERE state IN ('running', 'stopping') ORDER BY started_at ASC"
+    ).fetchall()
+    running_count = len(live_rows)
+    has_posix = any(r["launcher"] != "systemd" for r in live_rows)
+    pgid_table = snapshot_all_posix_pgids() if has_posix else None
+
+    # 1. Sample & Reap live jobs (each isolated in try/except against poison-pill crashes)
+    for row in live_rows:
+        try:
+            _reconcile_one_live_job(
+                conn,
+                root,
+                row,
+                running_count=running_count,
+                cur_boot=cur_boot,
+                pgid_table=pgid_table,
+                gpu_procs=gpu_procs,
+            )
+        except Exception as exc:
+            # Stop FIRST; never release slot if process/unit is still alive!
+            stopped = False
+            try:
+                stopped = stop_running_job(row, cur_boot=cur_boot)
+            except Exception:
+                stopped = False
+            if stopped:
                 _finalize_job(
                     conn,
                     root,
-                    row,
+                    row["job_id"],
                     final_state="failed",
                     exit_code=1,
-                    peak_mem_bytes=peak_mem,
-                    error_detail="Process group exited without writing result.json",
-                    event_msg=f"{row['agent_name']} job {job_id[:8]} exited unexpectedly",
+                    peak_mem_bytes=int(row["peak_mem_bytes"] or 0),
+                    error_detail=f"Dispatcher reconcile error: {exc}",
+                    event_msg=f"{row['agent_name']} job {row['job_id'][:8]} quarantined on error",
+                    cur_boot=cur_boot,
+                )
+            else:
+                conn.execute(
+                    "UPDATE jobs SET state = 'stopping', cancel_requested = 1, cancel_requester = 'reconcile-error', error_detail = ? WHERE job_id = ?",
+                    (f"Dispatcher reconcile error: {exc}", row["job_id"]),
                 )
 
-    # 2. Admit queued jobs
-    running_rows = conn.execute("SELECT * FROM jobs WHERE state = 'running'").fetchall()
-    running_dicts = [_row_to_job_dict(r) for r in running_rows]
+    # 2. Admit queued jobs (with anti-starvation head-of-line reservation)
+    active_rows = conn.execute("SELECT * FROM jobs WHERE state IN ('launching', 'running', 'stopping')").fetchall()
+    running_dicts = [_row_to_job_dict(r) for r in active_rows]
     queued_rows = conn.execute("SELECT * FROM jobs WHERE state = 'queued' ORDER BY created_at ASC").fetchall()
     default_launcher = "systemd" if systemd_info["available"] else "posix"
+    head_blocked_resources: Optional[Dict[str, Any]] = None
 
-    for qrow in queued_rows:
-        qdict = _row_to_job_dict(qrow)
-        has_slot = True
-        if qdict["use_slot"] and qdict["project_id"]:
-            idle_cnt = conn.execute(
-                "SELECT COUNT(*) FROM slots WHERE project_id = ? AND status = 'idle'",
-                (qdict["project_id"],),
-            ).fetchone()[0]
-            total_cnt = conn.execute(
-                "SELECT COUNT(*) FROM slots WHERE project_id = ?",
-                (qdict["project_id"],),
-            ).fetchone()[0]
-            has_slot = (idle_cnt > 0) or (total_cnt < budget["max_slots_per_project"])
-
-        admitted, wait_reason, pinned_cpus, assigned_gpus = evaluate_admission(
-            qdict,
-            running_dicts,
-            host_total_cpu=total_cpu,
-            host_total_ram=total_ram,
-            host_avail_ram=avail_ram,
-            budget=budget,
-            cpu_groups=cpu_groups,
-            gpus=gpus,
-            has_idle_or_creatable_slot=has_slot,
-        )
-        if not admitted:
-            if wait_reason != qrow["wait_reason"]:
-                conn.execute(
-                    "UPDATE jobs SET wait_reason = ? WHERE job_id = ? AND state = 'queued'",
-                    (wait_reason, qrow["job_id"]),
-                )
-            continue
-
-        # Admit and launch!
-        slot_id: Optional[int] = None
-        slot_root = Path(qrow["cwd"])
-        exec_cwd = slot_root / qrow["subdir"] if qrow["subdir"] else slot_root
+    for idx, qrow in enumerate(queued_rows):
+        jid = qrow["job_id"]
         try:
+            qdict = _row_to_job_dict(qrow)
+
+            # Anti-starvation: if head job has waited >30s, skip backfilling jobs competing for its scarce resources
+            if head_blocked_resources is not None:
+                competes = False
+                if head_blocked_resources["needs_cpu"] and qdict["req_cpu"] > 0:
+                    competes = True
+                if head_blocked_resources["needs_ram"] and qdict["req_mem_bytes"] > 0:
+                    competes = True
+                if head_blocked_resources["needs_gpu"] and (qdict["req_gpu_count"] > 0 or qdict["req_gpu_mem_bytes"] > 0):
+                    competes = True
+                if competes:
+                    reason = f"Waiting behind older job {head_blocked_resources['job_id'][:8]} (anti-starvation)"
+                    if reason != qrow["wait_reason"]:
+                        conn.execute("UPDATE jobs SET wait_reason = ? WHERE job_id = ? AND state = 'queued'", (reason, jid))
+                    continue
+
+            has_slot = True
+            if qdict["use_slot"] and qdict["project_id"]:
+                idle_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM slots WHERE project_id = ? AND status = 'idle'",
+                    (qdict["project_id"],),
+                ).fetchone()[0]
+                total_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM slots WHERE project_id = ?",
+                    (qdict["project_id"],),
+                ).fetchone()[0]
+                has_slot = (idle_cnt > 0) or (total_cnt < budget["max_slots_per_project"])
+
+            admitted, block_kind, wait_reason, pinned_cpus, assigned_gpus = evaluate_admission(
+                qdict,
+                running_dicts,
+                host_total_cpu=total_cpu,
+                host_total_ram=total_ram,
+                host_avail_ram=avail_ram,
+                budget=budget,
+                cpu_groups=cpu_groups,
+                gpus=gpus,
+                has_idle_or_creatable_slot=has_slot,
+            )
+            if not admitted:
+                if wait_reason != qrow["wait_reason"]:
+                    conn.execute(
+                        "UPDATE jobs SET wait_reason = ? WHERE job_id = ? AND state = 'queued'",
+                        (wait_reason, jid),
+                    )
+                if idx == 0 and (now_ts() - float(qrow["created_at"])) >= STARVATION_HEAD_WAIT_S:
+                    head_blocked_resources = {
+                        "job_id": jid,
+                        "needs_cpu": block_kind == "cpu",
+                        "needs_ram": block_kind == "ram",
+                        "needs_gpu": block_kind == "gpu",
+                    }
+                continue
+
+            # Phase A (atomic short tx): transition queued -> launching & claim slot
+            unit_name = f"caprun-{jid}.service" if default_launcher == "systemd" else ""
+            slot_id: Optional[int] = None
+            slot_root = Path(qrow["cwd"])
             conn.execute("BEGIN IMMEDIATE")
-            fresh = conn.execute("SELECT state FROM jobs WHERE job_id = ?", (qrow["job_id"],)).fetchone()
-            if not fresh or fresh["state"] != "queued":
+            fresh = conn.execute("SELECT state, cancel_requested FROM jobs WHERE job_id = ?", (jid,)).fetchone()
+            if not fresh or fresh["state"] != "queued" or int(fresh["cancel_requested"] or 0):
                 conn.execute("COMMIT")
                 continue
             if qdict["use_slot"] and qdict["project_id"]:
-                slot_id, slot_root = prepare_warm_slot(conn, root, qrow, budget)
-                exec_cwd = slot_root / qrow["subdir"] if qrow["subdir"] else slot_root
+                slot_id, slot_root = claim_warm_slot_in_tx(conn, root, qdict["project_id"], jid, budget)
+            elif not str(qrow["cwd"] or "").strip():
+                slot_root = root / "jobs" / jid / "work"
+                slot_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            conn.execute(
+                """
+                UPDATE jobs
+                SET state = 'launching', wait_reason = '', launcher = ?, unit_name = ?,
+                    slot_id = ?, pinned_cpus_json = ?, assigned_gpus_json = ?,
+                    boot_id = ?, started_at = ?
+                WHERE job_id = ? AND state = 'queued'
+                """,
+                (
+                    default_launcher,
+                    unit_name,
+                    slot_id,
+                    json.dumps(pinned_cpus),
+                    json.dumps(assigned_gpus),
+                    cur_boot,
+                    now_ts(),
+                    jid,
+                ),
+            )
             conn.execute("COMMIT")
 
+            # Phase B (unlocked): git bundle checkout + shared symlinks + process/unit launch
+            exec_cwd = slot_root / qrow["subdir"] if qrow["subdir"] else slot_root
+            if qdict["use_slot"] and qdict["project_id"]:
+                populate_warm_slot_unlocked(
+                    slot_root,
+                    snapshot_path=qrow["snapshot_path"],
+                    clean_slot=bool(qrow["clean_slot"]),
+                    shared_links=json.loads(qrow["shared_links_json"] or "{}"),
+                )
+            assigned_uuids = [gpu_uuid_by_idx[g] for g in assigned_gpus if g in gpu_uuid_by_idx]
             launch_meta = launch_job(
                 root,
                 qrow,
                 launcher=default_launcher,
+                unit_name=unit_name,
+                systemd_has_cpu=bool(systemd_info.get("has_cpu_controller", False)),
                 slot_root=slot_root,
                 exec_cwd=exec_cwd,
                 pinned_cpus=pinned_cpus,
                 assigned_gpus=assigned_gpus,
+                assigned_gpu_uuids=assigned_uuids,
             )
-            started_ts = now_ts()
+
+            # Phase C (atomic guarded commit): launching -> running ONLY if not canceled mid-launch!
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
+            cur_u = conn.execute(
                 """
                 UPDATE jobs
-                SET state = 'running', wait_reason = '', launcher = ?, unit_name = ?,
-                    pid = ?, pgid = ?, proc_start_time = ?, slot_id = ?,
-                    pinned_cpus_json = ?, assigned_gpus_json = ?,
+                SET state = 'running', pid = ?, pgid = ?, proc_start_time = ?,
                     log_path = ?, artifacts_dir = ?, started_at = ?
-                WHERE job_id = ?
+                WHERE job_id = ? AND state = 'launching' AND cancel_requested = 0
                 """,
                 (
-                    launch_meta["launcher"],
-                    launch_meta["unit_name"],
                     launch_meta["pid"],
                     launch_meta["pgid"],
                     launch_meta["proc_start_time"],
-                    slot_id,
-                    json.dumps(pinned_cpus),
-                    json.dumps(assigned_gpus),
                     launch_meta["log_path"],
                     launch_meta["artifacts_dir"],
-                    started_ts,
-                    qrow["job_id"],
+                    now_ts(),
+                    jid,
                 ),
             )
-            gpu_tag = f", gpu={assigned_gpus}" if assigned_gpus else ""
-            log_event(
-                conn,
-                "started",
-                f"{qrow['agent_name']} started {qrow['command_display'][:60]} "
-                f"({qrow['req_cpu']}c, {format_bytes(int(qrow['req_mem_bytes']))}{gpu_tag})",
-                agent_name=qrow["agent_name"],
-                job_id=qrow["job_id"],
-            )
+            promoted = cur_u.rowcount > 0
+            if promoted:
+                gpu_tag = f", gpu={assigned_gpus}" if assigned_gpus else ""
+                log_event(
+                    conn,
+                    "started",
+                    f"{qrow['agent_name']} started {qrow['command_display'][:60]} "
+                    f"({qrow['req_cpu']}c, {format_bytes(int(qrow['req_mem_bytes']))}{gpu_tag})",
+                    agent_name=qrow["agent_name"],
+                    job_id=jid,
+                )
+            else:
+                # Save pid/pgid so cancellation stop can reach it cleanly!
+                conn.execute(
+                    "UPDATE jobs SET pid = ?, pgid = ?, proc_start_time = ?, log_path = ?, artifacts_dir = ? WHERE job_id = ?",
+                    (
+                        launch_meta["pid"],
+                        launch_meta["pgid"],
+                        launch_meta["proc_start_time"],
+                        launch_meta["log_path"],
+                        launch_meta["artifacts_dir"],
+                        jid,
+                    ),
+                )
             conn.execute("COMMIT")
-            # Update in-memory running_dicts so subsequent queued jobs in same tick see this lease
-            updated_row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (qrow["job_id"],)).fetchone()
-            if updated_row:
+
+            updated_row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (jid,)).fetchone()
+            if not promoted and updated_row:
+                # Canceled mid-launch -> stop immediately!
+                if stop_running_job(updated_row, cur_boot=cur_boot):
+                    _finalize_job(
+                        conn,
+                        root,
+                        jid,
+                        final_state="canceled",
+                        exit_code=130,
+                        peak_mem_bytes=0,
+                        error_detail="Canceled during launch",
+                        event_msg=f"{qrow['agent_name']} job {jid[:8]} canceled during launch",
+                        cur_boot=cur_boot,
+                    )
+                else:
+                    conn.execute("UPDATE jobs SET state = 'stopping' WHERE job_id = ?", (jid,))
+            elif updated_row:
                 running_dicts.append(_row_to_job_dict(updated_row))
         except Exception as exc:
             try:
                 conn.execute("ROLLBACK")
             except Exception:
                 pass
-            _finalize_job(
-                conn,
-                root,
-                qrow,
-                final_state="failed",
-                exit_code=1,
-                peak_mem_bytes=0,
-                error_detail=f"Launch failed: {exc}",
-                event_msg=f"{qrow['agent_name']} job {qrow['job_id'][:8]} failed to launch: {exc}",
-            )
+            cur_row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (jid,)).fetchone()
+            stopped = True
+            if cur_row and cur_row["state"] == "launching":
+                stopped = stop_running_job(cur_row, cur_boot=cur_boot)
+            if stopped:
+                _finalize_job(
+                    conn,
+                    root,
+                    jid,
+                    final_state="failed",
+                    exit_code=1,
+                    peak_mem_bytes=0,
+                    error_detail=f"Launch failed: {exc}",
+                    event_msg=f"{qrow['agent_name']} job {jid[:8]} failed to launch: {exc}",
+                    cur_boot=cur_boot,
+                )
+            else:
+                conn.execute(
+                    "UPDATE jobs SET state = 'stopping', cancel_requested = 1, cancel_requester = 'launch-failed', error_detail = ? WHERE job_id = ?",
+                    (f"Launch failed: {exc}", jid),
+                )
 
-    active_cnt = conn.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued', 'running')").fetchone()[0]
+    active_cnt = conn.execute(
+        "SELECT COUNT(*) FROM jobs WHERE state IN ('queued', 'launching', 'running', 'stopping')"
+    ).fetchone()[0]
     return active_cnt > 0
 
 
@@ -1812,8 +2467,12 @@ def run_dispatcher(root: Path) -> int:
         return 0
 
     conn = open_db(root)
+    my_hash = _worker_self_hash()
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('worker_hash', ?)", (my_hash,))
     systemd_info = detect_systemd_capabilities()
     cpu_groups = detect_cpu_groups()
+    cur_boot = read_boot_id()
+    reconcile_on_startup(conn, root, cur_boot=cur_boot)
     last_active = now_ts()
 
     stop_flag = [False]
@@ -1824,17 +2483,30 @@ def run_dispatcher(root: Path) -> int:
     signal.signal(signal.SIGTERM, _handle_term)
     signal.signal(signal.SIGINT, _handle_term)
 
+    needs_recheck = False
     try:
         while not stop_flag[0]:
             t0 = time.monotonic()
-            has_active = dispatch_tick(conn, root, systemd_info=systemd_info, cpu_groups=cpu_groups)
+            # Self-retire if a newer worker version was deployed
+            mrow = conn.execute("SELECT value FROM meta WHERE key = 'worker_hash'").fetchone()
+            if mrow and mrow["value"] != my_hash:
+                needs_recheck = True
+                break
+            try:
+                has_active = dispatch_tick(
+                    conn, root, systemd_info=systemd_info, cpu_groups=cpu_groups, cur_boot=cur_boot
+                )
+            except Exception as exc:
+                sys.stderr.write(f"[caprun-dispatcher] tick error: {exc}\n")
+                time.sleep(1.5)
+                continue
             if has_active:
                 last_active = now_ts()
             elif (now_ts() - last_active) >= DISPATCH_IDLE_GRACE_S:
+                needs_recheck = True
                 break
             dt = time.monotonic() - t0
-            sleep_for = max(0.15, 1.0 - dt)
-            time.sleep(sleep_for)
+            time.sleep(max(0.15, 1.0 - dt))
     finally:
         conn.close()
         try:
@@ -1842,12 +2514,41 @@ def run_dispatcher(root: Path) -> int:
         except OSError:
             pass
         os.close(fd)
+
+    # Close submit->idle-exit race: re-check active rows AFTER releasing lock
+    if needs_recheck and not stop_flag[0]:
+        conn2 = open_db(root)
+        active = conn2.execute(
+            "SELECT COUNT(*) FROM jobs WHERE state IN ('queued', 'launching', 'running', 'stopping')"
+        ).fetchone()[0]
+        conn2.close()
+        if active > 0:
+            ensure_dispatcher_running(root)
     return 0
 
 
 # ---------------------------------------------------------------------------
-# RPC Action Handlers (invoked via CLI stdin JSON or imported locally)
+# RPC Handlers
 # ---------------------------------------------------------------------------
+
+
+def _resolve_job_row(conn: sqlite3.Connection, raw_id: str) -> Tuple[Optional[sqlite3.Row], str]:
+    jid = str(raw_id or "").strip().lower()
+    if not JOB_ID_RE.fullmatch(jid):
+        return (None, f"Invalid job_id {raw_id!r}: expected 6-12 hex characters")
+    rows = conn.execute(
+        "SELECT * FROM jobs WHERE job_id >= ? AND job_id < ? ORDER BY created_at DESC LIMIT 5",
+        (jid, jid + "g"),
+    ).fetchall()
+    exact = [r for r in rows if r["job_id"] == jid]
+    if exact:
+        return (exact[0], "")
+    if not rows:
+        return (None, f"Job not found: {jid}")
+    if len(rows) > 1:
+        cands = ", ".join(r["job_id"][:10] for r in rows)
+        return (None, f"Ambiguous job_id prefix {jid!r}; matches: {cands}")
+    return (rows[0], "")
 
 
 def read_tail_lines(path_str: str, max_lines: int = 30) -> List[str]:
@@ -1863,14 +2564,13 @@ def read_tail_lines(path_str: str, max_lines: int = 30) -> List[str]:
             if size > read_sz:
                 f.seek(size - read_sz)
             data = f.read().decode("utf-8", errors="replace")
-        lines = data.splitlines()
-        return lines[-max_lines:]
+        return data.splitlines()[-max_lines:]
     except OSError:
         return []
 
 
 def build_job_summary(row: sqlite3.Row, *, tail_lines: int = 25) -> Dict[str, Any]:
-    d = _row_to_job_dict(row)
+    d = _row_to_job_dict(row, public=False)
     dur = None
     if d["started_at"]:
         end = d["finished_at"] or now_ts()
@@ -1881,6 +2581,9 @@ def build_job_summary(row: sqlite3.Row, *, tail_lines: int = 25) -> Dict[str, An
         "agent_name": d["agent_name"],
         "agent_id": d["agent_id"],
         "preset": d["preset"],
+        "project_name": d["project_name"],
+        "git_branch": d["git_branch"],
+        "git_commit": d["git_commit"],
         "command_display": d["command_display"],
         "launcher": d["launcher"],
         "slot_id": d["slot_id"],
@@ -1903,8 +2606,8 @@ def build_job_summary(row: sqlite3.Row, *, tail_lines: int = 25) -> Dict[str, An
 
 def action_doctor(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
     sd = detect_systemd_capabilities()
-    total_cpu = os.cpu_count() or 1
     cpu_groups = detect_cpu_groups()
+    total_cpu = sum(len(g) for g in cpu_groups) or (os.cpu_count() or 1)
     total_ram, avail_ram = read_host_memory()
     gpus, _ = read_nvidia_gpus()
     conn = open_db(root)
@@ -1917,11 +2620,14 @@ def action_doctor(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
                 f"User systemd cgroup v2 unavailable ({sd['reason']}); "
                 "falling back to soft POSIX launcher."
             )
-        elif sd["linger"] != "yes":
-            warnings.append(
-                "loginctl linger is not enabled; SSH disconnect may stop running jobs. "
-                "Run: loginctl enable-linger $(whoami)"
-            )
+        else:
+            if not sd.get("has_cpu_controller"):
+                warnings.append("cgroup v2 cpu controller not delegated; using sched_setaffinity without CPUQuota.")
+            if sd["linger"] != "yes":
+                warnings.append(
+                    "loginctl linger is not enabled; SSH disconnect may kill running jobs. "
+                    "Run: loginctl enable-linger $(whoami)"
+                )
     elif sys.platform == "darwin":
         warnings.append(
             "macOS has no cgroups: concurrency queue + soft RSS watchdog enabled (no hard kernel RAM cap)."
@@ -1950,38 +2656,80 @@ def action_doctor(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
-    total_cpu = os.cpu_count() or 1
+    cpu_groups = detect_cpu_groups()
+    total_cpu = sum(len(g) for g in cpu_groups) or (os.cpu_count() or 1)
     total_ram, _ = read_host_memory()
     gpus, _ = read_nvidia_gpus()
     conn = open_db(root)
+    # Record current worker hash so older dispatchers retire cleanly
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('worker_hash', ?)", (_worker_self_hash(),))
     budget = get_host_budget(conn, total_cpu, total_ram)
 
-    req_cpu = max(1, int(req.get("cpu") or 1))
-    req_mem = parse_bytes(req.get("mem"))
-    req_gpu_count = max(0, int(req.get("gpu") or 0))
-    req_gpu_mem = parse_bytes(req.get("gpu_mem"))
-    req_gpu_indices = [int(x) for x in (req.get("gpu_indices") or [])]
-    timeout_s = parse_duration(req.get("timeout", "1h"))
+    # Validate strict input types (prevents poison-pill rows!)
+    raw_locks = req.get("locks") or []
+    if not isinstance(raw_locks, list) or not all(isinstance(x, str) for x in raw_locks):
+        conn.close()
+        return {"ok": False, "error": "locks must be a list of strings"}
+    raw_globs = req.get("artifacts_globs") or []
+    if not isinstance(raw_globs, list) or not all(isinstance(x, str) for x in raw_globs):
+        conn.close()
+        return {"ok": False, "error": "artifacts_globs must be a list of strings"}
+    if "command" not in req or not req["command"]:
+        conn.close()
+        return {"ok": False, "error": "missing required field: command"}
 
-    # Fail fast if request exceeds total target capacity
+    use_slot = bool(req.get("use_slot"))
+    project_id = str(req.get("project_id") or "")
+    subdir = str(req.get("subdir") or "")
+    try:
+        subdir = validate_rel_subpath(subdir)
+        if use_slot and project_id and not PROJECT_ID_RE.fullmatch(project_id):
+            raise ValueError(f"Invalid project_id: {project_id!r}")
+        req_cpu = max(1, int(req.get("cpu") or 1))
+        req_mem = parse_bytes(req.get("mem")) if req.get("mem") is not None else DEFAULT_MEM_BYTES
+        if req_mem == 0 and budget["max_mem_bytes"] > 0:
+            req_mem = min(DEFAULT_MEM_BYTES, budget["max_mem_bytes"])
+        req_gpu_count = max(0, int(req.get("gpu") or 0))
+        req_gpu_mem = parse_bytes(req.get("gpu_mem"))
+        req_gpu_indices = [int(x) for x in (req.get("gpu_indices") or [])]
+        timeout_s = parse_duration(req.get("timeout", "1h"))
+    except ValueError as exc:
+        conn.close()
+        return {"ok": False, "error": str(exc)}
+
+    # Idempotency check if client supplied job_id
+    client_jid = str(req.get("job_id") or "").strip().lower()
+    if client_jid:
+        if not re.fullmatch(r"[0-9a-f]{12}", client_jid):
+            conn.close()
+            return {"ok": False, "error": f"Invalid client job_id: {client_jid!r}"}
+        existing = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (client_jid,)).fetchone()
+        if existing:
+            summary = build_job_summary(existing)
+            conn.close()
+            return {"ok": True, "detached": summary["state"] not in TERMINAL_STATES, "idempotent_hit": True, **summary}
+        job_id = client_jid
+    else:
+        job_id = uuid.uuid4().hex[:12]
+
+    # Validate hardware ceilings immediately
     if req_cpu > budget["max_cpu"]:
         conn.close()
-        return {
-            "ok": False,
-            "error": f"Requested {req_cpu} CPUs exceeds target budget ({budget['max_cpu']} CPUs).",
-        }
+        return {"ok": False, "error": f"Requested {req_cpu} CPUs exceeds target budget ({budget['max_cpu']} CPUs)."}
     if req_mem > 0 and budget["max_mem_bytes"] > 0 and req_mem > budget["max_mem_bytes"]:
         conn.close()
         return {
             "ok": False,
-            "error": (
-                f"Requested RAM {format_bytes(req_mem)} exceeds target budget "
-                f"({format_bytes(budget['max_mem_bytes'])})."
-            ),
+            "error": f"Requested RAM {format_bytes(req_mem)} exceeds target budget ({format_bytes(budget['max_mem_bytes'])}).",
         }
     if (req_gpu_count > 0 or req_gpu_mem > 0) and not gpus:
         conn.close()
         return {"ok": False, "error": "GPU requested, but target has no NVIDIA GPUs detected."}
+    valid_gpu_ids = {int(g["index"]) for g in gpus}
+    for gi in req_gpu_indices:
+        if gi not in valid_gpu_ids:
+            conn.close()
+            return {"ok": False, "error": f"GPU index {gi} does not exist on target (available: {sorted(valid_gpu_ids)})."}
     if req_gpu_count > len(gpus):
         conn.close()
         return {"ok": False, "error": f"Requested {req_gpu_count} GPUs, target only has {len(gpus)}."}
@@ -1991,66 +2739,85 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
             conn.close()
             return {
                 "ok": False,
-                "error": (
-                    f"Requested GPU VRAM {format_bytes(req_gpu_mem)} exceeds largest GPU "
-                    f"({format_bytes(max_single_vram)})."
-                ),
+                "error": f"Requested GPU VRAM {format_bytes(req_gpu_mem)} exceeds largest GPU ({format_bytes(max_single_vram)}).",
             }
-
-    job_id = uuid.uuid4().hex[:12]
-    job_dir = root / "jobs" / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-
-    # Store ephemeral secret env passthrough with 0600 (shim unlinks immediately)
-    env_secrets = req.get("env_secrets") or {}
-    if env_secrets:
-        _atomic_write_json(job_dir / "secrets_env.json", env_secrets, mode=0o600)
-
-    # Store uploaded snapshot bundle/archive if provided inline via base64
-    snapshot_path = str(req.get("snapshot_path") or "")
-    if req.get("snapshot_b64"):
-        ext = str(req.get("snapshot_ext") or ".bundle")
-        snap_file = job_dir / f"snapshot{ext}"
-        snap_file.write_bytes(base64.b64decode(req["snapshot_b64"]))
-        snapshot_path = str(snap_file)
-
-    cmd_val = req["command"]
-    if isinstance(cmd_val, list):
-        cmd_display = " ".join(shlex.quote(str(x)) for x in cmd_val)
-    else:
-        cmd_display = str(cmd_val)
 
     sd = detect_systemd_capabilities()
     launcher = "systemd" if sd["available"] else "posix"
+    if launcher == "systemd" and sd.get("linger") == "no" and not req.get("allow_no_linger"):
+        conn.close()
+        return {
+            "ok": False,
+            "error": (
+                "Target Linux user has linger disabled (Linger=no); SSH disconnect will kill running jobs. "
+                "Run `loginctl enable-linger $(whoami)` on the target host."
+            ),
+        }
+
+    job_dir = root / "jobs" / job_id
+    job_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    snapshot_path = str(req.get("snapshot_path") or "")
+    try:
+        if req.get("snapshot_b64"):
+            ext = str(req.get("snapshot_ext") or ".bundle")
+            if ext not in (".bundle", ".tar.gz", ".tar"):
+                raise ValueError(f"Unsupported snapshot_ext: {ext!r}")
+            snap_file = job_dir / f"snapshot{ext}"
+            snap_file.write_bytes(base64.b64decode(req["snapshot_b64"]))
+            os.chmod(snap_file, 0o600)
+            snapshot_path = str(snap_file)
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        conn.close()
+        return {"ok": False, "error": f"Invalid snapshot payload: {exc}"}
+
+    cmd_val = req["command"]
+    cmd_display = " ".join(shlex.quote(str(x)) for x in cmd_val) if isinstance(cmd_val, list) else str(cmd_val)
+
     agent_name = str(req.get("agent_name") or "human")
     agent_id = str(req.get("agent_id") or agent_name)
-    owner_key = str(req.get("owner_key") or agent_id)
-    locks = list(req.get("locks") or [])
+    owner_key = str(req.get("owner_key") or "").strip()
+    if not owner_key:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        conn.close()
+        return {"ok": False, "error": "owner_key must be non-empty"}
+
+    locks = list(raw_locks)
     shared_links = req.get("shared_links") or {}
-    # Exclusive shared links automatically acquire named locks
     for sname, sspec in shared_links.items():
-        if str(sspec.get("mode", "ro")).lower() == "exclusive":
+        if isinstance(sspec, dict) and str(sspec.get("mode", "ro")).lower() == "exclusive":
             lk = f"shared:{sname}"
             if lk not in locks:
                 locks.append(lk)
 
-    conn.execute("BEGIN IMMEDIATE")
+    # Capture safe whitelisted base env from current process
+    base_env = {k: os.environ[k] for k in SAFE_BASE_ENV_KEYS if k in os.environ}
+
+    # Write secrets BEFORE DB INSERT commit (cleaned up on rollback in except!) so dispatcher never races ahead
+    env_secrets = req.get("env_secrets") or {}
+    if env_secrets:
+        _atomic_write_json(job_dir / "secrets_env.json", env_secrets, mode=0o600)
+
     try:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
             INSERT INTO jobs (
                 job_id, agent_name, agent_id, owner_key, preset,
                 command_json, command_display, cwd, subdir, project_id,
-                git_branch, git_commit, use_slot, clean_slot, snapshot_path,
-                shared_links_json, locks_json, setup_cmd, verify_import,
+                project_name, git_branch, git_commit, git_dirty,
+                use_slot, clean_slot, snapshot_path,
+                shared_links_json, base_env_json, locks_json, setup_cmd, verify_import,
                 artifacts_globs_json, req_cpu, req_mem_bytes, req_gpu_count,
                 req_gpu_mem_bytes, req_gpu_indices_json, timeout_s, launcher,
                 state, created_at
             ) VALUES (
                 ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?,
                 ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 'queued', ?
@@ -2064,19 +2831,22 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 str(req.get("preset") or ""),
                 json.dumps(cmd_val),
                 cmd_display,
-                str(req.get("cwd") or os.getcwd()),
-                str(req.get("subdir") or ""),
-                str(req.get("project_id") or ""),
+                str(req["cwd"]) if "cwd" in req and req["cwd"] is not None else os.getcwd(),
+                subdir,
+                project_id,
+                str(req.get("project_name") or ""),
                 str(req.get("git_branch") or ""),
                 str(req.get("git_commit") or ""),
-                1 if req.get("use_slot") else 0,
+                1 if req.get("git_dirty") else 0,
+                1 if use_slot else 0,
                 1 if req.get("clean_slot") else 0,
                 snapshot_path,
                 json.dumps(shared_links),
+                json.dumps(base_env),
                 json.dumps(locks),
                 str(req.get("setup_cmd") or ""),
                 str(req.get("verify_import") or ""),
-                json.dumps(list(req.get("artifacts_globs") or [])),
+                json.dumps(raw_globs),
                 req_cpu,
                 req_mem,
                 req_gpu_count,
@@ -2096,7 +2866,11 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        shutil.rmtree(job_dir, ignore_errors=True)
         conn.close()
         raise
 
@@ -2105,12 +2879,16 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     wait_s = float(req.get("wait_s", 0.0))
     if wait_s > 0:
         deadline = time.monotonic() + wait_s
+        last_ensure = time.monotonic()
         while time.monotonic() < deadline:
             row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row and row["state"] in TERMINAL_STATES:
                 summary = build_job_summary(row)
                 conn.close()
                 return {"ok": True, "detached": False, **summary}
+            if time.monotonic() - last_ensure > 3.0:
+                ensure_dispatcher_running(root)
+                last_ensure = time.monotonic()
             time.sleep(0.25)
 
     row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -2120,21 +2898,24 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def action_wait(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
-    job_id = str(req["job_id"])
     timeout_s = float(req.get("timeout_s", 120.0))
     conn = open_db(root)
-    row = conn.execute("SELECT * FROM jobs WHERE job_id LIKE ? ORDER BY created_at DESC LIMIT 1", (f"{job_id}%",)).fetchone()
+    row, err = _resolve_job_row(conn, str(req.get("job_id") or ""))
     if not row:
         conn.close()
-        return {"ok": False, "error": f"Job not found: {job_id}"}
+        return {"ok": False, "error": err}
     exact_id = row["job_id"]
     if row["state"] in ACTIVE_STATES:
         ensure_dispatcher_running(root)
     deadline = time.monotonic() + timeout_s
+    last_ensure = time.monotonic()
     while True:
         row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (exact_id,)).fetchone()
         if not row or row["state"] in TERMINAL_STATES or time.monotonic() >= deadline:
             break
+        if time.monotonic() - last_ensure > 3.0:
+            ensure_dispatcher_running(root)
+            last_ensure = time.monotonic()
         time.sleep(0.3)
     summary = build_job_summary(row)
     conn.close()
@@ -2142,28 +2923,38 @@ def action_wait(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def action_logs(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
-    job_id = str(req["job_id"])
-    offset = int(req.get("offset", 0))
+    offset = max(0, int(req.get("offset", 0)))
+    max_bytes = min(262144, max(1024, int(req.get("max_bytes", 131072))))
     tail_lines = req.get("tail")
     conn = open_db(root)
-    row = conn.execute("SELECT * FROM jobs WHERE job_id LIKE ? ORDER BY created_at DESC LIMIT 1", (f"{job_id}%",)).fetchone()
+    row, err = _resolve_job_row(conn, str(req.get("job_id") or ""))
     conn.close()
     if not row:
-        return {"ok": False, "error": f"Job not found: {job_id}"}
+        return {"ok": False, "error": err}
     log_path = Path(row["log_path"]) if row["log_path"] else None
     chunk = ""
     next_offset = offset
+    truncated = False
     if log_path and log_path.exists():
         size = log_path.stat().st_size
         if tail_lines is not None and offset == 0:
             lines = read_tail_lines(str(log_path), max_lines=int(tail_lines))
             chunk = "\n".join(lines) + ("\n" if lines else "")
+            if len(chunk.encode("utf-8")) > max_bytes:
+                chunk = chunk.encode("utf-8")[-max_bytes:].decode("utf-8", errors="ignore")
+                truncated = True
             next_offset = size
         else:
             start = min(offset, size)
             with open(log_path, "rb") as f:
                 f.seek(start)
-                data = f.read(262144)
+                data = f.read(max_bytes)
+            # Avoid splitting multi-byte UTF-8 characters when more data follows
+            if start + len(data) < size:
+                truncated = True
+                last_nl = data.rfind(b"\n")
+                if last_nl > 0:
+                    data = data[: last_nl + 1]
             chunk = data.decode("utf-8", errors="replace")
             next_offset = start + len(data)
     return {
@@ -2172,88 +2963,140 @@ def action_logs(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         "state": row["state"],
         "chunk": chunk,
         "next_offset": next_offset,
+        "truncated": truncated,
     }
 
 
 def action_cancel(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
-    job_id = str(req["job_id"])
-    requester_owner = str(req.get("owner_key") or "")
+    requester_owner = str(req.get("owner_key") or "").strip()
     requester_name = str(req.get("agent_name") or "human")
     force = bool(req.get("force", False))
+    if not force and not requester_owner:
+        return {"ok": False, "error": "owner_key required to cancel a job"}
 
     conn = open_db(root)
-    row = conn.execute("SELECT * FROM jobs WHERE job_id LIKE ? ORDER BY created_at DESC LIMIT 1", (f"{job_id}%",)).fetchone()
+    conn.execute("BEGIN IMMEDIATE")
+    row, err = _resolve_job_row(conn, str(req.get("job_id") or ""))
     if not row:
+        conn.execute("COMMIT")
         conn.close()
-        return {"ok": False, "error": f"Job not found: {job_id}"}
+        return {"ok": False, "error": err}
+    exact_id = row["job_id"]
     if row["state"] in TERMINAL_STATES:
+        st = row["state"]
+        conn.execute("COMMIT")
         conn.close()
-        return {"ok": True, "job_id": row["job_id"], "state": row["state"], "message": "Job already finished."}
+        return {"ok": True, "job_id": exact_id, "state": st, "message": "Job already finished."}
 
-    if not force and requester_owner and row["owner_key"] != requester_owner:
+    if not force and row["owner_key"] != requester_owner:
+        owner_agent = row["agent_name"]
+        conn.execute("COMMIT")
         conn.close()
         return {
             "ok": False,
             "error": (
-                f"Ownership mismatch: job {row['job_id'][:8]} belongs to {row['agent_name']} "
-                f"({row['owner_key']}), not {requester_owner}. "
-                f"Humans may override from CLI with: caprun cancel --force {row['job_id'][:8]}"
+                f"Ownership mismatch: job {exact_id[:8]} belongs to {owner_agent}. "
+                "Agents may only cancel their own jobs."
             ),
         }
 
-    if row["state"] == "running":
-        stop_running_job(row)
+    # Queued job: atomic transition inside this transaction
+    if row["state"] == "queued":
+        cur = conn.execute(
+            """
+            UPDATE jobs
+            SET state = 'canceled', exit_code = 130, wait_reason = '',
+                error_detail = ?, finished_at = ?
+            WHERE job_id = ? AND state = 'queued'
+            """,
+            (f"Canceled by {requester_name}", now_ts(), exact_id),
+        )
+        if cur.rowcount > 0:
+            log_event(
+                conn,
+                "canceled",
+                f"{row['agent_name']} job {exact_id[:8]} canceled by {requester_name}",
+                agent_name=row["agent_name"],
+                job_id=exact_id,
+            )
+            conn.execute("COMMIT")
+            conn.close()
+            _unlink_quiet(root / "jobs" / exact_id / "secrets_env.json")
+            _unlink_quiet(root / "jobs" / exact_id / "snapshot.bundle")
+            return {"ok": True, "job_id": exact_id, "state": "canceled"}
 
-    _finalize_job(
-        conn,
-        root,
-        row,
-        final_state="canceled",
-        exit_code=130,
-        peak_mem_bytes=int(row["peak_mem_bytes"] or 0),
-        error_detail=f"Canceled by {requester_name}",
-        event_msg=f"{row['agent_name']} job {row['job_id'][:8]} canceled by {requester_name}",
+    # Live job (launching/running/stopping): delegate stop+finalize exclusively to dispatcher!
+    # Do not overwrite an existing watchdog/timeout cancel_requester if already stopping.
+    conn.execute(
+        """
+        UPDATE jobs
+        SET cancel_requested = 1,
+            cancel_requester = CASE WHEN cancel_requested = 0 THEN ? ELSE cancel_requester END
+        WHERE job_id = ? AND state IN ('launching', 'running', 'stopping')
+        """,
+        (requester_name, exact_id),
     )
+    conn.execute("COMMIT")
+    ensure_dispatcher_running(root)
+
+    # Wait briefly for dispatcher to confirm stop & finalize
+    deadline = time.monotonic() + 4.0
+    final_st = "stopping"
+    while time.monotonic() < deadline:
+        cur_row = conn.execute("SELECT state FROM jobs WHERE job_id = ?", (exact_id,)).fetchone()
+        if cur_row:
+            final_st = str(cur_row["state"])
+            if final_st in TERMINAL_STATES:
+                break
+        time.sleep(0.2)
     conn.close()
-    return {"ok": True, "job_id": row["job_id"], "state": "canceled"}
+    return {"ok": True, "job_id": exact_id, "state": final_st}
 
 
-def build_status_snapshot(root: Path, *, limit: int = 30, include_log_job: str = "") -> Dict[str, Any]:
+def build_status_snapshot(
+    root: Path,
+    *,
+    limit: int = 25,
+    cached_sd: Optional[Dict[str, Any]] = None,
+    cached_cpu_total: Optional[int] = None,
+) -> Dict[str, Any]:
     conn = open_db(root)
-    total_cpu = os.cpu_count() or 1
+    total_cpu = cached_cpu_total if cached_cpu_total is not None else (len(get_allowed_cpus()) or (os.cpu_count() or 1))
     total_ram, avail_ram = read_host_memory()
     budget = get_host_budget(conn, total_cpu, total_ram)
-    gpus, gpu_procs = read_nvidia_gpus()
-    sd = detect_systemd_capabilities()
+    gpus, _ = read_nvidia_gpus()
+    sd = cached_sd if cached_sd is not None else detect_systemd_capabilities()
     load1, load5, load15 = read_host_loadavg()
 
     active_rows = conn.execute(
-        "SELECT * FROM jobs WHERE state IN ('running', 'queued') ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, created_at ASC"
+        """
+        SELECT * FROM jobs
+        WHERE state IN ('launching', 'running', 'stopping', 'queued')
+        ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'launching' THEN 1 WHEN 'stopping' THEN 2 ELSE 3 END,
+                 created_at ASC
+        """
     ).fetchall()
     recent_rows = conn.execute(
-        "SELECT * FROM jobs WHERE state NOT IN ('running', 'queued') ORDER BY finished_at DESC LIMIT ?",
+        "SELECT * FROM jobs WHERE state NOT IN ('launching', 'running', 'stopping', 'queued') ORDER BY finished_at DESC LIMIT ?",
         (limit,),
     ).fetchall()
     event_rows = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT 40").fetchall()
 
-    running_jobs = [_row_to_job_dict(r) for r in active_rows if r["state"] == "running"]
-    queued_jobs = [_row_to_job_dict(r) for r in active_rows if r["state"] == "queued"]
-    recent_jobs = [_row_to_job_dict(r) for r in recent_rows]
+    running_jobs = [_row_to_job_dict(r, public=True) for r in active_rows if r["state"] in LIVE_STATES]
+    queued_jobs = [_row_to_job_dict(r, public=True) for r in active_rows if r["state"] == "queued"]
+    recent_jobs = [_row_to_job_dict(r, public=True) for r in recent_rows]
 
-    # Compute stacked per-agent & external resource breakdowns for UI
     ram_by_agent: Dict[str, int] = {}
     cpu_by_agent: Dict[str, int] = {}
     for j in running_jobs:
         ag = j["agent_name"]
-        used_m = max(int(j["cur_mem_bytes"]), 0)
-        ram_by_agent[ag] = ram_by_agent.get(ag, 0) + used_m
+        ram_by_agent[ag] = ram_by_agent.get(ag, 0) + max(0, int(j["cur_mem_bytes"]))
         cpu_by_agent[ag] = cpu_by_agent.get(ag, 0) + max(1, int(j["req_cpu"]))
 
     managed_ram = sum(ram_by_agent.values())
     used_ram = max(0, total_ram - avail_ram)
     external_ram = max(0, used_ram - managed_ram)
 
-    # GPU per-agent & external breakdown
     gpu_views: List[Dict[str, Any]] = []
     for g in gpus:
         gidx = int(g["index"])
@@ -2265,26 +3108,7 @@ def build_status_snapshot(root: Path, *, limit: int = 30, include_log_job: str =
                 by_agent[j["agent_name"]] = by_agent.get(j["agent_name"], 0) + v
                 managed_v += v
         ext_v = max(0, int(g["used_bytes"]) - managed_v)
-        gpu_views.append(
-            {
-                **g,
-                "by_agent_bytes": by_agent,
-                "external_bytes": ext_v,
-            }
-        )
-
-    log_tail: Optional[Dict[str, Any]] = None
-    if include_log_job:
-        lrow = conn.execute(
-            "SELECT job_id, state, log_path FROM jobs WHERE job_id LIKE ? ORDER BY created_at DESC LIMIT 1",
-            (f"{include_log_job}%",),
-        ).fetchone()
-        if lrow:
-            log_tail = {
-                "job_id": lrow["job_id"],
-                "state": lrow["state"],
-                "lines": read_tail_lines(lrow["log_path"], max_lines=80),
-            }
+        gpu_views.append({**g, "by_agent_bytes": by_agent, "external_bytes": ext_v})
 
     events = [
         {
@@ -2322,33 +3146,32 @@ def build_status_snapshot(root: Path, *, limit: int = 30, include_log_job: str =
         "queued": queued_jobs,
         "recent": recent_jobs,
         "events": events,
-        "log_tail": log_tail,
     }
 
 
 def action_status(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     if req.get("ensure_dispatch"):
         conn = open_db(root)
-        active = conn.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued', 'running')").fetchone()[0]
+        active = conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE state IN ('queued', 'launching', 'running', 'stopping')"
+        ).fetchone()[0]
         conn.close()
         if active > 0:
             ensure_dispatcher_running(root)
-    return build_status_snapshot(
-        root,
-        limit=int(req.get("limit", 25)),
-        include_log_job=str(req.get("log_job") or ""),
-    )
+    return build_status_snapshot(root, limit=int(req.get("limit", 25)))
 
 
 def action_stream(root: Path, req: Dict[str, Any]) -> None:
     interval = max(0.5, float(req.get("interval_s", 1.0)))
     limit = int(req.get("limit", 25))
+    cached_sd = detect_systemd_capabilities()
+    cached_cpu = len(get_allowed_cpus()) or (os.cpu_count() or 1)
     try:
         while True:
             t0 = time.monotonic()
-            snap = build_status_snapshot(root, limit=limit)
-            sys.stdout.write(json.dumps(snap, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            snap = build_status_snapshot(root, limit=limit, cached_sd=cached_sd, cached_cpu_total=cached_cpu)
+            sys.stdout.buffer.write((json.dumps(snap, ensure_ascii=True) + "\n").encode("ascii"))
+            sys.stdout.buffer.flush()
             dt = time.monotonic() - t0
             time.sleep(max(0.2, interval - dt))
     except (BrokenPipeError, KeyboardInterrupt):
@@ -2356,18 +3179,30 @@ def action_stream(root: Path, req: Dict[str, Any]) -> None:
 
 
 def action_tar_artifacts(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
-    job_id = str(req["job_id"])
     conn = open_db(root)
-    row = conn.execute("SELECT job_id, artifacts_dir FROM jobs WHERE job_id LIKE ? ORDER BY created_at DESC LIMIT 1", (f"{job_id}%",)).fetchone()
+    row, err = _resolve_job_row(conn, str(req.get("job_id") or ""))
     conn.close()
     if not row:
-        return {"ok": False, "error": f"Job not found: {job_id}"}
+        return {"ok": False, "error": err}
     adir = Path(row["artifacts_dir"]) if row["artifacts_dir"] else None
     if not adir or not adir.exists():
         return {"ok": True, "job_id": row["job_id"], "files": [], "tar_b64": ""}
-    files = [str(p.relative_to(adir)) for p in sorted(adir.rglob("*")) if p.is_file()]
+    files = [
+        str(p.relative_to(adir))
+        for p in sorted(adir.rglob("*"))
+        if p.is_file() and not p.is_symlink() and is_within(p, adir)
+    ]
     if not files:
         return {"ok": True, "job_id": row["job_id"], "files": [], "tar_b64": ""}
+    total_sz = sum((adir / rel).stat().st_size for rel in files)
+    if total_sz > MAX_PULL_TAR_BYTES:
+        return {
+            "ok": False,
+            "error": (
+                f"Artifacts total {format_bytes(total_sz)} exceeds inline pull cap "
+                f"({format_bytes(MAX_PULL_TAR_BYTES)}). Copy directly from {adir}."
+            ),
+        }
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for rel in files:
@@ -2400,11 +3235,51 @@ def action_set_budget(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         (max_cpu, max_mem, reserve, max_slots),
     )
     conn.execute("COMMIT")
-    total_cpu = os.cpu_count() or 1
+    total_cpu = len(get_allowed_cpus()) or (os.cpu_count() or 1)
     total_ram, _ = read_host_memory()
     budget = get_host_budget(conn, total_cpu, total_ram)
     conn.close()
     return {"ok": True, "budget": budget}
+
+
+def action_gc(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
+    days = max(0.0, float(req.get("days", 7.0)))
+    clean_slots = bool(req.get("clean_slots", False))
+    cutoff = now_ts() - (days * 86400.0)
+    conn = open_db(root)
+    old_rows = conn.execute(
+        "SELECT job_id FROM jobs WHERE state NOT IN ('queued','launching','running','stopping') AND COALESCE(finished_at, created_at) < ?",
+        (cutoff,),
+    ).fetchall()
+    removed_jobs = 0
+    for r in old_rows:
+        jid = r["job_id"]
+        shutil.rmtree(root / "jobs" / jid, ignore_errors=True)
+        conn.execute("DELETE FROM jobs WHERE job_id = ?", (jid,))
+        removed_jobs += 1
+    removed_slots = 0
+    if clean_slots:
+        # Atomically claim & delete only idle slot rows inside BEGIN IMMEDIATE before rmtree!
+        paths_to_remove: List[Path] = []
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            idle_slots = conn.execute("SELECT project_id, slot_id, path FROM slots WHERE status = 'idle'").fetchall()
+            for s in idle_slots:
+                cur = conn.execute(
+                    "DELETE FROM slots WHERE project_id = ? AND slot_id = ? AND status = 'idle'",
+                    (s["project_id"], s["slot_id"]),
+                )
+                if cur.rowcount > 0:
+                    paths_to_remove.append(Path(s["path"]))
+                    removed_slots += 1
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        for sp in paths_to_remove:
+            shutil.rmtree(sp, ignore_errors=True)
+    conn.close()
+    return {"ok": True, "removed_jobs": removed_jobs, "removed_slots": removed_slots}
 
 
 # ---------------------------------------------------------------------------
@@ -2422,6 +3297,7 @@ def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:
         "status": action_status,
         "tar_artifacts": action_tar_artifacts,
         "set_budget": action_set_budget,
+        "gc": action_gc,
     }
     fn = handlers.get(action)
     if not fn:
@@ -2430,6 +3306,7 @@ def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    os.umask(0o077)
     parser = argparse.ArgumentParser(prog="caprun-worker")
     parser.add_argument("--state-dir", default=None)
     parser.add_argument("action")
@@ -2445,14 +3322,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
         return run_shim(Path(args.extra[0]))
 
-    raw_in = sys.stdin.read().strip()
+    raw_in = sys.stdin.buffer.read().decode("utf-8", errors="replace").strip()
     req = json.loads(raw_in) if raw_in else {}
     if args.action == "stream":
         action_stream(root, req)
         return 0
     resp = handle_rpc(args.action, req, root)
-    sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    sys.stdout.buffer.write((json.dumps(resp, ensure_ascii=True) + "\n").encode("ascii"))
+    sys.stdout.buffer.flush()
     return 0 if resp.get("ok") else 1
 
 

@@ -1,4 +1,12 @@
-"""Command-line interface for caprun."""
+"""Command-line interface for caprun.
+
+Exit codes:
+  0   Job succeeded (or explicit --detach accepted)
+  1   Job finished with non-zero exit code (or exact command exit code)
+  2   CLI usage / config / snapshot validation error
+  69  Transport / SSH / remote worker unavailable (EX_UNAVAILABLE)
+  75  Still running after --wait / wait --timeout (EX_TEMPFAIL)
+"""
 
 from __future__ import annotations
 
@@ -7,15 +15,19 @@ import base64
 import io
 import json
 import os
+import subprocess
 import sys
 import tarfile
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
 from .config import (
     SAMPLE_CONFIG_TOML,
+    ConfigError,
+    get_presets,
     load_effective_config,
     resolve_env_passthrough,
     resolve_shared_links,
@@ -24,7 +36,120 @@ from .config import (
 from .identity import detect_agent_identity
 from .snapshot import SnapshotError, build_snapshot
 from .transport import TargetTransport, TransportError
-from .worker import TERMINAL_STATES, format_bytes
+from .worker import TERMINAL_STATES, format_bytes, parse_bytes, parse_duration, state_root
+
+EX_USAGE = 2
+EX_UNAVAILABLE = 69
+EX_TEMPFAIL = 75
+
+CAPRUN_RUN_FLAGS = frozenset(
+    {
+        "--target",
+        "--preset",
+        "--cpu",
+        "--mem",
+        "--gpu",
+        "--gpu-mem",
+        "--timeout",
+        "--detach",
+        "--wait",
+        "--clean",
+        "--no-snapshot",
+        "--json",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# Local Job -> Target Index (so `caprun wait <id>` works for remote jobs!)
+# ---------------------------------------------------------------------------
+
+
+def _local_index_dir() -> Path:
+    """Always use the LOCAL client state root for job_index.json (never a remote --state-dir!)."""
+    return state_root(None)
+
+
+def record_job_target(job_id: str, alias: str, uri: str) -> None:
+    """Flock-locked atomic read-modify-write of local job_id -> target index (never raises)."""
+    try:
+        idx_dir = _local_index_dir()
+        idx_path = idx_dir / "job_index.json"
+        lock_path = idx_dir / "job_index.lock"
+        import fcntl
+        import tempfile
+
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            data: Dict[str, Dict[str, Any]] = {}
+            if idx_path.is_file():
+                try:
+                    loaded = json.loads(idx_path.read_text(encoding="utf-8"))
+                    data = loaded if isinstance(loaded, dict) else {}
+                except (OSError, ValueError):
+                    data = {}
+            data[job_id] = {"alias": alias, "uri": uri, "ts": time.time()}
+            if len(data) > 200:
+                keep = sorted(data.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)[:200]
+                data = dict(keep)
+            tfd, tmp_name = tempfile.mkstemp(dir=str(idx_dir), prefix=".job_index.", suffix=".tmp")
+            try:
+                os.fchmod(tfd, 0o600)
+                with os.fdopen(tfd, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=True)
+                    f.flush()
+                os.replace(tmp_name, str(idx_path))
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def find_indexed_job_target(job_id_prefix: str) -> Optional[Tuple[str, str]]:
+    """Look up a uniquely matching job_id prefix in the local client job index, or return None."""
+    try:
+        idx_path = _local_index_dir() / "job_index.json"
+        if idx_path.is_file():
+            data = json.loads(idx_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return None
+            pref = job_id_prefix.strip().lower()
+            if not pref:
+                return None
+            matches = [v for k, v in data.items() if isinstance(k, str) and k.startswith(pref) and isinstance(v, dict)]
+            if len(matches) == 1 and "alias" in matches[0] and "uri" in matches[0]:
+                return (str(matches[0]["alias"]), str(matches[0]["uri"]))
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def lookup_job_target(
+    job_id_prefix: str,
+    target_arg: Optional[str],
+    cfg: Dict[str, Any],
+) -> Tuple[str, str]:
+    if target_arg:
+        return resolve_target(target_arg, cfg)
+    hit = find_indexed_job_target(job_id_prefix)
+    if hit is not None:
+        return hit
+    return resolve_target(None, cfg)
+
+
+# ---------------------------------------------------------------------------
+# Formatting Helpers
+# ---------------------------------------------------------------------------
 
 
 def _print_json(data: Any) -> None:
@@ -32,14 +157,17 @@ def _print_json(data: Any) -> None:
     sys.stdout.flush()
 
 
-def _print_job_summary(res: Dict[str, Any]) -> None:
+def _print_job_summary(res: Dict[str, Any], target_alias: str) -> None:
     jid = res.get("job_id", "?")
     state = res.get("state", "?")
     ec = res.get("exit_code")
     dur = res.get("duration_s")
     peak = format_bytes(res.get("peak_mem_bytes"))
     dur_s = f"{dur:.1f}s" if isinstance(dur, (int, float)) else "-"
-    hdr = f"[caprun] job={jid} state={state} exit={ec if ec is not None else '-'} dur={dur_s} peak_ram={peak}"
+    hdr = (
+        f"[caprun] job={jid} target={target_alias} state={state} "
+        f"exit={ec if ec is not None else '-'} dur={dur_s} peak_ram={peak}"
+    )
     if res.get("slot_id") is not None:
         hdr += f" slot={res['slot_id']}"
     if res.get("assigned_gpus"):
@@ -56,12 +184,14 @@ def _print_job_summary(res: Dict[str, Any]) -> None:
         print("  --- tail ---")
         for line in tail[-20:]:
             print(f"  {line}")
-    if res.get("detached"):
-        print(f"  (detached) follow: caprun logs -f {jid} | wait: caprun wait {jid}")
+    if res.get("detached") or (res.get("completed") is False):
+        tflag = f"-t {target_alias} " if target_alias != "local" else ""
+        print(f"  (still active) caprun logs -f {tflag}{jid[:8]} | caprun wait {tflag}{jid[:8]}")
 
 
 def _render_status_table(snap: Dict[str, Any], target_label: str) -> str:
     host = snap.get("host") or {}
+    snap_ts = float(snap.get("ts") or time.time())
     lines: List[str] = []
     tot_ram = format_bytes(host.get("ram_total_bytes"))
     av_ram = format_bytes(host.get("ram_available_bytes"))
@@ -90,12 +220,13 @@ def _render_status_table(snap: Dict[str, Any], target_label: str) -> str:
     if not running:
         lines.append("  (none)")
     for j in running:
-        elapsed = max(0.0, time.time() - float(j.get("started_at") or j.get("created_at") or time.time()))
+        elapsed = max(0.0, snap_ts - float(j.get("started_at") or j.get("created_at") or snap_ts))
         gpu_s = f" gpu={j['assigned_gpus']}" if j.get("assigned_gpus") else ""
+        proj_s = f" ({j['project_name']}:{j['git_branch']})" if j.get("project_name") else ""
         lines.append(
-            f"  {j['job_id'][:8]} [{j['agent_name']}] {elapsed:5.0f}s "
+            f"  {j['job_id'][:8]} [{j['agent_id']}]{proj_s} {elapsed:5.0f}s "
             f"{j['req_cpu']}c {format_bytes(j.get('cur_mem_bytes'))}/{format_bytes(j.get('req_mem_bytes'))}{gpu_s}  "
-            f"{j['command_display'][:65]}"
+            f"{j['command_display'][:60]}"
         )
 
     lines.append(f"\nQUEUED ({len(queued)}):")
@@ -103,7 +234,7 @@ def _render_status_table(snap: Dict[str, Any], target_label: str) -> str:
         lines.append("  (none)")
     for j in queued:
         lines.append(
-            f"  {j['job_id'][:8]} [{j['agent_name']}] {j['req_cpu']}c/{format_bytes(j.get('req_mem_bytes'))}  "
+            f"  {j['job_id'][:8]} [{j['agent_id']}] {j['req_cpu']}c/{format_bytes(j.get('req_mem_bytes'))}  "
             f"{j['command_display'][:45]}  -- {j.get('wait_reason') or 'queued'}"
         )
 
@@ -116,35 +247,60 @@ def _render_status_table(snap: Dict[str, Any], target_label: str) -> str:
                 else "-"
             )
             lines.append(
-                f"  {j['job_id'][:8]} [{j['agent_name']}] {j['state']:10s} exit={str(j.get('exit_code')):3s} "
+                f"  {j['job_id'][:8]} [{j['agent_id']}] {j['state']:10s} exit={str(j.get('exit_code')):3s} "
                 f"dur={dur:>6s} peak={format_bytes(j.get('peak_mem_bytes')):>6s}  {j['command_display'][:50]}"
             )
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Subcommand Handlers
+# ---------------------------------------------------------------------------
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    proj_path, cfg = load_effective_config(cwd)
+    _, cfg = load_effective_config(cwd)
     target_alias, target_uri = resolve_target(args.target, cfg)
 
-    command = list(args.command or [])
-    if command and command[0] == "--":
-        command = command[1:]
+    raw_cmd = list(args.command or [])
+    had_sep = bool(raw_cmd and raw_cmd[0] == "--")
+    command = raw_cmd[1:] if had_sep else raw_cmd
     if not command:
-        sys.stderr.write("caprun run requires a command after --\n")
-        return 2
+        sys.stderr.write("[caprun] usage error: `caprun run` requires a command after --\n")
+        return EX_USAGE
 
-    # Merge preset defaults with explicit CLI flags
-    presets = cfg.get("preset") or cfg.get("presets") or {}
-    preset_cfg = presets.get(args.preset, {}) if args.preset and isinstance(presets, dict) else {}
-    if args.preset and not preset_cfg:
-        sys.stderr.write(f"Warning: preset '{args.preset}' not found in caprun.toml\n")
+    if not had_sep:
+        suspicious = [tok for tok in command if tok in CAPRUN_RUN_FLAGS]
+        if suspicious:
+            sys.stderr.write(
+                f"[caprun] warning: {suspicious[0]} came after the command without `--`, "
+                f"so it is being passed to `{command[0]}`, not caprun.\n"
+            )
+
+    if not args.target and cfg.get("_proj_default_target") and target_uri != "local":
+        sys.stderr.write(f"[caprun] using repo default_target={target_alias} ({target_uri})\n")
+
+    presets = get_presets(cfg)
+    preset_cfg: Dict[str, Any] = {}
+    if args.preset:
+        if args.preset not in presets:
+            avail = ", ".join(sorted(presets.keys()))
+            sys.stderr.write(f"[caprun] unknown preset {args.preset!r}. Available presets: {avail}\n")
+            return EX_USAGE
+        preset_cfg = presets[args.preset]
 
     cpu = args.cpu if args.cpu is not None else preset_cfg.get("cpu", 1)
     mem = args.mem if args.mem is not None else preset_cfg.get("mem", "4G")
     gpu = args.gpu if args.gpu is not None else preset_cfg.get("gpu", 0)
     gpu_mem = args.gpu_mem if args.gpu_mem is not None else preset_cfg.get("gpu_mem", 0)
     timeout = args.timeout if args.timeout is not None else preset_cfg.get("timeout", "1h")
+
+    # Validate syntax upfront before snapshotting or opening SSH
+    parse_bytes(mem)
+    parse_bytes(gpu_mem)
+    parse_duration(timeout)
+
     locks = list(preset_cfg.get("locks") or []) + list(args.lock or [])
     artifacts_globs = list(preset_cfg.get("artifacts") or []) + list(args.artifacts or [])
 
@@ -162,24 +318,28 @@ def cmd_run(args: argparse.Namespace) -> int:
     snap_b64 = ""
     snap_ext = ""
     project_id = ""
+    project_name = cwd.name
     subdir = ""
     git_branch = ""
     git_commit = ""
-    exec_cwd_fallback = str(cwd)
+    git_dirty = False
+    exec_cwd_fallback = str(cwd) if (use_slot or target_uri == "local") else ""
+    if not use_slot and target_uri != "local":
+        sys.stderr.write(
+            "[caprun] note: --no-snapshot on remote target runs in an isolated remote scratch dir "
+            "(omit --no-snapshot to sync this repo).\n"
+        )
 
     if use_slot:
-        try:
-            snap = build_snapshot(
-                cwd,
-                include_paths=include_paths,
-                max_untracked_mb=max_untracked_mb,
-                allow_non_git=(target_uri == "local"),
-            )
-        except SnapshotError as exc:
-            sys.stderr.write(f"[caprun] snapshot error: {exc}\n")
-            return 2
+        snap = build_snapshot(
+            cwd,
+            include_paths=include_paths,
+            max_untracked_mb=max_untracked_mb,
+            allow_non_git=(target_uri == "local"),
+        )
         if snap.warning:
             sys.stderr.write(f"[caprun] warning: {snap.warning}\n")
+        project_name = snap.project_name
         if snap.is_git and snap.bundle_bytes is not None:
             snap_b64 = base64.b64encode(snap.bundle_bytes).decode("ascii")
             snap_ext = ".bundle"
@@ -187,20 +347,25 @@ def cmd_run(args: argparse.Namespace) -> int:
             subdir = snap.subdir
             git_branch = snap.git_branch
             git_commit = snap.git_commit
+            git_dirty = snap.git_dirty
         else:
             use_slot = False
-            exec_cwd_fallback = str(cwd)
+            exec_cwd_fallback = str(cwd) if target_uri == "local" else ""
 
     ident = detect_agent_identity(explicit_agent=args.agent)
     wait_s = 0.0 if args.detach else float(args.wait)
+    client_job_id = uuid.uuid4().hex[:12]
 
     payload: Dict[str, Any] = {
+        "job_id": client_job_id,
         "command": command,
         "cwd": exec_cwd_fallback,
         "subdir": subdir,
         "project_id": project_id,
+        "project_name": project_name,
         "git_branch": git_branch,
         "git_commit": git_commit,
+        "git_dirty": git_dirty,
         "use_slot": use_slot,
         "clean_slot": bool(args.clean),
         "snapshot_b64": snap_b64,
@@ -219,28 +384,37 @@ def cmd_run(args: argparse.Namespace) -> int:
         "timeout": timeout,
         "preset": args.preset or "",
         "wait_s": wait_s,
-        **ident,
+        "agent_name": ident["agent_name"],
+        "agent_id": ident["agent_id"],
+        "owner_key": ident["owner_key"],
     }
 
+    # Record job_id -> target BEFORE submit so SSH disconnect during inline wait never loses the target
+    record_job_target(client_job_id, target_alias, target_uri)
     tr = TargetTransport(target_uri, state_dir=args.state_dir)
-    try:
-        res = tr.call("submit", payload, timeout=max(60.0, wait_s + 30.0))
-    except TransportError as exc:
-        sys.stderr.write(f"[caprun] transport error: {exc}\n")
-        return 1
+    res = tr.call("submit", payload, timeout=max(60.0, wait_s + 30.0))
+
+    if res.get("ok") and res.get("job_id") and res["job_id"] != client_job_id:
+        record_job_target(res["job_id"], target_alias, target_uri)
 
     if args.json:
-        _print_json(res)
+        _print_json({**res, "target_alias": target_alias})
     else:
         if not res.get("ok"):
             sys.stderr.write(f"[caprun] error: {res.get('error')}\n")
             return 1
-        _print_job_summary(res)
+        _print_job_summary(res, target_alias)
 
     if not res.get("ok"):
         return 1
     if res.get("detached"):
-        return 0
+        if args.detach:
+            return 0
+        sys.stderr.write(
+            f"[caprun] job {res.get('job_id')} is still running after --wait {wait_s:.0f}s "
+            f"(exiting {EX_TEMPFAIL}; run `caprun wait {res.get('job_id')[:8]}`).\n"
+        )
+        return EX_TEMPFAIL
     ec = res.get("exit_code")
     return int(ec) if isinstance(ec, int) else (0 if res.get("state") == "succeeded" else 1)
 
@@ -273,7 +447,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_wait(args: argparse.Namespace) -> int:
     _, cfg = load_effective_config(Path.cwd())
-    _, target_uri = resolve_target(args.target, cfg)
+    target_alias, target_uri = lookup_job_target(args.job_id, args.target, cfg)
     tr = TargetTransport(target_uri, state_dir=args.state_dir)
     res = tr.call(
         "wait",
@@ -281,22 +455,23 @@ def cmd_wait(args: argparse.Namespace) -> int:
         timeout=float(args.timeout) + 30.0,
     )
     if args.json:
-        _print_json(res)
+        _print_json({**res, "target_alias": target_alias})
     elif res.get("ok"):
-        _print_job_summary(res)
+        _print_job_summary(res, target_alias)
     else:
         sys.stderr.write(f"[caprun] error: {res.get('error')}\n")
     if not res.get("ok"):
         return 1
     if not res.get("completed"):
-        return 0
+        sys.stderr.write(f"[caprun] job {args.job_id} is still active after {args.timeout:.0f}s (exit {EX_TEMPFAIL}).\n")
+        return EX_TEMPFAIL
     ec = res.get("exit_code")
     return int(ec) if isinstance(ec, int) else (0 if res.get("state") == "succeeded" else 1)
 
 
 def cmd_logs(args: argparse.Namespace) -> int:
     _, cfg = load_effective_config(Path.cwd())
-    _, target_uri = resolve_target(args.target, cfg)
+    _, target_uri = lookup_job_target(args.job_id, args.target, cfg)
     tr = TargetTransport(target_uri, state_dir=args.state_dir)
     offset = 0
     first = True
@@ -313,8 +488,13 @@ def cmd_logs(args: argparse.Namespace) -> int:
             if chunk:
                 sys.stdout.write(chunk)
                 sys.stdout.flush()
-            offset = int(res.get("next_offset", offset))
+            new_offset = int(res.get("next_offset", offset))
+            progressed = new_offset > offset
+            offset = new_offset
             first = False
+            # Drain all remaining bytes even on terminal jobs (>256KB logs!)
+            if res.get("truncated") and progressed and args.tail is None:
+                continue
             if not args.follow or res.get("state") in TERMINAL_STATES:
                 break
             time.sleep(0.6)
@@ -325,8 +505,14 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 def cmd_cancel(args: argparse.Namespace) -> int:
     _, cfg = load_effective_config(Path.cwd())
-    _, target_uri = resolve_target(args.target, cfg)
+    _, target_uri = lookup_job_target(args.job_id, args.target, cfg)
     ident = detect_agent_identity(explicit_agent=args.agent)
+    if args.force and ident.get("is_agent") and os.environ.get("CAPRUN_ALLOW_FORCE") != "1":
+        sys.stderr.write(
+            "[caprun] refused: `--force` is blocked inside detected AI agent sessions "
+            "(accident prevention). Humans can run it directly or set CAPRUN_ALLOW_FORCE=1.\n"
+        )
+        return 1
     tr = TargetTransport(target_uri, state_dir=args.state_dir)
     res = tr.call(
         "cancel",
@@ -341,7 +527,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(res)
     elif res.get("ok"):
-        print(f"[caprun] canceled {res.get('job_id')} (state={res.get('state')})")
+        print(f"[caprun] cancel {res.get('job_id')} -> state={res.get('state')}")
     else:
         sys.stderr.write(f"[caprun] error: {res.get('error')}\n")
     return 0 if res.get("ok") else 1
@@ -349,7 +535,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
 def cmd_pull(args: argparse.Namespace) -> int:
     _, cfg = load_effective_config(Path.cwd())
-    _, target_uri = resolve_target(args.target, cfg)
+    _, target_uri = lookup_job_target(args.job_id, args.target, cfg)
     tr = TargetTransport(target_uri, state_dir=args.state_dir)
     res = tr.call("tar_artifacts", {"job_id": args.job_id}, timeout=60.0)
     if not res.get("ok"):
@@ -359,16 +545,28 @@ def cmd_pull(args: argparse.Namespace) -> int:
     if not files:
         print(f"[caprun] job {res.get('job_id')} has no artifacts.")
         return 0
-    out_dir = Path(args.out).expanduser() if args.out else (Path.home() / ".local" / "share" / "caprun" / "pulled" / res["job_id"])
+    out_dir = (
+        Path(args.out).expanduser()
+        if args.out
+        else (Path.home() / ".local" / "share" / "caprun" / "pulled" / res["job_id"])
+    ).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_tar = base64.b64decode(res["tar_b64"])
+    extracted_cnt = 0
     with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
         for member in tf.getmembers():
-            dest = (out_dir / member.name).resolve()
-            if not str(dest).startswith(str(out_dir.resolve())):
+            if not (member.isfile() or member.isdir()):
                 continue
-            tf.extract(member, path=str(out_dir))
-    print(f"[caprun] pulled {len(files)} file(s) into {out_dir}")
+            dest = (out_dir / member.name).resolve()
+            if not dest.is_relative_to(out_dir):
+                continue
+            if sys.version_info >= (3, 12):
+                tf.extract(member, path=str(out_dir), filter="data")
+            else:
+                tf.extract(member, path=str(out_dir))
+            if member.isfile():
+                extracted_cnt += 1
+    print(f"[caprun] pulled {extracted_cnt} file(s) into {out_dir}")
     for f in files[:20]:
         print(f"  {f}")
     return 0
@@ -440,6 +638,33 @@ def cmd_budget(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
+def cmd_gc(args: argparse.Namespace) -> int:
+    _, cfg = load_effective_config(Path.cwd())
+    _, target_uri = resolve_target(args.target, cfg)
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    res = tr.call("gc", {"days": args.days, "clean_slots": bool(args.clean_slots)}, timeout=60.0)
+    if args.json:
+        _print_json(res)
+    else:
+        print(
+            f"[caprun] gc complete: removed {res.get('removed_jobs', 0)} old job(s), "
+            f"{res.get('removed_slots', 0)} idle slot(s)"
+        )
+    return 0 if res.get("ok") else 1
+
+
+def cmd_whoami(args: argparse.Namespace) -> int:
+    ident = detect_agent_identity(explicit_agent=args.agent)
+    if args.json:
+        _print_json(ident)
+    else:
+        print(
+            f"agent_name={ident['agent_name']}  agent_id={ident['agent_id']}  "
+            f"owner_key={ident['owner_key']}  is_agent={bool(ident['is_agent'])}"
+        )
+    return 0
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     dest = Path.cwd() / "caprun.toml"
     if dest.exists() and not args.force:
@@ -455,11 +680,10 @@ def cmd_ui(args: argparse.Namespace) -> int:
 
     _, cfg = load_effective_config(Path.cwd())
     raw_targets = args.target or []
-    resolved: List[tuple[str, str]] = []
+    resolved: List[Tuple[str, str]] = []
     if not raw_targets:
         alias, uri = resolve_target(None, cfg)
         resolved.append((alias, uri))
-        # Also include configured named targets if present
         targets_map = cfg.get("targets") or cfg.get("target") or {}
         if isinstance(targets_map, dict):
             for name in targets_map:
@@ -482,12 +706,16 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     from .mcp_server import run_mcp_stdio
 
     _, cfg = load_effective_config(Path.cwd())
-    _, default_uri = resolve_target(args.target, cfg)
-    return run_mcp_stdio(default_target_uri=default_uri, state_dir=args.state_dir)
+    default_alias, default_uri = resolve_target(args.target, cfg)
+    return run_mcp_stdio(
+        default_target_alias=default_alias,
+        default_target_uri=default_uri,
+        state_dir=args.state_dir,
+    )
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
-    from .hooks import HOOK_SCRIPT, AGENTS_SNIPPET
+    from .hooks import AGENTS_SNIPPET, HOOK_SCRIPT
 
     if args.hook_action == "snippet":
         print(AGENTS_SNIPPET)
@@ -495,10 +723,13 @@ def cmd_hook(args: argparse.Namespace) -> int:
     if args.hook_action == "script":
         print(HOOK_SCRIPT)
         return 0
-    return 2
+    return EX_USAGE
 
 
 def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--state-dir", default=argparse.SUPPRESS, help="Override target state directory")
+
     p = argparse.ArgumentParser(
         prog="caprun",
         description="Resource-capped job queue, warm slot runner, and live visibility board for parallel coding agents.",
@@ -508,30 +739,30 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="subcmd", required=True)
 
     # run
-    pr = sub.add_parser("run", help="Submit a resource-capped job to local or SSH target")
+    pr = sub.add_parser("run", parents=[common], help="Submit a resource-capped job to local or SSH target")
     pr.add_argument("-t", "--target", default=None, help="Target alias, 'local', or 'ssh://<host>'")
-    pr.add_argument("-p", "--preset", default=None, help="Preset name from caprun.toml")
+    pr.add_argument("-p", "--preset", default=None, help="Preset name (test, backtest, gpu, or custom)")
     pr.add_argument("--cpu", type=int, default=None, help="CPU cores requested (and capped)")
     pr.add_argument("--mem", default=None, help="RAM requested/capped (e.g. 8G, 32G, 512M)")
     pr.add_argument("--gpu", type=int, default=None, help="Number of GPUs requested")
     pr.add_argument("--gpu-mem", default=None, help="GPU VRAM requested/watched (e.g. 12G)")
     pr.add_argument("--gpu-index", action="append", default=None, help="Restrict to specific GPU index (repeatable)")
     pr.add_argument("--timeout", default=None, help="Job timeout (e.g. 15m, 2h)")
-    pr.add_argument("--agent", default=None, help="Override detected agent name")
+    pr.add_argument("--agent", default=None, help="Override display agent name")
     pr.add_argument("--lock", action="append", default=None, help="Acquire named exclusive lock (e.g. port:8000)")
     pr.add_argument("--artifacts", action="append", default=None, help="Glob pattern(s) to harvest outside slot")
     pr.add_argument("--env-pass", action="append", default=None, help="Env var name(s) to pass via stdin")
     pr.add_argument("--setup", default=None, help="Setup command to run in slot before command")
-    pr.add_argument("--wait", type=float, default=25.0, help="Seconds to wait before detaching (default 25s)")
-    pr.add_argument("--detach", action="store_true", help="Return immediately with job_id")
-    pr.add_argument("--clean", action="store_true", help="Run git clean -fdx in slot (clears warm caches)")
+    pr.add_argument("--wait", type=float, default=25.0, help="Seconds to wait before exiting 75 (default 25s)")
+    pr.add_argument("--detach", action="store_true", help="Return immediately (exit 0) with job_id")
+    pr.add_argument("--clean", action="store_true", help="Run git clean -ffdx in slot (clears warm caches)")
     pr.add_argument("--no-snapshot", action="store_true", help="Run in-place without git snapshot/slot")
     pr.add_argument("--json", action="store_true", help="Output structured JSON")
     pr.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (put after --)")
     pr.set_defaults(func=cmd_run)
 
     # status
-    ps = sub.add_parser("status", help="Show live resource usage, running/queued/recent jobs")
+    ps = sub.add_parser("status", parents=[common], help="Show live resource usage, running/queued/recent jobs")
     ps.add_argument("-t", "--target", default=None)
     ps.add_argument("-w", "--watch", action="store_true", help="Stream live 1Hz updates")
     ps.add_argument("--interval", type=float, default=1.0)
@@ -540,7 +771,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.set_defaults(func=cmd_status)
 
     # wait
-    pw = sub.add_parser("wait", help="Wait for a detached job to complete")
+    pw = sub.add_parser("wait", parents=[common], help="Wait for a detached job to complete")
     pw.add_argument("job_id")
     pw.add_argument("-t", "--target", default=None)
     pw.add_argument("--timeout", type=float, default=600.0)
@@ -548,7 +779,7 @@ def build_parser() -> argparse.ArgumentParser:
     pw.set_defaults(func=cmd_wait)
 
     # logs
-    pl = sub.add_parser("logs", help="Read or stream job logs")
+    pl = sub.add_parser("logs", parents=[common], help="Read or stream job logs")
     pl.add_argument("job_id")
     pl.add_argument("-t", "--target", default=None)
     pl.add_argument("-f", "--follow", action="store_true")
@@ -556,7 +787,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl.set_defaults(func=cmd_logs)
 
     # cancel
-    pc = sub.add_parser("cancel", help="Cancel a queued or running job (owner-checked)")
+    pc = sub.add_parser("cancel", parents=[common], help="Cancel a queued or running job (owner-checked)")
     pc.add_argument("job_id")
     pc.add_argument("-t", "--target", default=None)
     pc.add_argument("--agent", default=None)
@@ -565,20 +796,20 @@ def build_parser() -> argparse.ArgumentParser:
     pc.set_defaults(func=cmd_cancel)
 
     # pull
-    pp = sub.add_parser("pull", help="Pull harvested artifacts from a job (outside working tree)")
+    pp = sub.add_parser("pull", parents=[common], help="Pull harvested artifacts from a job")
     pp.add_argument("job_id")
     pp.add_argument("-t", "--target", default=None)
     pp.add_argument("-o", "--out", default=None)
     pp.set_defaults(func=cmd_pull)
 
     # doctor
-    pd = sub.add_parser("doctor", help="Inspect target OS, systemd cgroup v2, linger, RAM, and GPUs")
+    pd = sub.add_parser("doctor", parents=[common], help="Inspect target OS, systemd cgroup v2, linger, RAM, GPUs")
     pd.add_argument("-t", "--target", default=None)
     pd.add_argument("--json", action="store_true")
     pd.set_defaults(func=cmd_doctor)
 
     # budget
-    pb = sub.add_parser("budget", help="Configure target resource budget ceilings")
+    pb = sub.add_parser("budget", parents=[common], help="Configure target resource budget ceilings")
     pb.add_argument("-t", "--target", default=None)
     pb.add_argument("--max-cpu", type=int, default=None)
     pb.add_argument("--max-mem", default=None)
@@ -587,25 +818,39 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--json", action="store_true")
     pb.set_defaults(func=cmd_budget)
 
+    # gc
+    pg = sub.add_parser("gc", parents=[common], help="Garbage-collect old completed job directories")
+    pg.add_argument("-t", "--target", default=None)
+    pg.add_argument("--days", type=float, default=7.0, help="Delete completed jobs older than N days")
+    pg.add_argument("--clean-slots", action="store_true", help="Also delete idle warm slot directories")
+    pg.add_argument("--json", action="store_true")
+    pg.set_defaults(func=cmd_gc)
+
+    # whoami
+    pwh = sub.add_parser("whoami", parents=[common], help="Show detected agent identity and owner_key")
+    pwh.add_argument("--agent", default=None)
+    pwh.add_argument("--json", action="store_true")
+    pwh.set_defaults(func=cmd_whoami)
+
     # ui
-    pu = sub.add_parser("ui", help="Start read-only local live visibility web board (127.0.0.1)")
+    pu = sub.add_parser("ui", parents=[common], help="Start read-only local live visibility web board (127.0.0.1)")
     pu.add_argument("-t", "--target", action="append", default=None, help="Target(s) to monitor (repeatable)")
     pu.add_argument("--port", type=int, default=7421)
     pu.add_argument("--no-open", action="store_true")
     pu.set_defaults(func=cmd_ui)
 
     # mcp
-    pm = sub.add_parser("mcp", help="Run zero-dependency MCP stdio server (5 tools)")
+    pm = sub.add_parser("mcp", parents=[common], help="Run zero-dependency MCP stdio server (5 tools)")
     pm.add_argument("-t", "--target", default=None)
     pm.set_defaults(func=cmd_mcp)
 
     # init
-    pi = sub.add_parser("init", help="Create starter caprun.toml in current directory")
+    pi = sub.add_parser("init", parents=[common], help="Create starter caprun.toml in current directory")
     pi.add_argument("--force", action="store_true")
     pi.set_defaults(func=cmd_init)
 
     # hook
-    ph = sub.add_parser("hook", help="Print PreToolUse hook script or AGENTS.md/CLAUDE.md snippet")
+    ph = sub.add_parser("hook", parents=[common], help="Print PreToolUse hook script or AGENTS.md/CLAUDE.md snippet")
     ph.add_argument("hook_action", choices=["script", "snippet"])
     ph.set_defaults(func=cmd_hook)
 
@@ -615,7 +860,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (ConfigError, SnapshotError, ValueError) as exc:
+        sys.stderr.write(f"[caprun] error: {exc}\n")
+        return EX_USAGE
+    except (TransportError, subprocess.TimeoutExpired, OSError) as exc:
+        sys.stderr.write(f"[caprun] transport error: {exc}\n")
+        return EX_UNAVAILABLE
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

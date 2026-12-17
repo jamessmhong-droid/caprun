@@ -1,19 +1,27 @@
 """Zero-dependency MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio.
 
-Exposes 5 focused tools: run_job, wait_job, get_logs, get_status, cancel_job.
-`cancel_job` strictly enforces ownership and NEVER exposes --force (accident prevention).
+- Matches response framing (newline vs Content-Length) to the incoming request framing.
+- Exposes 5 focused tools: run_job, wait_job, get_logs, get_status, cancel_job.
+- `cancel_job` strictly enforces ownership and NEVER exposes --force.
+- Clamps blocking waits to 45s and log chunks to 16KB for single-threaded responsiveness
+  and compact agent context windows.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import shlex
 import sys
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__
+from .cli import find_indexed_job_target, record_job_target
 from .config import (
+    ConfigError,
+    get_presets,
     load_effective_config,
     resolve_env_passthrough,
     resolve_shared_links,
@@ -22,28 +30,38 @@ from .config import (
 from .identity import detect_agent_identity
 from .snapshot import SnapshotError, build_snapshot
 from .transport import TargetTransport, TransportError
+from .worker import format_bytes
 
-PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+MAX_MCP_WAIT_S = 45.0
+MAX_MCP_LOG_BYTES = 16384
 
 TOOLS_SPEC: List[Dict[str, Any]] = [
     {
         "name": "run_job",
         "description": (
-            "Submit a resource-capped build, test, backtest, or GPU job to the shared caprun queue "
-            "(local or remote SSH Linux box). Automatically snapshots the repo into an isolated warm slot, "
-            "enforces CPU/RAM/GPU budgets, and detaches with a job_id if it runs longer than wait_s."
+            "Submit a resource-capped build, test, backtest, or GPU job to the shared caprun queue. "
+            "Contract: (1) Runs in an isolated snapshot copy of `cwd` (does not edit your working tree); "
+            "(2) If `detached: true`, call `wait_job` instead of re-submitting; "
+            "(3) Check `state` (`succeeded`/`failed`/`oom_killed`) even when `isError` is false."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "command": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Command argv array, e.g. ['pytest', '-q']",
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "string"}},
+                        {"type": "string"},
+                    ],
+                    "description": "Command argv array (e.g. ['pytest', '-q']) or shell string.",
                 },
-                "cwd": {"type": "string", "description": "Working directory (defaults to server cwd)"},
+                "cwd": {
+                    "type": "string",
+                    "description": "Absolute working directory of the repository/worktree to snapshot.",
+                },
                 "target": {"type": "string", "description": "Target alias, 'local', or 'ssh://<host>'"},
-                "preset": {"type": "string", "description": "Preset name from caprun.toml (e.g. test, backtest, gpu)"},
+                "preset": {"type": "string", "description": "Preset name (test, backtest, gpu, or custom)"},
                 "cpu": {"type": "integer", "description": "CPU cores requested & capped"},
                 "mem": {"type": "string", "description": "RAM requested & capped (e.g. '8G', '32G')"},
                 "gpu": {"type": "integer", "description": "Number of GPUs requested"},
@@ -61,36 +79,42 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 },
                 "wait_s": {
                     "type": "number",
-                    "description": "Seconds to wait inline before returning detached job_id (default 20)",
+                    "description": "Inline wait seconds before detaching (default 20, max 45).",
                 },
                 "no_snapshot": {"type": "boolean", "description": "Run in-place without warm slot snapshot"},
                 "clean": {"type": "boolean", "description": "Clear warm slot ignored caches before running"},
             },
-            "required": ["command"],
+            "required": ["command", "cwd"],
         },
     },
     {
         "name": "wait_job",
-        "description": "Wait for a queued or running caprun job to finish and return its concise summary.",
+        "description": (
+            "Wait up to 45s for a queued or running caprun job to finish. "
+            "If `completed: false`, call `wait_job` again rather than re-submitting."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string"},
                 "target": {"type": "string"},
-                "timeout_s": {"type": "number", "description": "Max wait seconds (default 60)"},
+                "timeout_s": {"type": "number", "description": "Wait seconds (clamped to max 45s)."},
             },
             "required": ["job_id"],
         },
     },
     {
         "name": "get_logs",
-        "description": "Read tail lines or incremental log output from a caprun job.",
+        "description": (
+            "Read up to 16KB of job logs. Pass `offset: next_offset` from the prior call to stream incrementally, "
+            "or omit `offset` to read the trailing `tail` lines."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string"},
                 "target": {"type": "string"},
-                "tail": {"type": "integer", "description": "Number of trailing lines to return (default 60)"},
+                "tail": {"type": "integer", "description": "Trailing lines when offset=0 (default 60)"},
                 "offset": {"type": "integer", "description": "Byte offset for incremental reads"},
             },
             "required": ["job_id"],
@@ -98,12 +122,12 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "get_status",
-        "description": "Inspect live host CPU/RAM/GPU usage (including external usage), running/queued jobs, and wait reasons.",
+        "description": "Inspect concise target CPU/RAM/GPU headroom and active/queued/recent job summaries.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {"type": "string"},
-                "limit": {"type": "integer", "description": "Max recent completed jobs to include (default 15)"},
+                "limit": {"type": "integer", "description": "Max recent completed jobs (default 10)"},
             },
         },
     },
@@ -122,8 +146,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
 ]
 
 
-def _read_message() -> Optional[Dict[str, Any]]:
-    """Read either newline-delimited JSON-RPC or Content-Length framed JSON-RPC from stdin."""
+def _read_message() -> Optional[Tuple[Dict[str, Any], bool]]:
+    """Read newline-delimited or Content-Length framed JSON-RPC. Returns (msg, is_framed)."""
     stream = sys.stdin.buffer
     while True:
         line = stream.readline()
@@ -132,28 +156,32 @@ def _read_message() -> Optional[Dict[str, Any]]:
         stripped = line.strip()
         if not stripped:
             continue
+        # Strip optional UTF-8 BOM
+        if stripped.startswith(b"\xef\xbb\xbf"):
+            stripped = stripped[3:].strip()
         if stripped.startswith(b"{"):
-            return json.loads(stripped.decode("utf-8"))
-        # Content-Length framing
-        headers: Dict[str, str] = {}
-        cur = line.decode("ascii", errors="replace").strip()
-        while cur:
-            if ":" in cur:
-                k, v = cur.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
-            nxt = stream.readline()
-            if not nxt:
-                return None
-            cur = nxt.decode("ascii", errors="replace").strip()
-        clen = int(headers.get("content-length", "0"))
-        if clen <= 0:
-            continue
-        body = stream.read(clen)
-        return json.loads(body.decode("utf-8"))
+            return (json.loads(stripped.decode("utf-8")), False)
+        if stripped.lower().startswith(b"content-length:"):
+            headers: Dict[str, str] = {}
+            cur = stripped.decode("ascii", errors="replace")
+            while cur:
+                if ":" in cur:
+                    k, v = cur.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+                nxt = stream.readline()
+                if not nxt:
+                    return None
+                cur = nxt.decode("ascii", errors="replace").strip()
+            clen = int(headers.get("content-length", "0"))
+            if clen <= 0:
+                continue
+            body = stream.read(clen)
+            return (json.loads(body.decode("utf-8")), True)
+        raise ValueError(f"Unrecognized JSON-RPC line: {stripped[:60]!r}")
 
 
 def _write_message(msg: Dict[str, Any], *, framed: bool = False) -> None:
-    raw = json.dumps(msg, ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     out = sys.stdout.buffer
     if framed:
         hdr = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
@@ -163,51 +191,115 @@ def _write_message(msg: Dict[str, Any], *, framed: bool = False) -> None:
     out.flush()
 
 
+def _compact_status(snap: Dict[str, Any]) -> Dict[str, Any]:
+    """Trim verbose fields to keep agent context small."""
+    h = snap.get("host") or {}
+
+    def _brief(j: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "job_id": j["job_id"],
+            "agent": j["agent_id"],
+            "state": j["state"],
+            "cmd": j["command_display"][:80],
+            "cpu": j["req_cpu"],
+            "mem": format_bytes(j["req_mem_bytes"]),
+            "peak": format_bytes(j["peak_mem_bytes"]),
+            "exit": j["exit_code"],
+            "wait_reason": j["wait_reason"] or None,
+        }
+
+    return {
+        "ok": snap.get("ok", True),
+        "host": {
+            "hostname": h.get("hostname"),
+            "enforcement": h.get("enforcement"),
+            "cpu_budget": h.get("cpu_budget"),
+            "cpu_used": sum((h.get("cpu_by_agent") or {}).values()),
+            "ram_avail": format_bytes(h.get("ram_available_bytes")),
+            "ram_total": format_bytes(h.get("ram_total_bytes")),
+            "ram_external": format_bytes(h.get("ram_external_bytes")),
+            "gpus": [
+                {
+                    "index": g["index"],
+                    "name": g["name"],
+                    "free": format_bytes(g["free_bytes"]),
+                    "total": format_bytes(g["total_bytes"]),
+                    "external": format_bytes(g.get("external_bytes", 0)),
+                }
+                for g in (h.get("gpus") or [])
+            ],
+        },
+        "running": [_brief(j) for j in (snap.get("running") or [])],
+        "queued": [_brief(j) for j in (snap.get("queued") or [])],
+        "recent": [_brief(j) for j in (snap.get("recent") or [])[:10]],
+    }
+
+
+def _require_str(args: Dict[str, Any], key: str) -> str:
+    val = args.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"missing required argument: {key}")
+    return val.strip()
+
+
 def handle_tool_call(
     name: str,
     arguments: Dict[str, Any],
     *,
+    default_target_alias: str,
     default_target_uri: str,
     state_dir: Optional[str],
+    ident: Dict[str, str],
 ) -> Dict[str, Any]:
-    cwd = Path(arguments.get("cwd") or Path.cwd()).expanduser().resolve()
+    if not isinstance(arguments, dict):
+        return {"ok": False, "error": "Tool arguments must be a JSON object"}
+
+    cwd_arg = arguments.get("cwd")
+    cwd = Path(cwd_arg).expanduser().resolve() if cwd_arg else Path.cwd()
     _, cfg = load_effective_config(cwd)
+
     target_arg = arguments.get("target")
     if target_arg:
-        target_alias, target_uri = resolve_target(target_arg, cfg)
+        target_alias, target_uri = resolve_target(str(target_arg), cfg)
+    elif name in ("wait_job", "get_logs", "cancel_job") and isinstance(arguments.get("job_id"), str):
+        # Auto-resolve target from local job index when omitted on follow-up calls!
+        hit = find_indexed_job_target(arguments["job_id"])
+        target_alias, target_uri = hit if hit is not None else (default_target_alias, default_target_uri)
     else:
-        target_uri = default_target_uri
-        target_alias = "local" if target_uri == "local" else target_uri.replace("ssh://", "")
+        target_alias, target_uri = (default_target_alias, default_target_uri)
 
     tr = TargetTransport(target_uri, state_dir=state_dir)
-    ident = detect_agent_identity()
 
     if name == "get_status":
-        return tr.call(
+        snap = tr.call(
             "status",
-            {"limit": int(arguments.get("limit", 15)), "ensure_dispatch": True},
+            {"limit": min(25, max(1, int(arguments.get("limit", 10)))), "ensure_dispatch": True},
             timeout=20.0,
         )
+        return _compact_status(snap) if snap.get("ok") else snap
 
     if name == "wait_job":
-        to_s = float(arguments.get("timeout_s", 60.0))
-        return tr.call("wait", {"job_id": arguments["job_id"], "timeout_s": to_s}, timeout=to_s + 20.0)
+        jid = _require_str(arguments, "job_id")
+        to_s = min(MAX_MCP_WAIT_S, max(1.0, float(arguments.get("timeout_s", 30.0))))
+        res = tr.call("wait", {"job_id": jid, "timeout_s": to_s}, timeout=to_s + 20.0)
+        if res.get("ok") and not res.get("completed"):
+            res["next_step"] = "Job is still active; call wait_job again (do not re-submit)."
+        return res
 
     if name == "get_logs":
-        payload: Dict[str, Any] = {
-            "job_id": arguments["job_id"],
-            "offset": int(arguments.get("offset", 0)),
-        }
-        if "tail" in arguments or payload["offset"] == 0:
-            payload["tail"] = int(arguments.get("tail", 60))
+        jid = _require_str(arguments, "job_id")
+        offset = max(0, int(arguments.get("offset", 0)))
+        payload: Dict[str, Any] = {"job_id": jid, "offset": offset, "max_bytes": MAX_MCP_LOG_BYTES}
+        if "tail" in arguments or offset == 0:
+            payload["tail"] = min(200, max(1, int(arguments.get("tail", 60))))
         return tr.call("logs", payload, timeout=20.0)
 
     if name == "cancel_job":
-        # Never expose force=True via MCP!
+        jid = _require_str(arguments, "job_id")
         return tr.call(
             "cancel",
             {
-                "job_id": arguments["job_id"],
+                "job_id": jid,
                 "owner_key": ident["owner_key"],
                 "agent_name": ident["agent_name"],
                 "force": False,
@@ -216,9 +308,27 @@ def handle_tool_call(
         )
 
     if name == "run_job":
-        presets = cfg.get("preset") or cfg.get("presets") or {}
+        if not cwd_arg:
+            return {"ok": False, "error": "missing required argument: cwd (pass absolute path of your repo/worktree)"}
+        raw_cmd = arguments.get("command")
+        if isinstance(raw_cmd, str):
+            cmd_list = shlex.split(raw_cmd)
+        elif isinstance(raw_cmd, list) and raw_cmd and all(isinstance(x, str) for x in raw_cmd):
+            cmd_list = list(raw_cmd)
+        else:
+            return {"ok": False, "error": "missing or invalid argument: command (expected non-empty string or string[])"}
+
+        presets = get_presets(cfg)
         preset_name = str(arguments.get("preset") or "")
-        preset_cfg = presets.get(preset_name, {}) if preset_name and isinstance(presets, dict) else {}
+        preset_cfg: Dict[str, Any] = {}
+        if preset_name:
+            if preset_name not in presets:
+                return {
+                    "ok": False,
+                    "error": f"Unknown preset {preset_name!r}. Available: {sorted(presets.keys())}",
+                }
+            preset_cfg = presets[preset_name]
+
         env_cfg = cfg.get("env") or {}
         snap_cfg = cfg.get("snapshot") or {}
 
@@ -226,19 +336,21 @@ def handle_tool_call(
         snap_b64 = ""
         snap_ext = ""
         project_id = ""
+        project_name = cwd.name
+        repo_root_str = str(cwd)
         subdir = ""
         git_branch = ""
         git_commit = ""
+        git_dirty = False
         if use_slot:
-            try:
-                snap = build_snapshot(
-                    cwd,
-                    include_paths=list(snap_cfg.get("include") or []),
-                    max_untracked_mb=int(snap_cfg.get("max_untracked_mb", 50)),
-                    allow_non_git=(target_uri == "local"),
-                )
-            except SnapshotError as exc:
-                return {"ok": False, "error": f"Snapshot failed: {exc}"}
+            snap = build_snapshot(
+                cwd,
+                include_paths=list(snap_cfg.get("include") or []),
+                max_untracked_mb=int(snap_cfg.get("max_untracked_mb", 50)),
+                allow_non_git=(target_uri == "local"),
+            )
+            project_name = snap.project_name
+            repo_root_str = str(snap.repo_root)
             if snap.is_git and snap.bundle_bytes is not None:
                 snap_b64 = base64.b64encode(snap.bundle_bytes).decode("ascii")
                 snap_ext = ".bundle"
@@ -246,17 +358,22 @@ def handle_tool_call(
                 subdir = snap.subdir
                 git_branch = snap.git_branch
                 git_commit = snap.git_commit
+                git_dirty = snap.git_dirty
             else:
                 use_slot = False
 
-        wait_s = float(arguments.get("wait_s", 20.0))
+        client_job_id = uuid.uuid4().hex[:12]
+        wait_s = min(MAX_MCP_WAIT_S, max(0.0, float(arguments.get("wait_s", 20.0))))
         payload = {
-            "command": list(arguments["command"]),
-            "cwd": str(cwd),
+            "job_id": client_job_id,
+            "command": cmd_list,
+            "cwd": str(cwd) if (use_slot or target_uri == "local") else "",
             "subdir": subdir,
             "project_id": project_id,
+            "project_name": project_name,
             "git_branch": git_branch,
             "git_commit": git_commit,
+            "git_dirty": git_dirty,
             "use_slot": use_slot,
             "clean_slot": bool(arguments.get("clean", False)),
             "snapshot_b64": snap_b64,
@@ -274,9 +391,17 @@ def handle_tool_call(
             "timeout": arguments.get("timeout") or preset_cfg.get("timeout") or "1h",
             "preset": preset_name,
             "wait_s": wait_s,
-            **ident,
+            "agent_name": ident["agent_name"],
+            "agent_id": ident["agent_id"],
+            "owner_key": ident["owner_key"],
         }
-        return tr.call("submit", payload, timeout=max(60.0, wait_s + 30.0))
+        record_job_target(client_job_id, target_alias, target_uri)
+        res = tr.call("submit", payload, timeout=max(60.0, wait_s + 30.0))
+        if res.get("ok") and res.get("job_id") and str(res["job_id"]) != client_job_id:
+            record_job_target(str(res["job_id"]), target_alias, target_uri)
+        res["repo_root"] = repo_root_str
+        res["target_alias"] = target_alias
+        return res
 
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
@@ -285,20 +410,30 @@ def dispatch_jsonrpc(
     req: Dict[str, Any],
     *,
     default_target_uri: str,
-    state_dir: Optional[str],
+    default_target_alias: str = "",
+    state_dir: Optional[str] = None,
+    ident: Optional[Dict[str, str]] = None,
 ) -> Optional[Dict[str, Any]]:
+    if not isinstance(req, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
     method = req.get("method", "")
     req_id = req.get("id")
-    params = req.get("params") or {}
+    params = req.get("params")
+    if params is None:
+        params = {}
+    elif not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "params must be an object"}}
 
-    if method == "notifications/initialized":
+    if method in ("notifications/initialized", "notifications/cancelled"):
         return None
     if method == "initialize":
+        client_ver = str(params.get("protocolVersion") or "")
+        chosen_ver = client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": chosen_ver,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "caprun", "version": __version__},
             },
@@ -310,22 +445,28 @@ def dispatch_jsonrpc(
     if method == "tools/call":
         tname = str(params.get("name") or "")
         targs = params.get("arguments") or {}
+        alias = default_target_alias or ("local" if default_target_uri == "local" else default_target_uri.replace("ssh://", ""))
+        eff_ident = ident or detect_agent_identity()
         try:
             res = handle_tool_call(
                 tname,
                 targs,
+                default_target_alias=alias,
                 default_target_uri=default_target_uri,
                 state_dir=state_dir,
+                ident=eff_ident,
             )
             is_err = not bool(res.get("ok", True))
-        except (TransportError, Exception) as exc:
+        except (ConfigError, SnapshotError, TransportError, ValueError, Exception) as exc:
             res = {"ok": False, "error": str(exc)}
             is_err = True
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+                "content": [
+                    {"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}
+                ],
                 "isError": is_err,
             },
         }
@@ -338,17 +479,38 @@ def dispatch_jsonrpc(
     }
 
 
-def run_mcp_stdio(*, default_target_uri: str, state_dir: Optional[str] = None) -> int:
+def run_mcp_stdio(
+    *,
+    default_target_uri: str,
+    default_target_alias: str = "",
+    state_dir: Optional[str] = None,
+) -> int:
+    ident = detect_agent_identity()
     while True:
         try:
-            msg = _read_message()
+            item = _read_message()
         except Exception as exc:
             _write_message(
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}},
+                framed=False,
             )
             continue
-        if msg is None:
+        if item is None:
             return 0
-        resp = dispatch_jsonrpc(msg, default_target_uri=default_target_uri, state_dir=state_dir)
+        msg, is_framed = item
+        try:
+            resp = dispatch_jsonrpc(
+                msg,
+                default_target_uri=default_target_uri,
+                default_target_alias=default_target_alias,
+                state_dir=state_dir,
+                ident=ident,
+            )
+        except Exception as exc:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg.get("id") if isinstance(msg, dict) else None,
+                "error": {"code": -32603, "message": str(exc)},
+            }
         if resp is not None:
-            _write_message(resp)
+            _write_message(resp, framed=is_framed)

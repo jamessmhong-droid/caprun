@@ -1,104 +1,46 @@
-"""TOML configuration loading for caprun (project caprun.toml + user config)."""
+"""TOML configuration loading for caprun (Python 3.11+ stdlib tomllib)."""
 
 from __future__ import annotations
 
 import os
-import re
+import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    import tomllib  # Python 3.11+
-except ImportError:  # pragma: no cover - Python 3.10 fallback
-    tomllib = None  # type: ignore
+
+class ConfigError(RuntimeError):
+    """Raised on malformed or unsafe caprun.toml configuration."""
 
 
-def _parse_toml_fallback(text: str) -> Dict[str, Any]:
-    """Minimal pure-Python TOML subset parser for Python 3.10 compatibility."""
-    root: Dict[str, Any] = {}
-    cur = root
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        # Strip inline comment outside quotes
-        in_q = False
-        q_ch = ""
-        cleaned = []
-        for ch in line:
-            if ch in ('"', "'") and (not in_q or q_ch == ch):
-                in_q = not in_q
-                q_ch = ch if in_q else ""
-            elif ch == "#" and not in_q:
-                break
-            cleaned.append(ch)
-        line = "".join(cleaned).strip()
-        if not line:
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            path = [p.strip() for p in line[1:-1].split(".")]
-            cur = root
-            for part in path:
-                cur = cur.setdefault(part, {})
-            continue
-        if "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip().strip('"').strip("'")
-        v = v.strip()
-        cur[k] = _parse_toml_value(v)
-    return root
-
-
-def _parse_toml_value(v: str) -> Any:
-    if v.lower() == "true":
-        return True
-    if v.lower() == "false":
-        return False
-    if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
-        return v[1:-1]
-    if v.startswith("[") and v.endswith("]"):
-        inner = v[1:-1].strip()
-        if not inner:
-            return []
-        items: List[Any] = []
-        buf = ""
-        in_q = False
-        q_ch = ""
-        for ch in inner:
-            if ch in ('"', "'") and (not in_q or q_ch == ch):
-                in_q = not in_q
-                q_ch = ch if in_q else ""
-                buf += ch
-            elif ch == "," and not in_q:
-                if buf.strip():
-                    items.append(_parse_toml_value(buf.strip()))
-                buf = ""
-            else:
-                buf += ch
-        if buf.strip():
-            items.append(_parse_toml_value(buf.strip()))
-        return items
-    if re.fullmatch(r"-?\d+", v):
-        return int(v)
-    if re.fullmatch(r"-?\d+\.\d+", v):
-        return float(v)
-    return v
+BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
+    "test": {"cpu": 4, "mem": "8G", "timeout": "15m"},
+    "backtest": {"cpu": 16, "mem": "48G", "timeout": "2h"},
+    "gpu": {"cpu": 8, "mem": "32G", "gpu": 1, "gpu_mem": "12G", "timeout": "2h"},
+}
 
 
 def load_toml_file(path: Path) -> Dict[str, Any]:
-    raw = path.read_bytes()
-    if tomllib is not None:
-        return tomllib.loads(raw.decode("utf-8"))
-    return _parse_toml_fallback(raw.decode("utf-8"))
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"Failed to parse {path}: {exc}") from exc
 
 
 def find_project_config(start_dir: Path) -> Tuple[Optional[Path], Dict[str, Any]]:
+    """Search upward for caprun.toml, stopping at the git root or user home (owner-checked)."""
     cur = start_dir.resolve()
+    home = Path.home().resolve()
+    my_uid = os.getuid()
     for candidate_dir in [cur] + list(cur.parents):
         cfg = candidate_dir / "caprun.toml"
         if cfg.is_file():
-            return (cfg, load_toml_file(cfg))
+            try:
+                if cfg.stat().st_uid == my_uid:
+                    return (cfg, load_toml_file(cfg))
+            except OSError:
+                pass
+        if (candidate_dir / ".git").exists() or candidate_dir == home:
+            break
     return (None, {})
 
 
@@ -125,27 +67,70 @@ def load_effective_config(cwd: Path) -> Tuple[Optional[Path], Dict[str, Any]]:
     user_cfg = load_user_config()
     proj_path, proj_cfg = find_project_config(cwd)
     merged = _deep_merge(user_cfg, proj_cfg)
+    # Track whether default_target originated from the project repo config
+    merged["_proj_default_target"] = "default_target" in proj_cfg
     return (proj_path, merged)
 
 
-def resolve_target(target_arg: Optional[str], cfg: Dict[str, Any]) -> Tuple[str, str]:
-    """Return (target_alias, target_uri) where target_uri is 'local' or 'ssh://<host>'."""
-    raw = target_arg or os.environ.get("CAPRUN_TARGET") or cfg.get("default_target") or "local"
-    targets = cfg.get("targets") or cfg.get("target") or {}
-    if isinstance(targets, dict) and raw in targets:
-        entry = targets[raw]
+def normalize_target_uri(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s or s == "local":
+        return "local"
+    if "://" in s:
+        if not s.startswith("ssh://"):
+            raise ConfigError(f"Unsupported target URI scheme: {s!r} (only 'local' and 'ssh://' are supported)")
+        host_part = s[len("ssh://") :]
+        if not host_part or host_part.startswith("-"):
+            raise ConfigError(f"Invalid SSH target host: {s!r}")
+        return s
+    if s.startswith("-"):
+        raise ConfigError(f"Invalid SSH target host (cannot start with '-'): {s!r}")
+    return f"ssh://{s}"
+
+
+def _targets_map(cfg: Dict[str, Any]) -> Dict[str, str]:
+    raw_map = cfg.get("targets") or cfg.get("target") or {}
+    out: Dict[str, str] = {}
+    if not isinstance(raw_map, dict):
+        return out
+    for alias, entry in raw_map.items():
         if isinstance(entry, str):
-            return (raw, entry)
-        if isinstance(entry, dict):
-            uri = entry.get("ssh") or entry.get("uri") or entry.get("host") or "local"
-            if uri != "local" and not str(uri).startswith("ssh://"):
-                uri = f"ssh://{uri}"
-            return (raw, str(uri))
-    if raw == "local" or raw.startswith("ssh://"):
-        alias = "local" if raw == "local" else raw[len("ssh://") :]
-        return (alias, raw)
-    # Treat bare non-'local' name as an SSH host alias
-    return (raw, f"ssh://{raw}")
+            out[alias] = normalize_target_uri(entry)
+        elif isinstance(entry, dict):
+            val = entry.get("ssh") or entry.get("uri") or entry.get("host")
+            if not val:
+                raise ConfigError(
+                    f"[targets.{alias}] must specify one of 'ssh', 'uri', or 'host' (got keys: {list(entry.keys())})"
+                )
+            out[alias] = normalize_target_uri(str(val))
+        else:
+            raise ConfigError(f"[targets.{alias}] has unsupported config type: {type(entry).__name__}")
+    return out
+
+
+def resolve_target(target_arg: Optional[str], cfg: Dict[str, Any]) -> Tuple[str, str]:
+    """Return (target_alias, target_uri) where target_uri is strictly 'local' or 'ssh://...'."""
+    raw = (target_arg or os.environ.get("CAPRUN_TARGET") or cfg.get("default_target") or "local").strip()
+    tmap = _targets_map(cfg)
+    if raw in tmap:
+        return (raw, tmap[raw])
+    uri = normalize_target_uri(raw)
+    # Reverse-lookup alias if user passed ssh://my-linux-box matching [targets.box]
+    for alias, mapped_uri in tmap.items():
+        if mapped_uri == uri:
+            return (alias, uri)
+    alias = "local" if uri == "local" else uri[len("ssh://") :]
+    return (alias, uri)
+
+
+def get_presets(cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    merged = {k: dict(v) for k, v in BUILTIN_PRESETS.items()}
+    user_p = cfg.get("preset") or cfg.get("presets") or {}
+    if isinstance(user_p, dict):
+        for name, val in user_p.items():
+            if isinstance(val, dict):
+                merged[name] = {**merged.get(name, {}), **val}
+    return merged
 
 
 def resolve_shared_links(
@@ -153,22 +138,39 @@ def resolve_shared_links(
     target_alias: str,
     target_uri: str,
 ) -> Dict[str, Dict[str, str]]:
-    """Resolve [shared.<name>] target_path for the chosen target alias."""
+    """Resolve [shared.<name>] target_path using alias, reverse-mapped aliases, and host."""
     shared_cfg = cfg.get("shared") or {}
     resolved: Dict[str, Dict[str, str]] = {}
-    if not isinstance(shared_cfg, dict):
+    if not isinstance(shared_cfg, dict) or not shared_cfg:
         return resolved
+
+    tmap = _targets_map(cfg)
+    candidate_keys: List[str] = [target_alias]
+    for alias, mapped_uri in tmap.items():
+        if mapped_uri == target_uri and alias not in candidate_keys:
+            candidate_keys.append(alias)
+    if target_uri.startswith("ssh://"):
+        host = target_uri[len("ssh://") :]
+        if host not in candidate_keys:
+            candidate_keys.append(host)
+
     for name, spec in shared_cfg.items():
         if not isinstance(spec, dict):
-            continue
+            raise ConfigError(f"[shared.{name}] must be a TOML table")
         rel_path = str(spec.get("path") or name)
         mode = str(spec.get("mode") or "ro")
-        target_path = spec.get(target_alias)
-        if target_path is None and target_uri.startswith("ssh://"):
-            host = target_uri[len("ssh://") :]
-            target_path = spec.get(host)
+        if mode not in ("ro", "exclusive"):
+            raise ConfigError(f"[shared.{name}].mode must be 'ro' or 'exclusive' (got {mode!r})")
+        target_path = None
+        for key in candidate_keys:
+            if key in spec:
+                target_path = spec[key]
+                break
         if target_path is None:
-            continue
+            raise ConfigError(
+                f"[shared.{name}] has no path configured for target {target_alias!r} ({target_uri}). "
+                f"Checked keys: {candidate_keys}. Add `{target_alias} = \"/path\"` under [shared.{name}]."
+            )
         resolved[name] = {
             "path": rel_path,
             "target_path": str(target_path),
@@ -178,7 +180,6 @@ def resolve_shared_links(
 
 
 def resolve_env_passthrough(cfg: Dict[str, Any], extra_names: Optional[List[str]] = None) -> Dict[str, str]:
-    """Read declared passthrough secret names from current os.environ (never stored in config)."""
     env_cfg = cfg.get("env") or {}
     names: List[str] = []
     if isinstance(env_cfg, dict) and isinstance(env_cfg.get("passthrough"), list):
@@ -195,7 +196,7 @@ def resolve_env_passthrough(cfg: Dict[str, Any], extra_names: Optional[List[str]
 SAMPLE_CONFIG_TOML = """# caprun.toml — resource-capped execution config for parallel coding agents
 default_target = "local"
 
-# Named remote targets (optional; uses your ~/.ssh/config aliases)
+# Named remote targets (uses your ~/.ssh/config aliases)
 # [targets.box]
 # ssh = "ssh://my-linux-box"
 
