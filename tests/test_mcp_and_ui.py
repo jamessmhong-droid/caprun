@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from caprun import cli, config, hooks, identity, setup_cmd, worker
+from caprun import app_installer, cli, config, hooks, identity, setup_cmd, worker
 from caprun.mcp_server import TOOLS_SPEC, dispatch_jsonrpc
 from caprun.ui_server import create_ui_server
 
@@ -618,7 +618,7 @@ class TestMCPAndUI(unittest.TestCase):
                         srv.shutdown()
                         srv.server_close()
 
-                    # Read-only mode blocks setup_hook/target_add/gc with 405
+                    # Read-only mode blocks setup_hook/install_app/target_add/gc with 405
                     srv_ro, hub_ro, port_ro = create_ui_server(
                         targets=[("local", "local")], port=0, state_dir=state_dir, read_only=True
                     )
@@ -626,7 +626,7 @@ class TestMCPAndUI(unittest.TestCase):
                     t_ro.start()
                     try:
                         conn_ro = http.client.HTTPConnection("127.0.0.1", port_ro, timeout=5)
-                        for ep in ("/api/action/setup_hook", "/api/action/target_add", "/api/action/gc"):
+                        for ep in ("/api/action/setup_hook", "/api/action/install_app", "/api/action/target_add", "/api/action/gc"):
                             conn_ro.request("POST", ep, body="{}", headers={"Host": f"127.0.0.1:{port_ro}"})
                             resp = conn_ro.getresponse()
                             resp.read()
@@ -641,6 +641,93 @@ class TestMCPAndUI(unittest.TestCase):
                     os.environ.pop("XDG_CONFIG_HOME", None)
                 else:
                     os.environ["XDG_CONFIG_HOME"] = old_xdg
+
+    def test_desktop_app_installer_icons_and_single_instance_launcher(self) -> None:
+        # 1. Pure-stdlib PNG / macOS ICNS / Windows ICO generation
+        png = app_installer.render_icon_png(64)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        icns = app_installer.build_icns()
+        self.assertTrue(icns.startswith(b"icns"))
+        self.assertIn(b"ic07", icns)
+        self.assertIn(b"ic08", icns)
+        ico = app_installer.build_ico()
+        self.assertEqual(ico[:6], b"\x00\x00\x01\x00\x03\x00")
+
+        # 2. Native OS install -> status -> uninstall in isolated HOME/APPDATA/XDG_DATA_HOME
+        with tempfile.TemporaryDirectory(prefix="caprun-appinst-", ignore_cleanup_errors=True) as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir(parents=True)
+            state_dir = str(Path(tmp) / "state")
+            env_patch = {
+                "APPDATA": str(fake_home / "AppData" / "Roaming"),
+                "LOCALAPPDATA": str(fake_home / "AppData" / "Local"),
+                "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+            }
+            with mock.patch.object(Path, "home", return_value=fake_home), mock.patch.dict(os.environ, env_patch):
+                st0 = app_installer.get_app_launcher_status()
+                self.assertFalse(st0["installed"])
+                ok_in, msg_in = app_installer.install_app_launcher()
+                self.assertTrue(ok_in, msg_in)
+                st1 = app_installer.get_app_launcher_status()
+                self.assertTrue(st1["installed"], st1)
+                inst_p = Path(st1["path"])
+                self.assertTrue(inst_p.exists())
+                if sys.platform == "darwin":
+                    self.assertTrue((inst_p / "Contents" / "Resources" / "AppIcon.icns").is_file())
+                    self.assertTrue((inst_p / "Contents" / "MacOS" / "caprun-launcher").is_file())
+                    self.assertIn(app_installer.BUNDLE_ID, (inst_p / "Contents" / "Info.plist").read_text(encoding="utf-8"))
+
+                # Uninstall removes cleanly
+                ok_un, msg_un = app_installer.uninstall_app_launcher()
+                self.assertTrue(ok_un, msg_un)
+                self.assertFalse(app_installer.get_app_launcher_status()["installed"])
+
+                # HTTP /api/action/install_app roundtrip (CSRF-protected) + live-port reuse check
+                srv, hub, port = create_ui_server(targets=[("local", "local")], port=0, state_dir=state_dir)
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    app_installer.register_live_ui(port, f"http://127.0.0.1:{port}", state_dir=state_dir)
+                    # Smart launcher MUST detect & reuse our live port without spawning a second server!
+                    launched = app_installer.launch_or_open_ui(state_dir=state_dir, open_browser=False)
+                    self.assertTrue(launched["ok"], launched)
+                    self.assertTrue(launched["reused"], launched)
+                    self.assertEqual(launched["url"], f"http://127.0.0.1:{port}")
+
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    host_hdr = f"127.0.0.1:{port}"
+                    conn.request("GET", "/", headers={"Host": host_hdr})
+                    html = conn.getresponse().read().decode("utf-8")
+                    token = re.search(r'SESSION_TOKEN = "([^"]+)"', html).group(1)
+                    auth_hdrs = {
+                        "Host": host_hdr,
+                        "Origin": f"http://{host_hdr}",
+                        "Sec-Fetch-Site": "same-origin",
+                        "X-Caprun-Token": token,
+                        "Content-Type": "application/json",
+                    }
+                    conn.request("POST", "/api/action/install_app", body='{"enabled":true}', headers={"Host": host_hdr})
+                    r_no = conn.getresponse()
+                    r_no.read()
+                    self.assertEqual(r_no.status, 403)
+
+                    conn.request("POST", "/api/action/install_app", body='{"enabled":true}', headers=auth_hdrs)
+                    r_on = conn.getresponse()
+                    d_on = json.loads(r_on.read().decode("utf-8"))
+                    self.assertEqual(r_on.status, 200, d_on)
+                    self.assertTrue(d_on["app_launcher"]["installed"])
+
+                    conn.request("POST", "/api/action/install_app", body='{"enabled":false}', headers=auth_hdrs)
+                    r_off = conn.getresponse()
+                    d_off = json.loads(r_off.read().decode("utf-8"))
+                    self.assertEqual(r_off.status, 200, d_off)
+                    self.assertFalse(d_off["app_launcher"]["installed"])
+                    conn.close()
+                finally:
+                    app_installer.unregister_live_ui(state_dir=state_dir)
+                    hub.stop()
+                    srv.shutdown()
+                    srv.server_close()
 
 
 if __name__ == "__main__":

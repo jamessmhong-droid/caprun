@@ -840,6 +840,44 @@ def cmd_setup(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_install_app(args: argparse.Namespace) -> int:
+    from .app_installer import IS_LINUX, IS_MAC, IS_WINDOWS, install_app_launcher, uninstall_app_launcher
+
+    if args.remove:
+        ok, msg = uninstall_app_launcher()
+        print(f"[caprun] {msg}")
+        return 0 if ok else 1
+
+    ok, msg = install_app_launcher(also_desktop=bool(args.desktop))
+    print(f"[caprun] {msg}")
+    if ok:
+        if IS_MAC:
+            print("  Tip: Open ~/Applications in Finder and drag `caprun.app` onto your Dock (or launch via Spotlight).")
+        elif IS_WINDOWS:
+            print("  Tip: Search `caprun` in the Start Menu and right-click -> Pin to taskbar.")
+        elif IS_LINUX:
+            print("  Tip: Launch `caprun` from your Applications menu and pin it to your dock/panel.")
+    return 0 if ok else 1
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    from .app_installer import launch_or_open_ui
+
+    res = launch_or_open_ui(
+        state_dir=args.state_dir,
+        port=args.port,
+        open_browser=(not args.no_open),
+    )
+    if args.json:
+        _print_json(res)
+    elif res.get("ok"):
+        mode = "reused running board" if res.get("reused") else "started background board"
+        print(f"[caprun] {mode} at {res['url']}")
+    else:
+        sys.stderr.write(f"[caprun] error: {res.get('error')}\n")
+    return 0 if res.get("ok") else 1
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     from .mcp_server import run_mcp_stdio
 
@@ -877,6 +915,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  caprun                  Open the live AI Agent Task Manager in your browser\n"
             "  caprun demo             Run a 5-second live OOM protection demo\n"
             "  caprun setup            Auto-connect Claude Code & save remote SSH machines\n"
+            "  caprun install-app      Install Dock / Start Menu / Desktop 1-click app icon\n"
             "  caprun run -- pytest    Run a command under CPU/RAM caps\n"
             "  caprun status           Show live agents & protected jobs in terminal\n"
         ),
@@ -897,6 +936,19 @@ def build_parser() -> argparse.ArgumentParser:
     psu.add_argument("--remove", action="store_true", help="Remove caprun hook cleanly from Claude Code")
     psu.add_argument("--add-target", action="append", default=None, help="Save a remote SSH machine (e.g. box=ssh://mybox)")
     psu.set_defaults(func=cmd_setup)
+
+    # install-app
+    pia = sub.add_parser("install-app", parents=[common], help="Install native desktop app launcher (macOS Dock / Win Start / Linux)")
+    pia.add_argument("--remove", action="store_true", help="Uninstall the desktop app launcher cleanly")
+    pia.add_argument("--desktop", action="store_true", help="(Windows) Also place a shortcut on the Desktop")
+    pia.set_defaults(func=cmd_install_app)
+
+    # launch (single-instance smart launcher used by installed desktop app)
+    pla = sub.add_parser("launch", parents=[common], help="Open existing caprun board or start it in the background")
+    pla.add_argument("--port", type=int, default=None, help="Preferred port (default: reuse live board or 7421)")
+    pla.add_argument("--no-open", action="store_true", help="Start/verify board without opening browser")
+    pla.add_argument("--json", action="store_true")
+    pla.set_defaults(func=cmd_launch)
 
     # run
     pr = sub.add_parser("run", parents=[common], help="Submit a resource-capped job to local or SSH target")

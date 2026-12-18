@@ -21,6 +21,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .app_installer import get_app_launcher_status
 from .config import IS_WINDOWS, ConfigError, _targets_map, load_user_config, normalize_target_uri
 from .hooks import AGENTS_SNIPPET, HOOK_SCRIPT
 from .transport import TransportError, parse_ssh_uri
@@ -248,6 +249,7 @@ def get_setup_status() -> Dict[str, Any]:
         "config_path": str(user_config_path()),
         "config_error": cfg_error,
         "agents_snippet": AGENTS_SNIPPET,
+        "app_launcher": get_app_launcher_status(),
     }
 
 

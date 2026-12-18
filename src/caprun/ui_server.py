@@ -27,6 +27,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 import re
 
+from .app_installer import (
+    get_app_launcher_status,
+    install_app_launcher,
+    register_live_ui,
+    uninstall_app_launcher,
+    unregister_live_ui,
+)
 from .config import ConfigError, normalize_target_uri
 from .setup_cmd import (
     get_setup_status,
@@ -510,6 +517,7 @@ def make_handler(
                 "/api/action/budget",
                 "/api/action/agent",
                 "/api/action/setup_hook",
+                "/api/action/install_app",
                 "/api/action/target_add",
                 "/api/action/target_remove",
                 "/api/action/gc",
@@ -623,6 +631,18 @@ def make_handler(
                     "ok": ok,
                     "message": msg,
                     "claude_hook_installed": is_claude_hook_installed(),
+                }
+                self._send_json(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/install_app":
+                enabled = bool(payload.get("enabled", True))
+                also_desktop = bool(payload.get("desktop", False))
+                ok, msg = install_app_launcher(also_desktop=also_desktop) if enabled else uninstall_app_launcher()
+                res = {
+                    "ok": ok,
+                    "message": msg,
+                    "app_launcher": get_app_launcher_status(),
                 }
                 self._send_json(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, res)
                 return
@@ -817,6 +837,10 @@ def run_ui_server(
         return 1
 
     url = f"http://127.0.0.1:{actual_port}"
+    try:
+        register_live_ui(actual_port, url, state_dir=state_dir)
+    except OSError:
+        pass
     target_desc = ", ".join(f"{a} ({u})" for a, u in targets)
     mode_tag = "read-only" if read_only else "local control enabled"
     if auto_port and port > 0 and actual_port != port:
@@ -833,6 +857,7 @@ def run_ui_server(
     except KeyboardInterrupt:
         print("\n[caprun] Stopping live board.")
     finally:
+        unregister_live_ui(state_dir=state_dir)
         hub.stop()
         server.shutdown()
         server.server_close()

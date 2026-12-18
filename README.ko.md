@@ -63,6 +63,7 @@ caprun demo
 | `caprun` | 브라우저 실시간 AI 에이전트 작업 관리자 열기 (`127.0.0.1:7421`) |
 | `caprun demo [-t 기기]` | 5초 OOM 폭주 차단 체험 실행 |
 | `caprun setup` | Claude Code 자동 안전벨트 훅 연결 및 원격 SSH 기기 등록 마법사 |
+| `caprun install-app` | 터미널 없이 바로 여는 데스크톱 앱 아이콘 설치 (macOS Dock·Spotlight용 `~/Applications/caprun.app`, Windows 시작 메뉴, Linux `.desktop`) |
 | `caprun status [-w]` | 터미널에서 감지된 에이전트·로컬 LLM·리소스·보호 작업 확인 |
 | `caprun run -- <명령어>` | 격리된 스냅샷 복사본에서 CPU/RAM/GPU 제한을 걸어 명령 실행 |
 | `caprun doctor [-t 기기]` | OS 보호 강도(cgroup v2 / Win32 Job Object / soft), RAM, GPU 상태 진단 |

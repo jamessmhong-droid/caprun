@@ -65,6 +65,7 @@ caprun setup
 | `caprun` | Open the live AI Agent Task Manager board in your browser (`127.0.0.1:7421`) |
 | `caprun demo [-t target]` | Run the 5-second side-by-side OOM containment demo |
 | `caprun setup` | 1-step wizard to connect Claude Code hook & save remote SSH machines |
+| `caprun install-app` | Install a native 1-click app icon (macOS `~/Applications/caprun.app` for Dock/Spotlight, Windows Start Menu shortcut, Linux `.desktop`) |
 | `caprun status [-w]` | Terminal view of live detected agents, resource bars, and protected jobs |
 | `caprun run -- <cmd>` | Run a command under CPU/RAM/GPU caps in an isolated snapshot copy |
 | `caprun doctor [-t target]` | Check OS enforcement (cgroup v2 / Win32 Job Object / soft), RAM, GPUs |

@@ -1044,6 +1044,14 @@ UI_HTML = r"""<!DOCTYPE html>
       hookConnectBtn: "🛡️ Enable Claude Seatbelt",
       hookDisconnectBtn: "Disconnect Hook",
       hookDesc: "Automatically wraps heavy pytest, cargo, npm test, and backtest commands inside caprun RAM/CPU caps. Backs up ~/.claude/settings.json to .bak first.",
+      appLauncherTitle: "Desktop App Icon (Dock / Start Menu)",
+      appInstalled: "Installed ✓",
+      appNotInstalled: "Not installed",
+      appInstallBtn: "🚀 Install App Icon",
+      appRemoveBtn: "Uninstall App",
+      appDescMac: "Creates ~/Applications/caprun.app (drag onto your Dock or open from Spotlight). Click to open caprun with zero Terminal window.",
+      appDescWin: "Adds caprun to Windows Start Menu (pin to Taskbar anytime) and launches silently with no console flash.",
+      appDescLinux: "Adds caprun to your Linux Applications menu (~/.local/share/applications/caprun.desktop).",
       detectedToolsLbl: "Detected AI tools on this PC",
       otherAgentsLbl: "Connect other AI agents (1-click copy)",
       liveMachinesLbl: "Monitored machines (live hot-add / remove)",
@@ -1177,6 +1185,14 @@ UI_HTML = r"""<!DOCTYPE html>
       hookConnectBtn: "🛡️ Claude 안전벨트 켜기",
       hookDisconnectBtn: "연결 해제",
       hookDesc: "Claude Code가 무거운 pytest·cargo·npm test·backtest 명령을 실행할 때 자동으로 caprun RAM/CPU 제한을 겁니다. 기존 ~/.claude/settings.json은 .bak 백업 후 안전하게 병합합니다.",
+      appLauncherTitle: "데스크톱 앱 아이콘 (Dock · 시작 메뉴)",
+      appInstalled: "설치됨 ✓",
+      appNotInstalled: "미설치",
+      appInstallBtn: "🚀 앱 아이콘 설치",
+      appRemoveBtn: "앱 제거",
+      appDescMac: "~/Applications/caprun.app을 생성합니다(Finder에서 Dock으로 드래그하거나 Spotlight로 바로 실행). 터미널 창 없이 클릭 한 번으로 열립니다.",
+      appDescWin: "Windows 시작 메뉴에 caprun 바로가기를 설치합니다(작업 표시줄 고정 가능, 검은 콘솔 창 없이 실행).",
+      appDescLinux: "리눅스 앱 메뉴(~/.local/share/applications/caprun.desktop)에 caprun 아이콘을 설치합니다.",
       detectedToolsLbl: "이 PC에서 감지된 AI 도구",
       otherAgentsLbl: "다른 AI 에이전트 연결 (1클릭 복사)",
       liveMachinesLbl: "현재 모니터링 중인 기기 (재시작 없이 추가/제거)",
@@ -1757,6 +1773,43 @@ UI_HTML = r"""<!DOCTYPE html>
       hookCard.appendChild(hRow);
       hookCard.appendChild(el("div", "section-sub", t("hookDesc")));
       body.appendChild(hookCard);
+
+      // 2b. Native Desktop App Launcher (macOS Dock / Win Start Menu / Linux .desktop)
+      const appInfo = d.app_launcher || {};
+      if (appInfo.supported) {
+        const appCard = el("div", "setup-card");
+        const aRow = el("div", "setup-row");
+        const aLeft = el("div", "toolbar-group");
+        aLeft.appendChild(el("strong", "", t("appLauncherTitle")));
+        const installed = Boolean(appInfo.installed);
+        aLeft.appendChild(el("span", "pill " + (installed ? "pill-cap" : "pill-muted"), installed ? t("appInstalled") : t("appNotInstalled")));
+        aRow.appendChild(aLeft);
+        if (!READ_ONLY && SESSION_TOKEN) {
+          const aBtn = el("button", "btn btn-xs " + (installed ? "btn-danger" : "btn-ok"), installed ? t("appRemoveBtn") : t("appInstallBtn"));
+          aBtn.type = "button";
+          aBtn.addEventListener("click", async () => {
+            aBtn.disabled = true;
+            try {
+              const res = await postAction("/api/action/install_app", { enabled: !installed });
+              if (!res.ok) showToast(res.message || res.error || "Failed", true);
+              else showToast(res.message || "Updated", false);
+            } catch (e) {
+              showToast(String(e), true);
+            } finally {
+              await loadSetupStatus();
+            }
+          });
+          aRow.appendChild(aBtn);
+        }
+        appCard.appendChild(aRow);
+        const plat = String(appInfo.platform || "");
+        const descKey = plat === "darwin" ? "appDescMac" : plat === "win32" ? "appDescWin" : "appDescLinux";
+        appCard.appendChild(el("div", "section-sub", t(descKey)));
+        if (appInfo.path) {
+          appCard.appendChild(el("div", "section-sub", appInfo.path));
+        }
+        body.appendChild(appCard);
+      }
 
       // 3. Other agents (MCP & AGENTS.md copy)
       const othCard = el("div", "setup-card");
