@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -632,6 +633,7 @@ class TestMCPAndUI(unittest.TestCase):
                             "/api/action/focus_agent",
                             "/api/action/open_folder",
                             "/api/action/launch_agent",
+                            "/api/action/pick_folder",
                             "/api/action/target_add",
                             "/api/action/gc",
                         ):
@@ -747,6 +749,22 @@ class TestMCPAndUI(unittest.TestCase):
         self.assertFalse(native_jump.focus_agent_window(os.getpid())["ok"])
         self.assertFalse(native_jump.open_agent_folder(os.getpid())["ok"])
         self.assertFalse(native_jump.open_ssh_terminal("bad", "ssh://-oProxyCommand=id")["ok"])
+        self.assertFalse(native_jump.launch_remote_agent("bad", "ssh://-oProxyCommand=id", "hermes", "/tmp")["ok"])
+        self.assertFalse(native_jump.launch_remote_agent("box", "ssh://box.example", "rm -rf /", "/tmp")["ok"])
+        self.assertFalse(native_jump.launch_remote_agent("box", "ssh://box.example", "hermes", "C:\\bad&evil", remote_os="win32")["ok"])
+
+        # Worker probe_launch + list_dirs RPCs
+        with tempfile.TemporaryDirectory(prefix="caprun-probe-", ignore_cleanup_errors=True) as ptmp:
+            proot = Path(ptmp) / "state"
+            (Path(ptmp) / "alpha").mkdir()
+            (Path(ptmp) / ".hidden").mkdir()
+            pr = worker.handle_rpc("probe_launch", {}, proot)
+            self.assertTrue(pr["ok"])
+            self.assertTrue(any(a["key"] == "shell" and a["installed"] for a in pr["agents"]))
+            ld = worker.handle_rpc("list_dirs", {"path": ptmp}, proot)
+            self.assertTrue(ld["ok"])
+            self.assertIn("alpha", [d["name"] for d in ld["dirs"]])
+            self.assertNotIn(".hidden", [d["name"] for d in ld["dirs"]])
 
         # 2. HTTP endpoints enforce CSRF + allowlist cleanly
         with tempfile.TemporaryDirectory(prefix="caprun-jump-", ignore_cleanup_errors=True) as tmp:
@@ -768,13 +786,27 @@ class TestMCPAndUI(unittest.TestCase):
                     "Content-Type": "application/json",
                 }
 
-                conn.request("GET", "/api/launch/options", headers={"Host": host_hdr})
+                conn.request("GET", "/api/launch/options?target=local", headers={"Host": host_hdr})
                 r_opt = conn.getresponse()
                 d_opt = json.loads(r_opt.read().decode("utf-8"))
                 self.assertEqual(r_opt.status, 200)
                 self.assertTrue(d_opt["ok"])
                 self.assertTrue(len(d_opt["agents"]) >= 1)
                 self.assertTrue(len(d_opt["recent_folders"]) >= 1)
+                self.assertEqual([x["alias"] for x in d_opt["targets"]], ["local"])
+
+                # GET /api/dirs?target=local
+                conn.request("GET", f"/api/dirs?target=local&path={urllib.parse.quote(tmp)}", headers={"Host": host_hdr})
+                r_dir = conn.getresponse()
+                d_dir = json.loads(r_dir.read().decode("utf-8"))
+                self.assertEqual(r_dir.status, 200)
+                self.assertTrue(d_dir["ok"])
+
+                # POST /api/action/pick_folder without CSRF -> 403
+                conn.request("POST", "/api/action/pick_folder", body="{}", headers={"Host": host_hdr})
+                r_pk = conn.getresponse()
+                r_pk.read()
+                self.assertEqual(r_pk.status, 403)
 
                 # Missing CSRF -> 403
                 conn.request("POST", "/api/action/launch_agent", body='{"agent":"shell"}', headers={"Host": host_hdr})

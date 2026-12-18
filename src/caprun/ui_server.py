@@ -39,9 +39,11 @@ from .config import ConfigError, normalize_target_uri
 from .native_jump import (
     focus_agent_window,
     launch_new_agent,
+    launch_remote_agent,
     list_launchable_agents,
     open_agent_folder,
     open_ssh_terminal,
+    pick_local_folder,
 )
 from .setup_cmd import (
     get_setup_status,
@@ -131,21 +133,103 @@ class TargetHub:
         with self._lock:
             return list(self.targets)
 
-    def recent_local_folders(self) -> List[str]:
+    def recent_folders_for(self, target_alias: str) -> List[str]:
         seen = set()
         out: List[str] = []
         with self._lock:
-            local_snap = self._latest.get("local") or {}
-            agents = list(local_snap.get("detected_agents") or [])
+            snap = self._latest.get(target_alias) or {}
+            agents = list(snap.get("detected_agents") or [])
+        is_local = target_alias == "local"
         for a in agents:
             fp = str(a.get("cwd_path") or "").strip()
-            if fp and fp not in seen and Path(fp).is_dir():
-                seen.add(fp)
-                out.append(fp)
-        home_s = str(Path.home())
-        if home_s not in seen:
-            out.append(home_s)
+            if not fp or fp in seen:
+                continue
+            if is_local and not Path(fp).is_dir():
+                continue
+            seen.add(fp)
+            out.append(fp)
+        if is_local:
+            home_s = str(Path.home())
+            if home_s not in seen:
+                out.append(home_s)
         return out[:10]
+
+    def probe_launch_options(self, target_alias: str = "local") -> Dict[str, Any]:
+        with self._lock:
+            tr = self.transports.get(target_alias)
+            targets_meta = []
+            for al, uri in self.targets:
+                h = (self._latest.get(al) or {}).get("host") or {}
+                targets_meta.append(
+                    {
+                        "alias": al,
+                        "uri": uri,
+                        "os": str(h.get("os") or ("local" if al == "local" else "")),
+                        "is_remote": al != "local",
+                        "ok": bool((self._latest.get(al) or {}).get("ok")),
+                    }
+                )
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}", "targets": targets_meta}
+
+        recent = self.recent_folders_for(target_alias)
+        if not tr.is_remote:
+            return {
+                "ok": True,
+                "target": target_alias,
+                "is_remote": False,
+                "os": sys.platform,
+                "home_dir": str(Path.home()),
+                "quick_roots": [str(Path.home())],
+                "agents": list_launchable_agents(),
+                "recent_folders": recent,
+                "targets": targets_meta,
+            }
+        try:
+            res = tr.call("probe_launch", {}, timeout=12.0)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "target": target_alias,
+                "is_remote": True,
+                "error": str(exc),
+                "agents": [{"key": "shell", "label": "Terminal Shell", "exe": "", "installed": True}],
+                "recent_folders": recent,
+                "targets": targets_meta,
+            }
+        home_dir = str(res.get("home_dir") or "")
+        if home_dir and home_dir not in recent:
+            recent.append(home_dir)
+        return {
+            "ok": bool(res.get("ok")),
+            "target": target_alias,
+            "is_remote": True,
+            "os": str(res.get("os") or "linux"),
+            "home_dir": home_dir,
+            "quick_roots": list(res.get("quick_roots") or ([home_dir] if home_dir else [])),
+            "agents": list(res.get("agents") or []),
+            "recent_folders": recent,
+            "targets": targets_meta,
+        }
+
+    def list_target_dirs(self, target_alias: str, path: str = "") -> Dict[str, Any]:
+        tr = self._get_transport(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        try:
+            return tr.call("list_dirs", {"path": str(path or "")}, timeout=12.0)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def launch_agent_on_target(self, target_alias: str, *, agent_key: str, folder: str) -> Dict[str, Any]:
+        with self._lock:
+            tr = self.transports.get(target_alias)
+            remote_os = str(((self._latest.get(target_alias) or {}).get("host") or {}).get("os") or "linux")
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        if not tr.is_remote:
+            return launch_new_agent(agent_key, folder)
+        return launch_remote_agent(target_alias, tr.target_uri, agent_key, folder, remote_os=remote_os)
 
     def focus_agent(self, target_alias: str, *, pid: int, proc_start_time: str = "") -> Dict[str, Any]:
         tr = self._get_transport(target_alias)
@@ -561,6 +645,7 @@ def make_handler(
                 "/api/action/focus_agent",
                 "/api/action/open_folder",
                 "/api/action/launch_agent",
+                "/api/action/pick_folder",
                 "/api/action/setup_hook",
                 "/api/action/install_app",
                 "/api/action/target_add",
@@ -700,12 +785,19 @@ def make_handler(
                 return
 
             if parsed.path == "/api/action/launch_agent":
+                target = str(payload.get("target") or "local").strip()
                 agent_key = str(payload.get("agent") or "").strip()
                 folder = str(payload.get("folder") or "").strip()
                 if not agent_key:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing agent"})
                     return
-                res = launch_new_agent(agent_key, folder)
+                res = hub.launch_agent_on_target(target, agent_key=agent_key, folder=folder)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/pick_folder":
+                init_dir = str(payload.get("initial_dir") or "").strip()
+                res = pick_local_folder(init_dir)
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
@@ -822,15 +914,19 @@ def make_handler(
                 return
 
             if parsed.path == "/api/launch/options":
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "agents": list_launchable_agents(),
-                        "recent_folders": hub.recent_local_folders(),
-                        "read_only": read_only,
-                    },
-                )
+                qs = urllib.parse.parse_qs(parsed.query)
+                target = (qs.get("target") or ["local"])[0]
+                res = hub.probe_launch_options(target)
+                res["read_only"] = read_only
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/dirs":
+                qs = urllib.parse.parse_qs(parsed.query)
+                target = (qs.get("target") or ["local"])[0]
+                path = (qs.get("path") or [""])[0]
+                res = hub.list_target_dirs(target, path)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
             if parsed.path == "/api/doctor":

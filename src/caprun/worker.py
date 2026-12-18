@@ -5308,6 +5308,98 @@ def action_control_agent(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     return {"ok": True, "op": op, "pid": pid}
 
 
+_LAUNCH_AGENT_SPECS: Tuple[Tuple[str, str, str], ...] = (
+    ("claude", "Claude Code", "claude"),
+    ("codex", "Codex", "codex"),
+    ("gemini", "Gemini CLI", "gemini"),
+    ("hermes", "Hermes", "hermes"),
+    ("openclaw", "OpenClaw", "openclaw"),
+    ("pi", "Pi", "pi"),
+    ("grok", "Grok CLI", "grok"),
+    ("opencode", "OpenCode", "opencode"),
+    ("aider", "Aider", "aider"),
+    ("goose", "Goose", "goose"),
+    ("amp", "Amp", "amp"),
+    ("qwen", "Qwen Code", "qwen"),
+    ("shell", "Terminal Shell", ""),
+)
+
+
+def _worker_search_path() -> str:
+    cur = os.environ.get("PATH") or ""
+    home = str(Path.home())
+    if IS_WINDOWS:
+        extras = [
+            os.path.join(home, ".local", "bin"),
+            os.path.join(os.environ.get("APPDATA") or "", "npm"),
+        ]
+    else:
+        extras = [
+            f"{home}/.local/bin",
+            f"{home}/.local/node/bin",
+            f"{home}/.npm-global/bin",
+            f"{home}/.volta/bin",
+            f"{home}/.bun/bin",
+            f"{home}/.cargo/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ]
+    parts = [p for p in cur.split(os.pathsep) if p]
+    for ex in extras:
+        if ex and ex not in parts and os.path.isdir(ex):
+            parts.insert(0, ex)
+    return os.pathsep.join(parts)
+
+
+def action_probe_launch(_root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
+    """List allowlisted coding agents installed on this host + home directory."""
+    spath = _worker_search_path()
+    agents: List[Dict[str, Any]] = []
+    for key, label, exe in _LAUNCH_AGENT_SPECS:
+        installed = True if not exe else bool(shutil.which(exe, path=spath))
+        agents.append({"key": key, "label": label, "exe": exe, "installed": installed})
+    quick_roots: List[str] = [str(Path.home())]
+    if not IS_WINDOWS:
+        for cand in ("/data/work", "/data"):
+            if os.path.isdir(cand) and os.access(cand, os.R_OK | os.X_OK):
+                quick_roots.append(cand)
+    return {
+        "ok": True,
+        "os": sys.platform,
+        "home_dir": str(Path.home()),
+        "quick_roots": quick_roots,
+        "agents": agents,
+    }
+
+
+def action_list_dirs(_root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
+    """Read-only subdirectory listing for picking a project folder on local or remote hosts."""
+    raw = str(req.get("path") or "").strip() or str(Path.home())
+    try:
+        cur = Path(raw).expanduser().resolve()
+    except OSError as exc:
+        return {"ok": False, "error": f"Invalid path: {exc}"}
+    if not cur.is_dir():
+        return {"ok": False, "error": f"Folder does not exist: {cur}"}
+    dirs: List[Dict[str, str]] = []
+    try:
+        entries = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+        for ent in entries:
+            if ent.name.startswith("."):
+                continue
+            try:
+                if ent.is_dir():
+                    dirs.append({"name": ent.name, "path": str(ent)})
+            except OSError:
+                continue
+            if len(dirs) >= 80:
+                break
+    except OSError as exc:
+        return {"ok": False, "error": f"Cannot read folder: {exc}"}
+    parent = str(cur.parent) if cur.parent != cur else ""
+    return {"ok": True, "path": str(cur), "parent": parent, "dirs": dirs}
+
+
 def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:
     handlers = {
         "doctor": action_doctor,
@@ -5321,6 +5413,8 @@ def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:
         "set_queue_paused": action_set_queue_paused,
         "retry_job": action_retry_job,
         "control_agent": action_control_agent,
+        "probe_launch": action_probe_launch,
+        "list_dirs": action_list_dirs,
         "gc": action_gc,
     }
     fn = handlers.get(action)

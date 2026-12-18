@@ -843,6 +843,28 @@ UI_HTML = r"""<!DOCTYPE html>
     flex: 0 0 auto;
     width: 100%;
   }
+  .dir-browser {
+    background: #070b12;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .dir-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-height: 150px;
+    overflow-y: auto;
+  }
+  .chip-x {
+    margin-left: 4px;
+    opacity: 0.7;
+    cursor: pointer;
+  }
+  .chip-x:hover { opacity: 1; color: #f87171; }
   .select-input {
     background: #0b1120;
     border: 1px solid var(--border-hi);
@@ -1040,10 +1062,18 @@ UI_HTML = r"""<!DOCTYPE html>
       setupBtn: "⚙️ Setup",
       launchBtn: "+ New Agent",
       launchModalTitle: "Open New AI Agent Terminal",
-      launchPickAgent: "1. Choose an installed coding agent",
-      launchPickFolder: "2. Choose project folder",
+      launchPickMachine: "1. Choose machine",
+      launchPickAgent: "2. Choose an installed coding agent",
+      launchPickFolder: "3. Choose project folder",
+      launchBrowseBtn: "+ Browse Folder",
+      launchBrowseRemoteBtn: "+ Browse Remote",
+      launchPinBtn: "★ Pin",
+      launchUpBtn: "↑ Up",
       launchGoBtn: "🚀 Open in Native Terminal",
+      launchGoRemoteBtn: (tgt) => "🚀 Open via SSH on " + tgt,
       launchTip: "Opens a real native Terminal window in the selected folder running only verified installed agents.",
+      launchRemoteTip: (tgt) => "Opens a native Terminal connected via SSH to " + tgt + " in the chosen folder.",
+      launchProbing: "Checking installed agents...",
       focusBtn: "↗ Focus",
       sshOpenBtn: "↗ SSH",
       folderBtn: "📁 Folder",
@@ -1190,10 +1220,18 @@ UI_HTML = r"""<!DOCTYPE html>
       setupBtn: "⚙️ 설정",
       launchBtn: "+ 새 에이전트",
       launchModalTitle: "새 AI 에이전트 터미널 열기",
-      launchPickAgent: "1. 실행할 코딩 에이전트 선택",
-      launchPickFolder: "2. 작업할 프로젝트 폴더 선택",
+      launchPickMachine: "1. 실행할 기기 선택",
+      launchPickAgent: "2. 실행할 코딩 에이전트 선택",
+      launchPickFolder: "3. 작업할 프로젝트 폴더 선택",
+      launchBrowseBtn: "+ 폴더 선택",
+      launchBrowseRemoteBtn: "+ 원격 폴더 보기",
+      launchPinBtn: "★ 즐겨찾기",
+      launchUpBtn: "↑ 상위 폴더",
       launchGoBtn: "🚀 네이티브 터미널에서 열기",
+      launchGoRemoteBtn: (tgt) => "🚀 " + tgt + " SSH 터미널에서 열기",
       launchTip: "브라우저 가짜 터미널이 아닌 실제 OS 터미널 새 창으로 선택한 폴더에서 바로 에이전트를 실행합니다.",
+      launchRemoteTip: (tgt) => "로컬 터미널 새 창에서 " + tgt + "에 SSH로 연결해 선택한 폴더·에이전트를 바로 실행합니다.",
+      launchProbing: "설치된 에이전트 확인 중...",
       focusBtn: "↗ 창으로 이동",
       sshOpenBtn: "↗ SSH 열기",
       folderBtn: "📁 폴더",
@@ -1495,9 +1533,37 @@ UI_HTML = r"""<!DOCTYPE html>
   let setupTab = "setup";
   let setupData = null;
   let launchModalOpen = false;
+  let launchTarget = "local";
   let launchData = null;
+  let launchLoading = false;
   let launchSelectedAgent = "claude";
   let launchFolder = "";
+  let remoteDirOpen = false;
+  let remoteDirData = null;
+  let favFolders = (() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem("caprun_fav_folders") || "{}");
+      return (raw && typeof raw === "object") ? raw : {};
+    } catch (_) { return {}; }
+  })();
+  function saveFavFolders() {
+    try { localStorage.setItem("caprun_fav_folders", JSON.stringify(favFolders)); } catch (_) {}
+  }
+  function addFavFolder(target, fp) {
+    const clean = String(fp || "").trim();
+    if (!clean) return;
+    const list = Array.isArray(favFolders[target]) ? favFolders[target].slice() : [];
+    if (!list.includes(clean)) {
+      list.unshift(clean);
+      favFolders[target] = list.slice(0, 12);
+      saveFavFolders();
+    }
+  }
+  function removeFavFolder(target, fp) {
+    const list = Array.isArray(favFolders[target]) ? favFolders[target] : [];
+    favFolders[target] = list.filter(x => x !== fp);
+    saveFavFolders();
+  }
   let builderState = { target: "local", preset: "test", cpu: "4", mem: "8G", cmd: "pytest -q" };
   let notifyEnabled = (() => {
     try { return localStorage.getItem("caprun_notify") === "1"; } catch (_) { return false; }
@@ -1747,32 +1813,56 @@ UI_HTML = r"""<!DOCTYPE html>
     if (ev.key === "Escape" && launchModalOpen) closeLaunchModal();
   });
 
-  async function loadLaunchOptions() {
+  async function loadLaunchOptions(targetOverride) {
+    if (targetOverride) launchTarget = targetOverride;
+    launchLoading = true;
+    remoteDirOpen = false;
+    remoteDirData = null;
+    if (launchModalOpen) renderLaunchModal();
     try {
-      const r = await fetch("/api/launch/options");
+      const r = await fetch("/api/launch/options?target=" + encodeURIComponent(launchTarget));
       launchData = await r.json();
       const installed = (launchData.agents || []).filter(a => a.installed);
       if (installed.length && !installed.some(a => a.key === launchSelectedAgent)) {
         launchSelectedAgent = installed[0].key;
       }
-      if (!launchFolder && (launchData.recent_folders || []).length) {
-        launchFolder = launchData.recent_folders[0];
+      const favs = Array.isArray(favFolders[launchTarget]) ? favFolders[launchTarget] : [];
+      const recents = launchData.recent_folders || [];
+      launchFolder = favs[0] || recents[0] || launchData.home_dir || "";
+    } catch (e) {
+      launchData = { ok: false, error: String(e), agents: [], recent_folders: [], targets: [] };
+    } finally {
+      launchLoading = false;
+    }
+    if (launchModalOpen) renderLaunchModal();
+  }
+
+  async function loadRemoteDirs(path) {
+    try {
+      const r = await fetch("/api/dirs?target=" + encodeURIComponent(launchTarget) + "&path=" + encodeURIComponent(path || ""));
+      remoteDirData = await r.json();
+      if (remoteDirData && remoteDirData.ok && remoteDirData.path) {
+        launchFolder = remoteDirData.path;
       }
     } catch (e) {
-      launchData = { ok: false, error: String(e), agents: [], recent_folders: [] };
+      remoteDirData = { ok: false, error: String(e), dirs: [] };
     }
     if (launchModalOpen) renderLaunchModal();
   }
 
   function openLaunchModal() {
+    const availTargets = Object.keys((latestPayload && latestPayload.targets) || { local: {} });
+    launchTarget = (selectedTargetFilter !== "ALL" && availTargets.includes(selectedTargetFilter))
+      ? selectedTargetFilter
+      : (availTargets[0] || "local");
     launchModalOpen = true;
     document.getElementById("launchModal").classList.remove("hidden");
-    renderLaunchModal();
-    loadLaunchOptions();
+    loadLaunchOptions(launchTarget);
   }
 
   function closeLaunchModal() {
     launchModalOpen = false;
+    remoteDirOpen = false;
     document.getElementById("launchModal").classList.add("hidden");
     const lf = document.getElementById("launchFeedback");
     if (lf) { lf.classList.add("hidden"); lf.textContent = ""; }
@@ -1787,10 +1877,38 @@ UI_HTML = r"""<!DOCTYPE html>
   function renderLaunchModal() {
     const body = document.getElementById("launchBody");
     body.replaceChildren();
-    if (!launchData) {
-      body.appendChild(el("div", "empty", t("loadingLogs")));
+
+    // 1. Machine picker (local + remote Linux/Windows SSH targets)
+    const liveTargets = (launchData && launchData.targets && launchData.targets.length)
+      ? launchData.targets
+      : Object.entries((latestPayload && latestPayload.targets) || { local: {} }).map(([al, sn]) => ({
+          alias: al,
+          os: (sn && sn.host && sn.host.os) || "",
+          is_remote: al !== "local"
+        }));
+    const machCard = el("div", "setup-card");
+    machCard.appendChild(el("strong", "", t("launchPickMachine")));
+    const machRow = el("div", "toolbar-group");
+    for (const tm of liveTargets) {
+      const lbl = "🖥️ " + tm.alias + (tm.os ? " (" + tm.os + ")" : "");
+      const ch = el("button", "chip" + (launchTarget === tm.alias ? " active" : ""), lbl);
+      ch.type = "button";
+      ch.addEventListener("click", () => {
+        if (launchTarget !== tm.alias) loadLaunchOptions(tm.alias);
+      });
+      machRow.appendChild(ch);
+    }
+    machCard.appendChild(machRow);
+    body.appendChild(machCard);
+
+    if (launchLoading || !launchData) {
+      body.appendChild(el("div", "empty", t("launchProbing")));
       return;
     }
+
+    const isRemote = Boolean(launchData.is_remote || launchTarget !== "local");
+
+    // 2. Installed coding agents on the selected machine
     const agCard = el("div", "setup-card");
     agCard.appendChild(el("strong", "", t("launchPickAgent")));
     const agRow = el("div", "toolbar-group");
@@ -1804,20 +1922,127 @@ UI_HTML = r"""<!DOCTYPE html>
     agCard.appendChild(agRow);
     body.appendChild(agCard);
 
+    // 3. Project folder picker (+ native OS picker on local, remote folder browser on SSH, plus favorites)
     const dirCard = el("div", "setup-card");
     dirCard.appendChild(el("strong", "", t("launchPickFolder")));
+    const inRow = el("div", "form-row");
     const dirIn = document.createElement("input");
     dirIn.type = "text";
     dirIn.className = "text-input";
     dirIn.value = launchFolder;
-    dirIn.placeholder = "/path/to/project";
+    dirIn.placeholder = isRemote ? "/path/on/" + launchTarget : "/path/to/project";
     dirIn.addEventListener("input", () => { launchFolder = dirIn.value; });
-    dirCard.appendChild(dirIn);
+    inRow.appendChild(dirIn);
 
-    const recent = launchData.recent_folders || [];
-    if (recent.length) {
+    const browseBtn = el("button", "btn btn-xs btn-ok", isRemote ? t("launchBrowseRemoteBtn") : t("launchBrowseBtn"));
+    browseBtn.type = "button";
+    browseBtn.addEventListener("click", async () => {
+      if (!isRemote) {
+        browseBtn.disabled = true;
+        try {
+          const res = await postAction("/api/action/pick_folder", { initial_dir: dirIn.value.trim() });
+          if (!res.ok) {
+            showToast(res.error || "Folder picker failed", true);
+          } else if (!res.cancelled && res.path) {
+            launchFolder = res.path;
+            addFavFolder(launchTarget, res.path);
+            renderLaunchModal();
+          }
+        } catch (e) {
+          showToast(String(e), true);
+        } finally {
+          browseBtn.disabled = false;
+        }
+      } else {
+        remoteDirOpen = !remoteDirOpen;
+        if (remoteDirOpen) {
+          await loadRemoteDirs(dirIn.value.trim() || launchData.home_dir || "");
+        } else {
+          renderLaunchModal();
+        }
+      }
+    });
+    inRow.appendChild(browseBtn);
+
+    const pinBtn = el("button", "btn btn-xs btn-ghost", t("launchPinBtn"));
+    pinBtn.type = "button";
+    pinBtn.addEventListener("click", () => {
+      const val = dirIn.value.trim();
+      if (!val) return;
+      addFavFolder(launchTarget, val);
+      renderLaunchModal();
+    });
+    inRow.appendChild(pinBtn);
+    dirCard.appendChild(inRow);
+
+    if (isRemote && remoteDirOpen) {
+      const br = el("div", "dir-browser");
+      const navRow = el("div", "setup-row");
+      const navLeft = el("div", "toolbar-group");
+      for (const qr of (launchData.quick_roots || [])) {
+        const qb = el("button", "chip chip-sm", qr === launchData.home_dir ? "~" : qr);
+        qb.type = "button";
+        qb.addEventListener("click", () => loadRemoteDirs(qr));
+        navLeft.appendChild(qb);
+      }
+      if (remoteDirData && remoteDirData.parent) {
+        const upB = el("button", "btn btn-xs btn-ghost", t("launchUpBtn"));
+        upB.type = "button";
+        upB.addEventListener("click", () => loadRemoteDirs(remoteDirData.parent));
+        navLeft.appendChild(upB);
+      }
+      navRow.appendChild(navLeft);
+      const clB = el("button", "btn btn-xs btn-ghost", t("closeBtn"));
+      clB.type = "button";
+      clB.addEventListener("click", () => { remoteDirOpen = false; renderLaunchModal(); });
+      navRow.appendChild(clB);
+      br.appendChild(navRow);
+
+      if (!remoteDirData) {
+        br.appendChild(el("div", "section-sub", t("loadingLogs")));
+      } else if (!remoteDirData.ok) {
+        br.appendChild(el("div", "err-box", remoteDirData.error || "Cannot list folder"));
+      } else {
+        const dList = el("div", "dir-list");
+        const subs = remoteDirData.dirs || [];
+        if (!subs.length) {
+          dList.appendChild(el("span", "section-sub", lang === "ko" ? "(하위 폴더 없음)" : "(no subfolders)"));
+        } else {
+          for (const sd of subs) {
+            const db = el("button", "chip chip-sm", "📁 " + sd.name);
+            db.type = "button";
+            db.title = sd.path;
+            db.addEventListener("click", () => loadRemoteDirs(sd.path));
+            dList.appendChild(db);
+          }
+        }
+        br.appendChild(dList);
+      }
+      dirCard.appendChild(br);
+    }
+
+    // Pinned favorite folders + recent active folders for this machine
+    const favs = Array.isArray(favFolders[launchTarget]) ? favFolders[launchTarget] : [];
+    const recents = (launchData.recent_folders || []).filter(fp => !favs.includes(fp));
+    if (favs.length || recents.length) {
       const fRow = el("div", "toolbar-group");
-      for (const fp of recent.slice(0, 8)) {
+      for (const fp of favs) {
+        const shortName = fp.split(/[\\/]/).filter(Boolean).pop() || fp;
+        const ch = el("button", "chip chip-sm" + (launchFolder === fp ? " active" : ""));
+        ch.type = "button";
+        ch.title = fp;
+        ch.appendChild(document.createTextNode("★ " + shortName));
+        const rmX = el("span", "chip-x", "×");
+        rmX.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          removeFavFolder(launchTarget, fp);
+          renderLaunchModal();
+        });
+        ch.appendChild(rmX);
+        ch.addEventListener("click", () => { launchFolder = fp; dirIn.value = fp; renderLaunchModal(); });
+        fRow.appendChild(ch);
+      }
+      for (const fp of recents.slice(0, 8)) {
         const shortName = fp.split(/[\\/]/).filter(Boolean).pop() || fp;
         const ch = el("button", "chip chip-sm" + (launchFolder === fp ? " active" : ""), "📁 " + shortName);
         ch.type = "button";
@@ -1830,13 +2055,14 @@ UI_HTML = r"""<!DOCTYPE html>
     body.appendChild(dirCard);
 
     const footRow = el("div", "setup-row");
-    footRow.appendChild(el("span", "section-sub", t("launchTip")));
-    const goBtn = el("button", "btn btn-primary", t("launchGoBtn"));
+    footRow.appendChild(el("span", "section-sub", isRemote ? t("launchRemoteTip")(launchTarget) : t("launchTip")));
+    const goBtn = el("button", "btn btn-primary", isRemote ? t("launchGoRemoteBtn")(launchTarget) : t("launchGoBtn"));
     goBtn.type = "button";
     goBtn.addEventListener("click", async () => {
       goBtn.disabled = true;
       try {
         const res = await postAction("/api/action/launch_agent", {
+          target: launchTarget,
           agent: launchSelectedAgent,
           folder: dirIn.value.trim()
         });

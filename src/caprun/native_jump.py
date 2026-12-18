@@ -499,6 +499,156 @@ def launch_new_agent(agent_key: str, folder: str) -> Dict[str, Any]:
     }
 
 
+def pick_local_folder(initial_dir: str = "") -> Dict[str, Any]:
+    """Open native OS folder picker dialog (Finder on macOS, Explorer on Windows, zenity/kdialog on Linux)."""
+    init = ""
+    if initial_dir:
+        try:
+            p = Path(initial_dir).expanduser().resolve()
+            if p.is_dir():
+                init = str(p)
+        except OSError:
+            pass
+    if not init:
+        init = str(Path.home())
+
+    if IS_MAC:
+        script = (
+            "on run argv\n"
+            "  try\n"
+            "    if (count of argv) > 0 and (item 1 of argv) is not \"\" then\n"
+            '      set chosen to choose folder with prompt "Select project folder" default location (POSIX file (item 1 of argv))\n'
+            "    else\n"
+            '      set chosen to choose folder with prompt "Select project folder"\n'
+            "    end if\n"
+            "    return POSIX path of chosen\n"
+            "  on error number -128\n"
+            '    return "__CANCELLED__"\n'
+            "  end try\n"
+            "end run\n"
+        )
+        rc, out, err = _mac_run_osascript(script, [init], timeout=120.0)
+        if rc != 0:
+            return {"ok": False, "error": f"Folder picker failed: {err or 'cancelled'}"}
+        if out == "__CANCELLED__" or not out:
+            return {"ok": True, "cancelled": True, "path": ""}
+        chosen = out.rstrip("/") or "/"
+        return {"ok": True, "cancelled": False, "path": chosen}
+
+    if IS_WINDOWS:
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$d.Description = 'Select project folder'; "
+            "if ($env:CAPRUN_INIT_DIR -and (Test-Path $env:CAPRUN_INIT_DIR)) { $d.SelectedPath = $env:CAPRUN_INIT_DIR }; "
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
+        )
+        env = os.environ.copy()
+        env["CAPRUN_INIT_DIR"] = init
+        try:
+            p = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120.0,
+            )
+            chosen = p.stdout.strip()
+            if not chosen:
+                return {"ok": True, "cancelled": True, "path": ""}
+            return {"ok": True, "cancelled": False, "path": chosen}
+        except Exception as exc:
+            return {"ok": False, "error": f"Folder picker failed: {exc}"}
+
+    if IS_LINUX:
+        for tool, args in (
+            ("zenity", ["zenity", "--file-selection", "--directory", f"--filename={init}/"]),
+            ("kdialog", ["kdialog", "--getexistingdirectory", init]),
+        ):
+            if shutil.which(tool):
+                try:
+                    p = subprocess.run(args, capture_output=True, text=True, timeout=120.0)
+                    chosen = p.stdout.strip()
+                    if p.returncode != 0 or not chosen:
+                        return {"ok": True, "cancelled": True, "path": ""}
+                    return {"ok": True, "cancelled": False, "path": chosen.rstrip("/") or "/"}
+                except Exception as exc:
+                    return {"ok": False, "error": f"Folder picker failed: {exc}"}
+        return {"ok": False, "error": "Folder dialog requires zenity or kdialog on Linux."}
+
+    return {"ok": False, "error": f"Folder picker unsupported on {sys.platform}"}
+
+
+def launch_remote_agent(
+    target_alias: str,
+    target_uri: str,
+    agent_key: str,
+    folder: str = "",
+    *,
+    remote_os: str = "linux",
+) -> Dict[str, Any]:
+    """Safely open a local native terminal running an allowlisted coding agent on a remote SSH host."""
+    key = str(agent_key or "").strip().lower()
+    if key not in _LAUNCHABLE_MAP:
+        return {"ok": False, "error": f"Unsupported agent: {agent_key!r}"}
+    label, exe_name = _LAUNCHABLE_MAP[key]
+    try:
+        host, port = parse_ssh_uri(target_uri)
+    except TransportError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    clean_dir = str(folder or "").strip()
+    if any(ord(ch) < 32 for ch in clean_dir) or len(clean_dir) > 512:
+        return {"ok": False, "error": "Invalid remote folder path"}
+
+    ssh_prefix = ["ssh", "-t"]
+    if port is not None:
+        ssh_prefix.extend(["-p", str(port)])
+    ssh_prefix.extend(["--", host])
+
+    if remote_os == "win32":
+        # Strict safe subset for Windows cmd/OpenSSH
+        if any(ch in clean_dir for ch in '"&|<>^%;`'):
+            return {"ok": False, "error": "Remote Windows folder contains unsafe shell characters"}
+        if clean_dir and exe_name:
+            remote_cmd = f'cmd /k "cd /d "{clean_dir}" && {exe_name}"'
+            argv = ssh_prefix + [remote_cmd]
+        elif clean_dir:
+            remote_cmd = f'cmd /k "cd /d "{clean_dir}""'
+            argv = ssh_prefix + [remote_cmd]
+        elif exe_name:
+            argv = ssh_prefix + [exe_name]
+        else:
+            argv = ssh_prefix
+    else:
+        path_line = (
+            'export PATH="$HOME/.local/bin:$HOME/.local/node/bin:$HOME/.npm-global/bin:'
+            '$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"'
+        )
+        cd_part = f"cd {shlex.quote(clean_dir)} && " if clean_dir else ""
+        if exe_name:
+            # Start login shell if agent exits or binary isn't found so user sees clear output
+            inner = f'{path_line}; {cd_part}exec {shlex.quote(exe_name)}'
+        else:
+            inner = f'{path_line}; {cd_part}exec "${{SHELL:-/bin/bash}}" -l'
+        remote_script = f"sh -c {shlex.quote(inner)}"
+        argv = ssh_prefix + [remote_script]
+
+    shell_cmd = " ".join(shlex.quote(x) for x in argv)
+    ok, msg = _open_native_terminal_cmd(shell_cmd, str(Path.home()), argv_win=argv)
+    if not ok:
+        return {"ok": False, "error": msg}
+    loc = f"{target_alias}:{clean_dir}" if clean_dir else target_alias
+    return {
+        "ok": True,
+        "target": target_alias,
+        "agent": key,
+        "label": label,
+        "folder": clean_dir,
+        "message": f"Opened SSH terminal: {label} on {loc}",
+    }
+
+
 def open_ssh_terminal(target_alias: str, target_uri: str) -> Dict[str, Any]:
     """Open a local native terminal connected via validated `ssh [-p port] -- <host>`."""
     try:
