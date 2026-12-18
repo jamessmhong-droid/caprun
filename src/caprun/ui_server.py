@@ -24,6 +24,7 @@ import uuid
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import re
 
@@ -35,6 +36,13 @@ from .app_installer import (
     unregister_live_ui,
 )
 from .config import ConfigError, normalize_target_uri
+from .native_jump import (
+    focus_agent_window,
+    launch_new_agent,
+    list_launchable_agents,
+    open_agent_folder,
+    open_ssh_terminal,
+)
 from .setup_cmd import (
     get_setup_status,
     install_claude_hook,
@@ -122,6 +130,38 @@ class TargetHub:
     def list_targets(self) -> List[Tuple[str, str]]:
         with self._lock:
             return list(self.targets)
+
+    def recent_local_folders(self) -> List[str]:
+        seen = set()
+        out: List[str] = []
+        with self._lock:
+            local_snap = self._latest.get("local") or {}
+            agents = list(local_snap.get("detected_agents") or [])
+        for a in agents:
+            fp = str(a.get("cwd_path") or "").strip()
+            if fp and fp not in seen and Path(fp).is_dir():
+                seen.add(fp)
+                out.append(fp)
+        home_s = str(Path.home())
+        if home_s not in seen:
+            out.append(home_s)
+        return out[:10]
+
+    def focus_agent(self, target_alias: str, *, pid: int, proc_start_time: str = "") -> Dict[str, Any]:
+        tr = self._get_transport(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        if tr.is_remote:
+            return open_ssh_terminal(target_alias, tr.target_uri)
+        return focus_agent_window(pid, proc_start_time=proc_start_time, custom_agents=self.custom_agents or None)
+
+    def open_folder(self, target_alias: str, *, pid: int, proc_start_time: str = "") -> Dict[str, Any]:
+        tr = self._get_transport(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        if tr.is_remote:
+            return {"ok": False, "error": "Open folder is only available for local machine agents"}
+        return open_agent_folder(pid, proc_start_time=proc_start_time, custom_agents=self.custom_agents or None)
 
     def add_target(self, alias: str, raw_target: str, *, persist: bool = True) -> Dict[str, Any]:
         raw_s = str(raw_target or "").strip()
@@ -516,6 +556,9 @@ def make_handler(
                 "/api/action/queue",
                 "/api/action/budget",
                 "/api/action/agent",
+                "/api/action/focus_agent",
+                "/api/action/open_folder",
+                "/api/action/launch_agent",
                 "/api/action/setup_hook",
                 "/api/action/install_app",
                 "/api/action/target_add",
@@ -621,6 +664,46 @@ def make_handler(
                     proc_start_time=str(payload.get("proc_start_time") or ""),
                     child_pid=child_pid,
                 )
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/focus_agent":
+                target = str(payload.get("target") or "local").strip()
+                try:
+                    pid = int(payload.get("pid") or 0)
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid pid"})
+                    return
+                res = hub.focus_agent(
+                    target,
+                    pid=pid,
+                    proc_start_time=str(payload.get("proc_start_time") or ""),
+                )
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/open_folder":
+                target = str(payload.get("target") or "local").strip()
+                try:
+                    pid = int(payload.get("pid") or 0)
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid pid"})
+                    return
+                res = hub.open_folder(
+                    target,
+                    pid=pid,
+                    proc_start_time=str(payload.get("proc_start_time") or ""),
+                )
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/launch_agent":
+                agent_key = str(payload.get("agent") or "").strip()
+                folder = str(payload.get("folder") or "").strip()
+                if not agent_key:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing agent"})
+                    return
+                res = launch_new_agent(agent_key, folder)
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
@@ -734,6 +817,18 @@ def make_handler(
                 status["live_targets"] = [{"alias": a, "uri": u} for a, u in hub.list_targets()]
                 status["read_only"] = read_only
                 self._send_json(HTTPStatus.OK, status)
+                return
+
+            if parsed.path == "/api/launch/options":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "agents": list_launchable_agents(),
+                        "recent_folders": hub.recent_local_folders(),
+                        "read_only": read_only,
+                    },
+                )
                 return
 
             if parsed.path == "/api/doctor":

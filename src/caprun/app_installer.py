@@ -405,7 +405,7 @@ def _install_macos_app(app_dir: Path) -> Tuple[bool, str]:
     py_quoted = shlex.quote(sys.executable)
     launcher_script = (
         "#!/bin/sh\n"
-        'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"\n'
+        'export PATH="$HOME/.local/bin:$HOME/.local/node/bin:$HOME/.npm-global/bin:$HOME/.volta/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"\n'
         f"exec {py_quoted} -m caprun.cli launch\n"
     )
     launcher = macos_dir / "caprun-launcher"

@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from caprun import app_installer, cli, config, hooks, identity, setup_cmd, worker
+from caprun import app_installer, cli, config, hooks, identity, native_jump, setup_cmd, worker
 from caprun.mcp_server import TOOLS_SPEC, dispatch_jsonrpc
 from caprun.ui_server import create_ui_server
 
@@ -626,7 +626,15 @@ class TestMCPAndUI(unittest.TestCase):
                     t_ro.start()
                     try:
                         conn_ro = http.client.HTTPConnection("127.0.0.1", port_ro, timeout=5)
-                        for ep in ("/api/action/setup_hook", "/api/action/install_app", "/api/action/target_add", "/api/action/gc"):
+                        for ep in (
+                            "/api/action/setup_hook",
+                            "/api/action/install_app",
+                            "/api/action/focus_agent",
+                            "/api/action/open_folder",
+                            "/api/action/launch_agent",
+                            "/api/action/target_add",
+                            "/api/action/gc",
+                        ):
                             conn_ro.request("POST", ep, body="{}", headers={"Host": f"127.0.0.1:{port_ro}"})
                             resp = conn_ro.getresponse()
                             resp.read()
@@ -728,6 +736,88 @@ class TestMCPAndUI(unittest.TestCase):
                     hub.stop()
                     srv.shutdown()
                     srv.server_close()
+
+    def test_native_jump_and_safe_agent_launcher_security(self) -> None:
+        # 1. Strict allowlist + PID/path/SSH validation
+        agents = native_jump.list_launchable_agents()
+        self.assertTrue(any(a["key"] == "shell" and a["installed"] for a in agents))
+        self.assertFalse(native_jump.launch_new_agent("rm -rf /", str(Path.home()))["ok"])
+        self.assertFalse(native_jump.launch_new_agent("shell", "/nonexistent_caprun_dir_999")["ok"])
+        self.assertFalse(native_jump.focus_agent_window(1)["ok"])
+        self.assertFalse(native_jump.focus_agent_window(os.getpid())["ok"])
+        self.assertFalse(native_jump.open_agent_folder(os.getpid())["ok"])
+        self.assertFalse(native_jump.open_ssh_terminal("bad", "ssh://-oProxyCommand=id")["ok"])
+
+        # 2. HTTP endpoints enforce CSRF + allowlist cleanly
+        with tempfile.TemporaryDirectory(prefix="caprun-jump-", ignore_cleanup_errors=True) as tmp:
+            state_dir = str(Path(tmp) / "state")
+            srv, hub, port = create_ui_server(targets=[("local", "local")], port=0, state_dir=state_dir)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                host_hdr = f"127.0.0.1:{port}"
+                conn.request("GET", "/", headers={"Host": host_hdr})
+                html = conn.getresponse().read().decode("utf-8")
+                token = re.search(r'SESSION_TOKEN = "([^"]+)"', html).group(1)
+                auth_hdrs = {
+                    "Host": host_hdr,
+                    "Origin": f"http://{host_hdr}",
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-Caprun-Token": token,
+                    "Content-Type": "application/json",
+                }
+
+                conn.request("GET", "/api/launch/options", headers={"Host": host_hdr})
+                r_opt = conn.getresponse()
+                d_opt = json.loads(r_opt.read().decode("utf-8"))
+                self.assertEqual(r_opt.status, 200)
+                self.assertTrue(d_opt["ok"])
+                self.assertTrue(len(d_opt["agents"]) >= 1)
+                self.assertTrue(len(d_opt["recent_folders"]) >= 1)
+
+                # Missing CSRF -> 403
+                conn.request("POST", "/api/action/launch_agent", body='{"agent":"shell"}', headers={"Host": host_hdr})
+                r_no = conn.getresponse()
+                r_no.read()
+                self.assertEqual(r_no.status, 403)
+
+                # Non-whitelisted agent -> 400
+                conn.request(
+                    "POST",
+                    "/api/action/launch_agent",
+                    body='{"agent":"sh -c evil","folder":"."}',
+                    headers=auth_hdrs,
+                )
+                r_bad = conn.getresponse()
+                r_bad.read()
+                self.assertEqual(r_bad.status, 400)
+
+                # Non-agent PID focus/open_folder -> 400
+                conn.request(
+                    "POST",
+                    "/api/action/focus_agent",
+                    body=json.dumps({"target": "local", "pid": os.getpid()}),
+                    headers=auth_hdrs,
+                )
+                r_fp = conn.getresponse()
+                r_fp.read()
+                self.assertEqual(r_fp.status, 400)
+
+                conn.request(
+                    "POST",
+                    "/api/action/open_folder",
+                    body=json.dumps({"target": "local", "pid": os.getpid()}),
+                    headers=auth_hdrs,
+                )
+                r_of = conn.getresponse()
+                r_of.read()
+                self.assertEqual(r_of.status, 400)
+                conn.close()
+            finally:
+                hub.stop()
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

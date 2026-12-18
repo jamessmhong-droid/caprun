@@ -839,6 +839,10 @@ UI_HTML = r"""<!DOCTYPE html>
     flex: 1 1 150px;
     min-width: 120px;
   }
+  .setup-card > .text-input {
+    flex: 0 0 auto;
+    width: 100%;
+  }
   .select-input {
     background: #0b1120;
     border: 1px solid var(--border-hi);
@@ -865,6 +869,7 @@ UI_HTML = r"""<!DOCTYPE html>
   <div id="headline" class="headline">Connecting...</div>
   <div class="header-actions">
     <button id="demoBtn" class="btn btn-primary hidden" type="button">Try 5s OOM Demo</button>
+    <button id="launchBtn" class="btn btn-ok hidden" type="button">+ New Agent</button>
     <button id="notifyBtn" class="btn btn-ghost" type="button">🔔 Alerts</button>
     <button id="setupBtn" class="btn btn-ghost" type="button">⚙️ Setup</button>
     <button id="langBtn" class="btn btn-ghost" type="button">한국어</button>
@@ -981,6 +986,17 @@ UI_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div id="launchModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <div class="modal-dialog">
+    <div class="modal-header">
+      <div id="launchModalTitle" class="modal-title">Open New AI Agent Terminal</div>
+      <button id="launchCloseBtn" class="btn btn-ghost btn-xs" type="button">✕</button>
+    </div>
+    <div id="launchFeedback" class="modal-feedback hidden"></div>
+    <div id="launchBody" class="modal-body"></div>
+  </div>
+</div>
+
 <script nonce="__CSP_NONCE__">
 (function() {
   const SESSION_TOKEN = "__CAPRUN_TOKEN__";
@@ -1022,6 +1038,15 @@ UI_HTML = r"""<!DOCTYPE html>
       notifyEnabledToast: "Desktop alerts & gentle chime enabled (notifies when jobs finish, OOM blocks, or a working agent becomes idle).",
       notifyDisabledToast: "Alerts turned off.",
       setupBtn: "⚙️ Setup",
+      launchBtn: "+ New Agent",
+      launchModalTitle: "Open New AI Agent Terminal",
+      launchPickAgent: "1. Choose an installed coding agent",
+      launchPickFolder: "2. Choose project folder",
+      launchGoBtn: "🚀 Open in Native Terminal",
+      launchTip: "Opens a real native Terminal window in the selected folder running only verified installed agents.",
+      focusBtn: "↗ Focus",
+      sshOpenBtn: "↗ SSH",
+      folderBtn: "📁 Folder",
       setupModalTitle: "caprun Setup & Beginner Tools",
       tabSetup: "🛡️ 1-Click Setup",
       tabMachines: "🖥️ Machines",
@@ -1163,6 +1188,15 @@ UI_HTML = r"""<!DOCTYPE html>
       notifyEnabledToast: "완료·차단 알림이 켜졌습니다 (작업 완료, OOM 방어, 작업 중이던 에이전트가 입력 대기로 바뀌면 알림).",
       notifyDisabledToast: "알림이 꺼졌습니다.",
       setupBtn: "⚙️ 설정",
+      launchBtn: "+ 새 에이전트",
+      launchModalTitle: "새 AI 에이전트 터미널 열기",
+      launchPickAgent: "1. 실행할 코딩 에이전트 선택",
+      launchPickFolder: "2. 작업할 프로젝트 폴더 선택",
+      launchGoBtn: "🚀 네이티브 터미널에서 열기",
+      launchTip: "브라우저 가짜 터미널이 아닌 실제 OS 터미널 새 창으로 선택한 폴더에서 바로 에이전트를 실행합니다.",
+      focusBtn: "↗ 창으로 이동",
+      sshOpenBtn: "↗ SSH 열기",
+      folderBtn: "📁 폴더",
       setupModalTitle: "caprun 원클릭 설정 · 초보자 도구",
       tabSetup: "🛡️ 1클릭 연결",
       tabMachines: "🖥️ 기기 관리",
@@ -1460,6 +1494,10 @@ UI_HTML = r"""<!DOCTYPE html>
   let setupModalOpen = false;
   let setupTab = "setup";
   let setupData = null;
+  let launchModalOpen = false;
+  let launchData = null;
+  let launchSelectedAgent = "claude";
+  let launchFolder = "";
   let builderState = { target: "local", preset: "test", cpu: "4", mem: "8G", cmd: "pytest -q" };
   let notifyEnabled = (() => {
     try { return localStorage.getItem("caprun_notify") === "1"; } catch (_) { return false; }
@@ -1469,6 +1507,7 @@ UI_HTML = r"""<!DOCTYPE html>
   const prevAgentStates = new Map();
 
   const demoBtn = document.getElementById("demoBtn");
+  const launchBtn = document.getElementById("launchBtn");
   const notifyBtn = document.getElementById("notifyBtn");
   const setupBtn = document.getElementById("setupBtn");
   const langBtn = document.getElementById("langBtn");
@@ -1584,6 +1623,16 @@ UI_HTML = r"""<!DOCTYPE html>
   }
 
   function showToast(msg, isErr) {
+    if (launchModalOpen) {
+      const lf = document.getElementById("launchFeedback");
+      if (lf) {
+        lf.className = "modal-feedback " + (isErr ? "err-box" : "shield-box");
+        lf.textContent = msg;
+        lf.classList.remove("hidden");
+        setTimeout(() => { if (lf.textContent === msg) lf.classList.add("hidden"); }, 8000);
+        return;
+      }
+    }
     if (setupModalOpen) {
       const sf = document.getElementById("setupFeedback");
       if (sf) {
@@ -1611,7 +1660,12 @@ UI_HTML = r"""<!DOCTYPE html>
     document.documentElement.lang = lang;
     document.getElementById("brandSub").textContent = t("brandSub");
     demoBtn.textContent = t("demoBtn");
-    if (!READ_ONLY && SESSION_TOKEN) demoBtn.classList.remove("hidden");
+    launchBtn.textContent = t("launchBtn");
+    document.getElementById("launchModalTitle").textContent = t("launchModalTitle");
+    if (!READ_ONLY && SESSION_TOKEN) {
+      demoBtn.classList.remove("hidden");
+      launchBtn.classList.remove("hidden");
+    }
     updateNotifyButton();
     setupBtn.textContent = t("setupBtn");
     document.getElementById("setupModalTitle").textContent = t("setupModalTitle");
@@ -1638,6 +1692,7 @@ UI_HTML = r"""<!DOCTYPE html>
     renderBudgetPanel();
     renderDoctorPanel();
     if (setupModalOpen) renderSetupModal();
+    if (launchModalOpen) renderLaunchModal();
   }
 
   notifyBtn.addEventListener("click", async () => {
@@ -1689,7 +1744,153 @@ UI_HTML = r"""<!DOCTYPE html>
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && setupModalOpen) closeSetupModal();
+    if (ev.key === "Escape" && launchModalOpen) closeLaunchModal();
   });
+
+  async function loadLaunchOptions() {
+    try {
+      const r = await fetch("/api/launch/options");
+      launchData = await r.json();
+      const installed = (launchData.agents || []).filter(a => a.installed);
+      if (installed.length && !installed.some(a => a.key === launchSelectedAgent)) {
+        launchSelectedAgent = installed[0].key;
+      }
+      if (!launchFolder && (launchData.recent_folders || []).length) {
+        launchFolder = launchData.recent_folders[0];
+      }
+    } catch (e) {
+      launchData = { ok: false, error: String(e), agents: [], recent_folders: [] };
+    }
+    if (launchModalOpen) renderLaunchModal();
+  }
+
+  function openLaunchModal() {
+    launchModalOpen = true;
+    document.getElementById("launchModal").classList.remove("hidden");
+    renderLaunchModal();
+    loadLaunchOptions();
+  }
+
+  function closeLaunchModal() {
+    launchModalOpen = false;
+    document.getElementById("launchModal").classList.add("hidden");
+    const lf = document.getElementById("launchFeedback");
+    if (lf) { lf.classList.add("hidden"); lf.textContent = ""; }
+  }
+
+  launchBtn.addEventListener("click", openLaunchModal);
+  document.getElementById("launchCloseBtn").addEventListener("click", closeLaunchModal);
+  document.getElementById("launchModal").addEventListener("click", (ev) => {
+    if (ev.target && ev.target.id === "launchModal") closeLaunchModal();
+  });
+
+  function renderLaunchModal() {
+    const body = document.getElementById("launchBody");
+    body.replaceChildren();
+    if (!launchData) {
+      body.appendChild(el("div", "empty", t("loadingLogs")));
+      return;
+    }
+    const agCard = el("div", "setup-card");
+    agCard.appendChild(el("strong", "", t("launchPickAgent")));
+    const agRow = el("div", "toolbar-group");
+    const installed = (launchData.agents || []).filter(a => a.installed);
+    for (const ag of installed) {
+      const ch = el("button", "chip" + (launchSelectedAgent === ag.key ? " active" : ""), ag.label);
+      ch.type = "button";
+      ch.addEventListener("click", () => { launchSelectedAgent = ag.key; renderLaunchModal(); });
+      agRow.appendChild(ch);
+    }
+    agCard.appendChild(agRow);
+    body.appendChild(agCard);
+
+    const dirCard = el("div", "setup-card");
+    dirCard.appendChild(el("strong", "", t("launchPickFolder")));
+    const dirIn = document.createElement("input");
+    dirIn.type = "text";
+    dirIn.className = "text-input";
+    dirIn.value = launchFolder;
+    dirIn.placeholder = "/path/to/project";
+    dirIn.addEventListener("input", () => { launchFolder = dirIn.value; });
+    dirCard.appendChild(dirIn);
+
+    const recent = launchData.recent_folders || [];
+    if (recent.length) {
+      const fRow = el("div", "toolbar-group");
+      for (const fp of recent.slice(0, 8)) {
+        const shortName = fp.split(/[\\/]/).filter(Boolean).pop() || fp;
+        const ch = el("button", "chip chip-sm" + (launchFolder === fp ? " active" : ""), "📁 " + shortName);
+        ch.type = "button";
+        ch.title = fp;
+        ch.addEventListener("click", () => { launchFolder = fp; dirIn.value = fp; renderLaunchModal(); });
+        fRow.appendChild(ch);
+      }
+      dirCard.appendChild(fRow);
+    }
+    body.appendChild(dirCard);
+
+    const footRow = el("div", "setup-row");
+    footRow.appendChild(el("span", "section-sub", t("launchTip")));
+    const goBtn = el("button", "btn btn-primary", t("launchGoBtn"));
+    goBtn.type = "button";
+    goBtn.addEventListener("click", async () => {
+      goBtn.disabled = true;
+      try {
+        const res = await postAction("/api/action/launch_agent", {
+          agent: launchSelectedAgent,
+          folder: dirIn.value.trim()
+        });
+        if (!res.ok) {
+          showToast(res.error || "Launch failed", true);
+        } else {
+          closeLaunchModal();
+          showToast(res.message || "Launched", false);
+        }
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        goBtn.disabled = false;
+      }
+    });
+    footRow.appendChild(goBtn);
+    body.appendChild(footRow);
+  }
+
+  async function focusAgent(targetAlias, agent, btn) {
+    if (READ_ONLY || !SESSION_TOKEN) return;
+    if (btn) btn.disabled = true;
+    try {
+      const data = await postAction("/api/action/focus_agent", {
+        target: targetAlias,
+        pid: agent.pid,
+        proc_start_time: agent.proc_start_time || ""
+      });
+      if (!data.ok) showToast(data.error || "Could not focus window", true);
+      else showToast(data.message || "Focused", false);
+    } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function openAgentDir(targetAlias, agent, btn) {
+    if (READ_ONLY || !SESSION_TOKEN) return;
+    if (btn) btn.disabled = true;
+    try {
+      const data = await postAction("/api/action/open_folder", {
+        target: targetAlias,
+        pid: agent.pid,
+        proc_start_time: agent.proc_start_time || ""
+      });
+      if (!data.ok) showToast(data.error || "Could not open folder", true);
+      else showToast(data.message || "Opened folder", false);
+    } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
 
   function buildCaprunCommand() {
     const parts = ["caprun", "run"];
@@ -2442,11 +2643,32 @@ UI_HTML = r"""<!DOCTYPE html>
             leftMeta.appendChild(el("span", isStaleIdle ? "uptime-stale" : "", "⏱ " + upTxt));
           }
           foot.appendChild(leftMeta);
-          foot.appendChild(el("span", "", item.target + " · PID " + a.pid + " · " + a.proc_count + " " + t("procs")));
+          const rightBits = [item.target];
+          if (a.host_app) rightBits.push(a.host_app);
+          rightBits.push("PID " + a.pid);
+          rightBits.push(a.proc_count + " " + t("procs"));
+          foot.appendChild(el("span", "", rightBits.join(" · ")));
           tile.appendChild(foot);
 
           if (!READ_ONLY && SESSION_TOKEN) {
             const ctrls = el("div", "agent-controls");
+            const isLocalTgt = item.target === "local";
+            const tgtOs = (latestPayload && latestPayload.targets && latestPayload.targets[item.target] && latestPayload.targets[item.target].host && latestPayload.targets[item.target].host.os) || "";
+            const canFocus = !isLocalTgt || Boolean(a.host_app || a.tty || tgtOs === "win32");
+            if (canFocus) {
+              const focusB = el("button", "btn btn-xs btn-ok", isLocalTgt ? t("focusBtn") : t("sshOpenBtn"));
+              focusB.type = "button";
+              focusB.addEventListener("click", () => focusAgent(item.target, a, focusB));
+              ctrls.appendChild(focusB);
+            }
+
+            if (isLocalTgt && a.cwd_path) {
+              const dirB = el("button", "btn btn-xs btn-ghost", t("folderBtn"));
+              dirB.type = "button";
+              dirB.addEventListener("click", () => openAgentDir(item.target, a, dirB));
+              ctrls.appendChild(dirB);
+            }
+
             const prBtn = el("button", "btn btn-xs " + (isPaused ? "btn-ok" : "btn-ghost"), isPaused ? t("resumeBtn") : t("pauseBtn"));
             prBtn.type = "button";
             prBtn.addEventListener("click", () => controlAgent(item.target, a, isPaused ? "resume" : "pause", prBtn));
@@ -2496,6 +2718,13 @@ UI_HTML = r"""<!DOCTYPE html>
         ch.appendChild(el("span", "meta", fmtBytes(a.rss_bytes) + " · " + Number(a.cpu_pct || 0).toFixed(0) + "% · " + a.proc_count + "p"));
         if (a.activity === "working") {
           ch.appendChild(el("span", "pill pill-ok", t("working")));
+        }
+        if (!READ_ONLY && SESSION_TOKEN && item.target === "local") {
+          const fb = el("button", "btn btn-xs btn-ghost", "↗");
+          fb.type = "button";
+          fb.title = t("focusBtn");
+          fb.addEventListener("click", () => focusAgent(item.target, a, fb));
+          ch.appendChild(fb);
         }
         strip.appendChild(ch);
       }

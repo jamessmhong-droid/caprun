@@ -1221,7 +1221,7 @@ def pgid_is_alive(pgid: int) -> bool:
 # Live Coding Agent Auto-Detection (Zero-Config Visibility across macOS/Linux/Win)
 # ---------------------------------------------------------------------------
 
-_DETECTED_CWD_CACHE: Dict[int, Tuple[float, str]] = {}
+_DETECTED_CWD_CACHE: Dict[int, Tuple[float, str, str]] = {}
 _SENSITIVE_ARG_RE = re.compile(
     r"((?:--?(?:api[-_]?key|token|secret|password|passwd|auth|bearer)[=\s]+)\S+|[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH)\s*=\S+)",
     re.IGNORECASE,
@@ -1496,35 +1496,41 @@ def _decode_lsof_name(raw: str) -> str:
         out.extend(raw[i].encode("utf-8"))
         i += 1
     return unicodedata.normalize("NFC", out.decode("utf-8", errors="replace"))
-def _read_agent_cwds(pids: Sequence[int]) -> Dict[int, str]:
-    """Return {pid: folder_basename} quickly (cached 5s on macOS, direct /proc on Linux)."""
-    out: Dict[int, str] = {}
+def _read_agent_cwds(pids: Sequence[int]) -> Tuple[Dict[int, str], Dict[int, str]]:
+    """Return ({pid: display_name}, {pid: full_cwd_path}) cached 5s on macOS, /proc on Linux."""
+    names: Dict[int, str] = {}
+    fulls: Dict[int, str] = {}
     if not pids or IS_WINDOWS:
-        return out
+        return (names, fulls)
     now = time.monotonic()
+    home_s = unicodedata.normalize("NFC", str(Path.home()))
     if sys.platform == "linux":
         for p in pids:
             try:
                 target = unicodedata.normalize("NFC", os.readlink(f"/proc/{p}/cwd"))
-                name = os.path.basename(target.rstrip("/")) or target
-                out[p] = name
+                if target and target != "/":
+                    fulls[p] = target
+                    names[p] = "~" if target == home_s else (os.path.basename(target.rstrip("/")) or target)
             except OSError:
                 pass
-        return out
-    # macOS: cache per-PID cwd for 5s and query only uncached agent PIDs in one lsof call
+        return (names, fulls)
+    # macOS: cache per-PID (ts, full_path, display_name) for 5s and query only uncached PIDs in one lsof call
     missing: List[int] = []
     for p in pids:
         hit = _DETECTED_CWD_CACHE.get(p)
         if hit and (now - hit[0]) < 5.0:
             if hit[1]:
-                out[p] = hit[1]
+                fulls[p] = hit[1]
+            if hit[2]:
+                names[p] = hit[2]
         else:
             missing.append(p)
     if missing:
         pid_arg = ",".join(str(p) for p in missing[:24])
         rc, lout, _ = _run_cmd(["lsof", "-a", "-d", "cwd", "-Fn", "-p", pid_arg], env=_c_locale_env(), timeout=2.0)
         cur_p = 0
-        found: Dict[int, str] = {}
+        found_full: Dict[int, str] = {}
+        found_name: Dict[int, str] = {}
         if rc == 0:
             for line in lout.splitlines():
                 if line.startswith("p") and line[1:].isdigit():
@@ -1532,22 +1538,72 @@ def _read_agent_cwds(pids: Sequence[int]) -> Dict[int, str]:
                 elif line.startswith("n") and cur_p:
                     path_s = _decode_lsof_name(line[1:].strip())
                     if path_s and path_s != "/":
-                        home_s = unicodedata.normalize("NFC", str(Path.home()))
+                        found_full[cur_p] = path_s
                         if path_s == home_s:
-                            found[cur_p] = "~"
+                            found_name[cur_p] = "~"
                         else:
-                            found[cur_p] = os.path.basename(path_s.rstrip("/")) or path_s
+                            found_name[cur_p] = os.path.basename(path_s.rstrip("/")) or path_s
         for p in missing:
-            val = found.get(p, "")
-            _DETECTED_CWD_CACHE[p] = (now, val)
-            if val:
-                out[p] = val
+            fp = found_full.get(p, "")
+            nm = found_name.get(p, "")
+            _DETECTED_CWD_CACHE[p] = (now, fp, nm)
+            if fp:
+                fulls[p] = fp
+            if nm:
+                names[p] = nm
         # Bound cache size
         if len(_DETECTED_CWD_CACHE) > 256:
             cutoff = now - 30.0
-            for k in [k for k, (ts, _) in _DETECTED_CWD_CACHE.items() if ts < cutoff]:
+            for k in [k for k, (ts, _, _) in _DETECTED_CWD_CACHE.items() if ts < cutoff]:
                 _DETECTED_CWD_CACHE.pop(k, None)
-    return out
+    return (names, fulls)
+
+
+def _detect_host_app(pid: int, procs: Dict[int, Dict[str, Any]], *, kind: str = "cli") -> str:
+    """Walk ancestor PIDs to identify owning terminal or desktop host app (e.g. Terminal, iTerm2, Claude, Cursor)."""
+    start_pid = int(procs[pid].get("ppid") or 0) if (kind == "cli" and pid in procs) else pid
+    cur = start_pid
+    seen = set()
+    for _ in range(16):
+        if cur <= 1 or cur in seen or cur not in procs:
+            break
+        seen.add(cur)
+        comm = str(procs[cur].get("comm") or "")
+        low = comm.lower()
+        if (
+            ".app/" in comm
+            and "helper" not in low
+            and ".framework/" not in low
+            and "/library/application support/" not in low
+        ):
+            before = comm.split(".app/", 1)[0]
+            app_name = before.rsplit("/", 1)[-1]
+            if app_name:
+                return app_name
+        base = _strip_exe_name(comm)
+        for key, label in (
+            ("terminal", "Terminal"),
+            ("iterm2", "iTerm2"),
+            ("ghostty", "Ghostty"),
+            ("warp", "Warp"),
+            ("wezterm-gui", "WezTerm"),
+            ("wezterm", "WezTerm"),
+            ("alacritty", "Alacritty"),
+            ("kitty", "kitty"),
+            ("windowsterminal", "Windows Terminal"),
+            ("code", "VS Code"),
+            ("cursor", "Cursor"),
+            ("antigravity", "Antigravity"),
+            ("windsurf", "Windsurf"),
+            ("tmux", "tmux"),
+        ):
+            if base == key:
+                return label
+        nxt = int(procs[cur].get("ppid") or 0)
+        if nxt == cur:
+            break
+        cur = nxt
+    return ""
 
 
 def _parse_ps_etime(raw: str) -> int:
@@ -1636,6 +1692,7 @@ def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Lis
                                 "cpu": 0.0,
                                 "stat": "R",
                                 "uptime_s": 0,
+                                "tty": "",
                                 "comm": exe,
                                 "args": exe,
                             }
@@ -1670,6 +1727,8 @@ def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Lis
             "-o",
             "etime=",
             "-o",
+            "tty=",
+            "-o",
             "comm=",
         ],
         env=ps_env,
@@ -1678,8 +1737,8 @@ def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Lis
     if rc1 != 0:
         return ({}, {})
     for line in out1.splitlines():
-        parts = line.split(None, 6)
-        if len(parts) < 7:
+        parts = line.split(None, 7)
+        if len(parts) < 8:
             continue
         try:
             pid_i = int(parts[0])
@@ -1688,7 +1747,9 @@ def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Lis
             cpu_p = float(parts[3])
             stat_s = parts[4].strip()
             uptime_s = _parse_ps_etime(parts[5])
-            comm_s = parts[6].strip()
+            tty_raw = parts[6].strip()
+            tty_s = "" if tty_raw in ("?", "??", "-") else tty_raw
+            comm_s = parts[7].strip()
         except ValueError:
             continue
         procs[pid_i] = {
@@ -1698,6 +1759,7 @@ def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Lis
             "cpu": cpu_p,
             "stat": stat_s,
             "uptime_s": uptime_s,
+            "tty": tty_s,
             "comm": comm_s,
             "args": comm_s,
         }
@@ -1768,9 +1830,9 @@ def detect_live_agents(
     if not final_roots:
         return []
 
-    # 2. Fetch working directory basenames for CLI agents (fast cached lsof on macOS, /proc on Linux)
+    # 2. Fetch working directory basenames & full paths for CLI agents
     cli_pids = [p for p, (_, _, kind) in final_roots.items() if kind == "cli"]
-    cwd_map = _read_agent_cwds(cli_pids)
+    cwd_map, cwd_full_map = _read_agent_cwds(cli_pids)
 
     # 3. Roll up descendant RSS/CPU without crossing into nested agent roots or caprun-managed trees
     results: List[Dict[str, Any]] = []
@@ -1840,10 +1902,13 @@ def detect_live_agents(
                 "pid": rpid,
                 "proc_start_time": start_tok,
                 "uptime_s": uptime_s,
+                "tty": str(procs[rpid].get("tty") or ""),
+                "host_app": _detect_host_app(rpid, procs, kind=kind),
                 "agent_name": agent_key,
                 "display_name": display_name,
                 "kind": kind,
                 "project_name": cwd_map.get(rpid, ""),
+                "cwd_path": cwd_full_map.get(rpid, ""),
                 "proc_count": len(tree),
                 "rss_bytes": total_rss,
                 "cpu_pct": round(total_cpu, 1),
