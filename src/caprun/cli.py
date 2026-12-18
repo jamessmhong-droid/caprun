@@ -27,6 +27,7 @@ from . import __version__
 from .config import (
     SAMPLE_CONFIG_TOML,
     ConfigError,
+    get_custom_agents,
     get_presets,
     load_effective_config,
     resolve_env_passthrough,
@@ -221,9 +222,25 @@ def _render_status_table(snap: Dict[str, Any], target_label: str) -> str:
         )
 
     detected = snap.get("detected_agents") or []
+    detected_llms = snap.get("detected_llms") or []
     running = snap.get("running") or []
     queued = snap.get("queued") or []
     recent = snap.get("recent") or []
+
+    if detected_llms:
+        lines.append(f"\nLOCAL LLM SERVERS ({len(detected_llms)} auto-detected):")
+        for m in detected_llms:
+            model_s = f" · {m['model']}" if m.get("model") else ""
+            port_s = f" :{m['port']}" if m.get("port") else ""
+            gpu_s = (
+                f"  VRAM {format_bytes(m['vram_bytes'])} (GPU {','.join(str(g['index']) for g in m.get('gpus') or [])})"
+                if m.get("vram_bytes")
+                else ""
+            )
+            lines.append(
+                f"  [{m.get('display_name', m['engine'])}]{model_s}{port_s}  "
+                f"RAM {format_bytes(m.get('rss_bytes'))}{gpu_s}  {m.get('cpu_pct', 0):.0f}% CPU"
+            )
 
     if detected:
         cli_det = [a for a in detected if a.get("kind") == "cli"]
@@ -449,10 +466,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     _, cfg = load_effective_config(Path.cwd())
     target_alias, target_uri = resolve_target(args.target, cfg)
+    custom_agents = get_custom_agents(cfg) or None
     tr = TargetTransport(target_uri, state_dir=args.state_dir)
     if args.watch:
         try:
-            for snap in tr.stream_status(interval_s=args.interval, limit=args.limit):
+            for snap in tr.stream_status(interval_s=args.interval, limit=args.limit, custom_agents=custom_agents):
                 if args.json:
                     sys.stdout.write(json.dumps(snap, ensure_ascii=False) + "\n")
                     sys.stdout.flush()
@@ -464,7 +482,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             return 0
         return 0
 
-    res = tr.call("status", {"limit": args.limit, "ensure_dispatch": True}, timeout=20.0)
+    req_s: Dict[str, Any] = {"limit": args.limit, "ensure_dispatch": True}
+    if custom_agents:
+        req_s["custom_agents"] = custom_agents
+    res = tr.call("status", req_s, timeout=20.0)
     if args.json:
         _print_json(res)
     else:
@@ -729,6 +750,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
         open_browser=(not args.no_open),
         read_only=bool(getattr(args, "read_only", False)),
         auto_port=(not explicit_port),
+        custom_agents=get_custom_agents(cfg),
     )
 
 

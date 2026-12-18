@@ -259,9 +259,17 @@ class TargetTransport:
             )
         raise TransportError(f"Remote worker ({self.ssh_host}) failed after retry")
 
-    def stream_status(self, *, interval_s: float = 1.0, limit: int = 25) -> Iterator[Dict[str, Any]]:
+    def stream_status(
+        self,
+        *,
+        interval_s: float = 1.0,
+        limit: int = 25,
+        custom_agents: Optional[List[Dict[str, str]]] = None,
+    ) -> Iterator[Dict[str, Any]]:
         """Yield 1Hz live status snapshots; raises TransportError with stderr tail on non-zero EOF."""
-        req = {"interval_s": interval_s, "limit": limit}
+        req: Dict[str, Any] = {"interval_s": interval_s, "limit": limit}
+        if custom_agents:
+            req["custom_agents"] = custom_agents
         raw_in = (json.dumps(req, ensure_ascii=True) + "\n").encode("ascii")
 
         if not self.is_remote:

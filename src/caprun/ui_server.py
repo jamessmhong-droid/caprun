@@ -50,9 +50,15 @@ DEMO_RUNAWAY_CODE = (
 class TargetHub:
     """Maintains latest 1Hz snapshots across 1..N targets with backoff and staleness tracking."""
 
-    def __init__(self, targets: List[Tuple[str, str]], state_dir: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        targets: List[Tuple[str, str]],
+        state_dir: Optional[str] = None,
+        custom_agents: Optional[List[Dict[str, str]]] = None,
+    ) -> None:
         self.targets = targets
         self.state_dir = state_dir
+        self.custom_agents = list(custom_agents or [])
         self.transports: Dict[str, TargetTransport] = {
             alias: TargetTransport(uri, state_dir=state_dir) for alias, uri in targets
         }
@@ -88,7 +94,7 @@ class TargetHub:
         while not self._stop.is_set():
             got_any = False
             try:
-                for snap in tr.stream_status(interval_s=1.0, limit=20):
+                for snap in tr.stream_status(interval_s=1.0, limit=20, custom_agents=self.custom_agents or None):
                     if self._stop.is_set():
                         return
                     got_any = True
@@ -176,6 +182,73 @@ class TargetHub:
                 },
                 timeout=15.0,
             )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def retry_job(self, target_alias: str, job_id: str, *, mem_multiplier: float = 2.0) -> Dict[str, Any]:
+        tr = self.transports.get(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        try:
+            return tr.call(
+                "retry_job",
+                {"job_id": job_id, "mem_multiplier": float(mem_multiplier)},
+                timeout=20.0,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def set_queue_paused(self, target_alias: str, *, paused: bool) -> Dict[str, Any]:
+        tr = self.transports.get(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        try:
+            return tr.call("set_queue_paused", {"paused": bool(paused)}, timeout=15.0)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def set_budget(
+        self,
+        target_alias: str,
+        *,
+        max_cpu: Optional[int] = None,
+        ram_reserve: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        tr = self.transports.get(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        req: Dict[str, Any] = {}
+        if max_cpu is not None:
+            req["max_cpu"] = max(1, int(max_cpu))
+        if ram_reserve is not None and str(ram_reserve).strip():
+            req["ram_reserve"] = str(ram_reserve).strip()
+        try:
+            return tr.call("set_budget", req, timeout=15.0)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def control_agent(
+        self,
+        target_alias: str,
+        *,
+        op: str,
+        pid: int,
+        proc_start_time: str = "",
+        child_pid: int = 0,
+    ) -> Dict[str, Any]:
+        tr = self.transports.get(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        req: Dict[str, Any] = {
+            "op": op,
+            "pid": int(pid),
+            "proc_start_time": str(proc_start_time or ""),
+            "child_pid": int(child_pid or 0),
+        }
+        if self.custom_agents:
+            req["custom_agents"] = self.custom_agents
+        try:
+            return tr.call("control_agent", req, timeout=15.0)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -299,7 +372,15 @@ def make_handler(
             if not self._validate_request_security(require_csrf=True):
                 return
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path not in ("/api/action/cancel", "/api/action/demo"):
+            allowed_post = {
+                "/api/action/cancel",
+                "/api/action/demo",
+                "/api/action/retry",
+                "/api/action/queue",
+                "/api/action/budget",
+                "/api/action/agent",
+            }
+            if parsed.path not in allowed_post:
                 self.send_error(HTTPStatus.NOT_FOUND, "Not found")
                 return
             try:
@@ -331,6 +412,73 @@ def make_handler(
             if parsed.path == "/api/action/demo":
                 target = str(payload.get("target") or "").strip()
                 res = hub.launch_oom_demo(target)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/retry":
+                target = str(payload.get("target") or "").strip()
+                job_id = str(payload.get("job_id") or "").strip()
+                if not target or not job_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing target or job_id"})
+                    return
+                try:
+                    mult = float(payload.get("mem_multiplier", 2.0))
+                except (TypeError, ValueError):
+                    mult = 2.0
+                res = hub.retry_job(target, job_id, mem_multiplier=mult)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/queue":
+                target = str(payload.get("target") or "").strip()
+                if not target:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing target"})
+                    return
+                res = hub.set_queue_paused(target, paused=bool(payload.get("paused", False)))
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/budget":
+                target = str(payload.get("target") or "").strip()
+                if not target:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing target"})
+                    return
+                raw_cpu = payload.get("max_cpu")
+                max_cpu: Optional[int] = None
+                if raw_cpu is not None and str(raw_cpu).strip() != "":
+                    try:
+                        max_cpu = int(raw_cpu)
+                    except (TypeError, ValueError):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid max_cpu"})
+                        return
+                ram_res = payload.get("ram_reserve")
+                res = hub.set_budget(
+                    target,
+                    max_cpu=max_cpu,
+                    ram_reserve=str(ram_res) if ram_res is not None else None,
+                )
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/agent":
+                target = str(payload.get("target") or "").strip()
+                op = str(payload.get("op") or "").strip().lower()
+                try:
+                    pid = int(payload.get("pid") or 0)
+                    child_pid = int(payload.get("child_pid") or 0)
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid pid"})
+                    return
+                if not target or not op or pid <= 1:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing target, op, or pid"})
+                    return
+                res = hub.control_agent(
+                    target,
+                    op=op,
+                    pid=pid,
+                    proc_start_time=str(payload.get("proc_start_time") or ""),
+                    child_pid=child_pid,
+                )
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
@@ -422,9 +570,10 @@ def create_ui_server(
     state_dir: Optional[str] = None,
     read_only: bool = False,
     auto_port: bool = False,
+    custom_agents: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[ThreadingHTTPServer, TargetHub, int]:
     """Bind server FIRST, wire actual port into Host validator, THEN start TargetHub."""
-    hub = TargetHub(targets, state_dir=state_dir)
+    hub = TargetHub(targets, state_dir=state_dir, custom_agents=custom_agents)
     candidates = [port]
     if auto_port and port > 0:
         candidates.extend(range(port + 1, min(65535, port + 20)))
@@ -456,10 +605,16 @@ def run_ui_server(
     open_browser: bool = True,
     read_only: bool = False,
     auto_port: bool = False,
+    custom_agents: Optional[List[Dict[str, str]]] = None,
 ) -> int:
     try:
         server, hub, actual_port = create_ui_server(
-            targets=targets, port=port, state_dir=state_dir, read_only=read_only, auto_port=auto_port
+            targets=targets,
+            port=port,
+            state_dir=state_dir,
+            read_only=read_only,
+            auto_port=auto_port,
+            custom_agents=custom_agents,
         )
     except OSError as exc:
         sys.stderr.write(

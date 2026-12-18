@@ -143,6 +143,24 @@ def get_presets(cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return merged
 
 
+def get_custom_agents(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Parse optional `[agents.<key>]` custom agent detectors from config.toml."""
+    raw = cfg.get("agents") or {}
+    out: List[Dict[str, str]] = []
+    if not isinstance(raw, dict):
+        return out
+    for key, spec in raw.items():
+        if isinstance(spec, str):
+            out.append({"key": str(key).lower(), "match": spec, "label": str(key), "kind": "cli"})
+        elif isinstance(spec, dict):
+            match_pat = str(spec.get("match") or key).strip()
+            label = str(spec.get("label") or key).strip()
+            kind = str(spec.get("kind") or "cli").strip().lower()
+            if match_pat:
+                out.append({"key": str(key).lower(), "match": match_pat, "label": label, "kind": kind})
+    return out
+
+
 def resolve_shared_links(
     cfg: Dict[str, Any],
     target_alias: str,

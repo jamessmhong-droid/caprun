@@ -413,6 +413,66 @@ class TestMCPAndUI(unittest.TestCase):
                 else:
                     os.environ["XDG_CONFIG_HOME"] = old_xdg
 
+    def test_universal_agents_llm_detector_and_direct_control_security(self) -> None:
+        # 1. Universal coding agents (Pi, OpenClaw, Grok, Windsurf, Amp, Goose, Qwen, Python shebang, custom)
+        self.assertEqual(
+            worker._classify_agent_proc("/usr/bin/node", "/usr/bin/node /opt/lib/@mariozechner/pi-coding-agent/dist/cli.js"),
+            ("pi", "Pi", "cli"),
+        )
+        self.assertIsNone(worker._classify_agent_proc("/usr/bin/pip", "/usr/bin/pip install requests"))
+        self.assertIsNone(worker._classify_agent_proc("/sbin/ping", "/sbin/ping 1.1.1.1"))
+        self.assertEqual(
+            worker._classify_agent_proc("/usr/bin/python3", "/usr/bin/python3 /usr/local/bin/openclaw"),
+            ("openclaw", "OpenClaw", "cli"),
+        )
+        self.assertEqual(
+            worker._classify_agent_proc("/usr/local/bin/grok", "/usr/local/bin/grok chat"),
+            ("grok", "Grok CLI", "cli"),
+        )
+        self.assertEqual(
+            worker._classify_agent_proc(
+                "/opt/custom/mybot",
+                "/opt/custom/mybot --serve",
+                custom_agents=[{"key": "mybot", "match": "mybot", "label": "MyBot"}],
+            ),
+            ("mybot", "MyBot", "cli"),
+        )
+
+        # 2. Local LLM engine classifier + model/port extraction
+        self.assertEqual(
+            worker._classify_llm_proc("/data/bin/basalt", "/data/bin/basalt --serve --model /m/Mistral-5.basalt --port 8094"),
+            ("basalt", "Basalt"),
+        )
+        self.assertEqual(
+            worker._extract_llm_model_and_port("/data/bin/basalt --serve --model /m/Mistral-5.basalt --port 8094", "basalt"),
+            ("Mistral-5", 8094),
+        )
+        self.assertEqual(worker._classify_llm_proc("/usr/local/bin/omlx-server", "omlx-server"), ("omlx", "oMLX Server"))
+        self.assertEqual(
+            worker._classify_llm_proc("/usr/bin/python3", "/usr/bin/python3 -m vllm.entrypoints.openai.api_server --model Qwen/Qwen3-32B --port 8000"),
+            ("vllm", "vLLM"),
+        )
+        self.assertEqual(
+            worker._extract_llm_model_and_port("vllm serve Qwen/Qwen3-32B --port 8000", "vllm"),
+            ("Qwen/Qwen3-32B", 8000),
+        )
+
+        # 3. Direct control safety boundaries: refuse self, PID 1, unsafe custom_agents
+        with tempfile.TemporaryDirectory(prefix="caprun-ctrl-", ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp) / "state"
+            self.assertFalse(worker.handle_rpc("control_agent", {"op": "pause", "pid": os.getpid()}, root)["ok"])
+            self.assertFalse(worker.handle_rpc("control_agent", {"op": "terminate", "pid": 1}, root)["ok"])
+            self.assertIsNone(worker._sanitize_custom_agents([{"key": "x", "match": "python"}, {"key": "y", "match": "ollama"}]))
+
+            # 4. Queue pause / resume RPC
+            self.assertTrue(worker.handle_rpc("set_queue_paused", {"paused": True}, root)["ok"])
+            st1 = worker.handle_rpc("status", {}, root)
+            self.assertTrue(st1["host"]["queue_paused"])
+            self.assertIn("detected_llms", st1)
+            self.assertTrue(worker.handle_rpc("set_queue_paused", {"paused": False}, root)["ok"])
+            st2 = worker.handle_rpc("status", {}, root)
+            self.assertFalse(st2["host"]["queue_paused"])
+
 
 if __name__ == "__main__":
     unittest.main()

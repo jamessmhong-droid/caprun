@@ -576,6 +576,111 @@ UI_HTML = r"""<!DOCTYPE html>
     gap: 8px;
     flex-wrap: wrap;
   }
+  /* Direct Control Bars & Local LLM Cards */
+  .agent-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-top: 4px;
+    border-top: 1px dashed rgba(36, 50, 74, 0.7);
+  }
+  .btn-xs {
+    padding: 3px 8px;
+    font-size: 11.5px;
+    border-radius: 6px;
+  }
+  .btn-ok {
+    background: var(--ok-soft);
+    border-color: rgba(34, 197, 94, 0.45);
+    color: #4ade80;
+  }
+  .btn-ok:hover { background: rgba(34, 197, 94, 0.24); color: #fff; }
+  .btn-warn {
+    background: var(--warn-soft);
+    border-color: rgba(245, 158, 11, 0.45);
+    color: #fcd34d;
+  }
+  .btn-warn:hover { background: rgba(245, 158, 11, 0.25); color: #fff; }
+  .machine-ctrl-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin: 0 0 9px;
+  }
+  .budget-box {
+    background: #0b1120;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 10px;
+    margin-bottom: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .budget-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .budget-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .budget-input {
+    width: 62px;
+    background: var(--panel-2);
+    border: 1px solid var(--border-hi);
+    border-radius: 6px;
+    color: var(--text);
+    padding: 3px 6px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .llm-item {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-left: 4px solid #6366f1;
+    border-radius: 9px;
+    padding: 9px 11px;
+    margin-bottom: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .llm-item:last-child { margin-bottom: 0; }
+  .llm-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .llm-model {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: #c7d2fe;
+    word-break: break-all;
+  }
+  .llm-meta {
+    font-size: 11.5px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .agent-tile.paused {
+    border-color: rgba(245, 158, 11, 0.55);
+    background: rgba(245, 158, 11, 0.06);
+  }
 </style>
 </head>
 <body>
@@ -662,7 +767,19 @@ UI_HTML = r"""<!DOCTYPE html>
           <div class="section-title"><span id="machinesTitle">Machine Health</span></div>
           <span id="machinesSub" class="section-sub">CPU · RAM · GPU</span>
         </div>
+        <div id="budgetPanel" class="hidden"></div>
         <div id="targetsContainer"></div>
+      </section>
+
+      <section class="card" id="llmSection">
+        <div class="section-head">
+          <div class="section-title">
+            <span id="llmTitle">Local LLM Servers</span>
+            <span id="llmBadge" class="pill pill-muted">0</span>
+          </div>
+          <span id="llmSub" class="section-sub">Auto-detected</span>
+        </div>
+        <div id="llmContainer"></div>
       </section>
 
       <section class="card">
@@ -722,7 +839,27 @@ UI_HTML = r"""<!DOCTYPE html>
       stopConfirm: "Stop this job now?",
       oomSaved: "Blocked runaway at RAM cap — sibling agents stayed safe",
       vramSaved: "Blocked runaway at VRAM cap — resident LLMs stayed safe",
-      otherApps: "Other apps / Resident LLMs",
+      otherApps: "Other apps",
+      localLlms: "Local LLMs",
+      llmTitle: "Local LLM Servers",
+      llmSub: "Auto-detected (RAM & GPU VRAM)",
+      llmEmpty: "No local LLM servers detected (Ollama, LM Studio, llama.cpp, vLLM, MLX, Basalt).",
+      paused: "Paused",
+      pauseBtn: "⏸ Pause",
+      resumeBtn: "▶ Resume",
+      stopChildBtn: "🛑 Stop task",
+      termBtn: "✕ End",
+      confirmTermQ: "End agent?",
+      confirmYes: "Confirm",
+      confirmNo: "Cancel",
+      retry2xBtn: "🔄 Retry (2× RAM)",
+      queuePauseBtn: "⏸ Pause Queue",
+      queueResumeBtn: "▶ Resume Queue",
+      queuePausedTag: "Queue Paused",
+      budgetBtn: "⚙️ Budget",
+      budgetCpu: "Max CPU",
+      budgetReserve: "RAM reserve",
+      applyBtn: "Apply",
       free: "Free",
       stateLabels: {
         running: "Running",
@@ -789,7 +926,27 @@ UI_HTML = r"""<!DOCTYPE html>
       stopConfirm: "이 작업을 지금 중지할까요?",
       oomSaved: "메모리 폭주 차단됨 — 내 PC와 다른 에이전트 무영향",
       vramSaved: "GPU VRAM 폭주 차단됨 — 상주 LLM 무영향",
-      otherApps: "기타 앱 / 상주 LLM",
+      otherApps: "기타 앱",
+      localLlms: "로컬 LLM",
+      llmTitle: "로컬 LLM 서버",
+      llmSub: "자동 감지 (RAM · GPU VRAM)",
+      llmEmpty: "감지된 로컬 LLM 서버가 없습니다 (Ollama, oMLX, Basalt, llama.cpp, vLLM 등).",
+      paused: "일시정지됨",
+      pauseBtn: "⏸ 일시정지",
+      resumeBtn: "▶ 재개",
+      stopChildBtn: "🛑 작업만 중지",
+      termBtn: "✕ 종료",
+      confirmTermQ: "에이전트 종료?",
+      confirmYes: "확인",
+      confirmNo: "취소",
+      retry2xBtn: "🔄 2배 RAM 재실행",
+      queuePauseBtn: "⏸ 큐 일시정지",
+      queueResumeBtn: "▶ 큐 재개",
+      queuePausedTag: "큐 일시정지됨",
+      budgetBtn: "⚙️ 예산",
+      budgetCpu: "CPU 상한",
+      budgetReserve: "RAM 여유예약",
+      applyBtn: "적용",
       free: "여유",
       stateLabels: {
         running: "실행 중",
@@ -834,9 +991,20 @@ UI_HTML = r"""<!DOCTYPE html>
     gemini: "#a855f7",
     antigravity: "#06b6d4",
     cursor: "#10b981",
+    windsurf: "#14b8a6",
+    kiro: "#8b5cf6",
     hermes: "#eab308",
+    openclaw: "#f43f5e",
+    pi: "#22d3ee",
+    grok: "#e2e8f0",
+    amp: "#fb7185",
+    goose: "#34d399",
+    qwen: "#60a5fa",
+    droid: "#a3e635",
+    cline: "#c084fc",
+    roo: "#facc15",
     opencode: "#ec4899",
-    aider: "#14b8a6",
+    aider: "#2dd4bf",
     human: "#64748b"
   };
 
@@ -870,7 +1038,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
   function fmtTime(ts) {
     if (!ts) return "";
-    return new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
+    return new Date(ts * 1000).toLocaleTimeString(lang === "ko" ? "ko-KR" : "en-US", { hour12: false });
   }
 
   function stripAnsi(s) {
@@ -892,12 +1060,25 @@ UI_HTML = r"""<!DOCTYPE html>
     if (m) return "⏱ " + m[1] + " 작업(" + m[2] + ") 시간 초과 (" + m[3] + ")";
     m = s.match(/^(\S+)\s+started\s+(.+?)\s+\(([^)]+)\)$/);
     if (m) return "▶ " + m[1] + " 시작 (" + m[3] + ")";
+    m = s.match(/^(\S+)\s+queued\s+(.+?)\s+\(([^)]+)\)$/);
+    if (m) return "⏳ " + m[1] + " 대기 등록 (" + m[3] + ")";
+    m = s.match(/^Paused\s+(.+?)\s+\(PID\s+(\d+),\s*(\d+)\s*proc\(s\)\)$/i);
+    if (m) return "⏸ " + m[1] + " 일시정지됨 (PID " + m[2] + ", " + m[3] + "개 프로세스)";
+    m = s.match(/^Resumed\s+(.+?)\s+\(PID\s+(\d+),\s*(\d+)\s*proc\(s\)\)$/i);
+    if (m) return "▶ " + m[1] + " 재개됨 (PID " + m[2] + ")";
+    m = s.match(/^Stopped child task \(PID (\d+)\) under (.+?) \(agent kept alive\)$/i);
+    if (m) return "🛑 " + m[2] + " 하위 작업(PID " + m[1] + ")만 중지됨 (에이전트 유지)";
+    m = s.match(/^Terminated\s+(.+?)\s+\(PID\s+(\d+)\)\s+by human control$/i);
+    if (m) return "✕ " + m[1] + " 종료됨 (PID " + m[2] + ")";
+    if (/^Queue paused by human/i.test(s)) return "⏸ 큐 일시정지됨 (새 작업 진입 대기)";
+    if (/^Queue resumed by human/i.test(s)) return "▶ 큐 재개됨";
     return s;
   }
 
   function localizeWait(msg) {
     const s = String(msg || "");
     if (lang !== "ko") return s;
+    if (/^Queue paused by user$/i.test(s)) return "사용자가 큐를 일시정지함 (재개 버튼 클릭 시 시작)";
     let m = s.match(/^Waiting for GPU VRAM:\s*needs\s+(\S+),\s*max\s+(\S+)\s+free\s+\(([^)]+)\)/i);
     if (m) return "GPU VRAM 여유 대기 중: " + m[1] + " 필요, 현재 최대 " + m[2] + " 여유 (" + m[3].replace("external", "상주 앱") + ")";
     m = s.match(/^Waiting for RAM:\s*needs\s+(\S+),\s*(\S+)\s+available/i);
@@ -914,8 +1095,9 @@ UI_HTML = r"""<!DOCTYPE html>
     const low = cmd.toLowerCase();
     const isKo = lang === "ko";
     if (job.preset === "demo") {
-      if (low.includes("150")) return isKo ? "🛡️ 데모: 메모리 폭주 테스트 (64M 제한 → 150M 시도)" : "🛡️ Demo: Runaway memory test (150M in 64M cap)";
-      return isKo ? "🛡️ 데모: 정상 에이전트 생존 테스트 (128M 제한)" : "🛡️ Demo: Healthy sibling agent (128M cap)";
+      const capS = fmtBytes(job.req_mem_bytes);
+      if (low.includes("150")) return isKo ? "🛡️ 데모: 메모리 폭주 테스트 (" + capS + " 제한 → 150M 시도)" : "🛡️ Demo: Runaway memory test (150M in " + capS + " cap)";
+      return isKo ? "🛡️ 데모: 정상 에이전트 생존 테스트 (" + capS + " 제한)" : "🛡️ Demo: Healthy sibling agent (" + capS + " cap)";
     }
     if (low.includes("pytest") || low.includes("unittest")) return isKo ? "🧪 Python 테스트 실행" : "🧪 Running Python tests";
     if (low.includes("cargo test")) return isKo ? "🧪 Rust 테스트 실행" : "🧪 Running Rust tests";
@@ -941,6 +1123,9 @@ UI_HTML = r"""<!DOCTYPE html>
   let selectedKey = null;
   let logReqSeq = 0;
   let cachedLogs = { key: null, text: "", error: "" };
+  let activeBudgetTarget = null;
+  let confirmTermKey = null;
+  let lastConnState = "live";
 
   const demoBtn = document.getElementById("demoBtn");
   const langBtn = document.getElementById("langBtn");
@@ -979,7 +1164,11 @@ UI_HTML = r"""<!DOCTYPE html>
     document.getElementById("recentTitle").textContent = t("recentTitle");
     document.getElementById("recentSub").textContent = t("recentSub");
     document.getElementById("machinesTitle").textContent = t("machinesTitle");
+    document.getElementById("llmTitle").textContent = t("llmTitle");
+    document.getElementById("llmSub").textContent = t("llmSub");
     document.getElementById("eventsTitle").textContent = t("eventsTitle");
+    setConnState(lastConnState);
+    renderBudgetPanel();
   }
 
   langBtn.addEventListener("click", () => {
@@ -1028,18 +1217,24 @@ UI_HTML = r"""<!DOCTYPE html>
     }
   });
 
+  async function postAction(endpoint, bodyObj) {
+    if (READ_ONLY || !SESSION_TOKEN) return { ok: false, error: "Read-only mode" };
+    const r = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Caprun-Token": SESSION_TOKEN },
+      body: JSON.stringify(bodyObj)
+    });
+    const data = await r.json();
+    return { status: r.status, ...data };
+  }
+
   async function stopManagedJob(targetAlias, jobId, btn) {
     if (READ_ONLY || !SESSION_TOKEN) return;
     btn.disabled = true;
     btn.textContent = t("stoppingBtn");
     try {
-      const r = await fetch("/api/action/cancel", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Caprun-Token": SESSION_TOKEN },
-        body: JSON.stringify({ target: targetAlias, job_id: jobId })
-      });
-      const data = await r.json();
-      if (!r.ok || !data.ok) {
+      const data = await postAction("/api/action/cancel", { target: targetAlias, job_id: jobId });
+      if (!data.ok) {
         showToast(data.error || "Stop failed", true);
         btn.disabled = false;
         btn.textContent = t("stopBtn");
@@ -1048,6 +1243,105 @@ UI_HTML = r"""<!DOCTYPE html>
       showToast(String(e), true);
       btn.disabled = false;
       btn.textContent = t("stopBtn");
+    }
+  }
+
+  async function retryJob2x(targetAlias, jobId, btn) {
+    if (READ_ONLY || !SESSION_TOKEN) return;
+    btn.disabled = true;
+    try {
+      const data = await postAction("/api/action/retry", { target: targetAlias, job_id: jobId, mem_multiplier: 2.0 });
+      if (!data.ok) {
+        showToast(data.error || "Retry failed", true);
+      } else {
+        showToast(
+          (lang === "ko" ? "재실행 시작: " : "Retried job: ") +
+          (data.job_id || "").slice(0, 8) +
+          (data.new_mem_bytes ? " (RAM " + fmtBytes(data.new_mem_bytes) + ")" : ""),
+          false
+        );
+      }
+    } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function toggleQueuePause(targetAlias, nextPaused, btn) {
+    if (READ_ONLY || !SESSION_TOKEN) return;
+    btn.disabled = true;
+    try {
+      const data = await postAction("/api/action/queue", { target: targetAlias, paused: nextPaused });
+      if (!data.ok) {
+        showToast(data.error || "Queue update failed", true);
+      } else {
+        showToast(
+          targetAlias + ": " + (nextPaused ? t("queuePausedTag") : (lang === "ko" ? "큐 재개됨" : "Queue resumed")),
+          false
+        );
+      }
+    } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function applyBudget(targetAlias, maxCpuVal, ramReserveVal, btn) {
+    if (READ_ONLY || !SESSION_TOKEN) return;
+    btn.disabled = true;
+    try {
+      const data = await postAction("/api/action/budget", {
+        target: targetAlias,
+        max_cpu: maxCpuVal,
+        ram_reserve: ramReserveVal
+      });
+      if (!data.ok) {
+        showToast(data.error || "Budget update failed", true);
+      } else {
+        activeBudgetTarget = null;
+        renderBudgetPanel();
+        showToast(
+          targetAlias + (lang === "ko" ? " 예산 적용됨 (CPU " : " budget updated (CPU ") +
+          (data.budget && data.budget.max_cpu) + "c)",
+          false
+        );
+      }
+    } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function controlAgent(targetAlias, agent, op, btn) {
+    if (READ_ONLY || !SESSION_TOKEN) return;
+    if (btn) btn.disabled = true;
+    try {
+      const data = await postAction("/api/action/agent", {
+        target: targetAlias,
+        op: op,
+        pid: agent.pid,
+        proc_start_time: agent.proc_start_time || "",
+        child_pid: agent.active_child_pid || 0
+      });
+      if (!data.ok) {
+        showToast(data.error || "Agent control failed", true);
+      } else {
+        confirmTermKey = null;
+        const msgMap = {
+          pause: lang === "ko" ? "일시정지됨" : "paused",
+          resume: lang === "ko" ? "재개됨" : "resumed",
+          stop_child: lang === "ko" ? "하위 작업 중지됨" : "child task stopped",
+          terminate: lang === "ko" ? "종료 신호 전송됨" : "terminated"
+        };
+        showToast((agent.display_name || agent.agent_name) + " (PID " + agent.pid + "): " + (msgMap[op] || op), false);
+      }
+    } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -1134,6 +1428,18 @@ UI_HTML = r"""<!DOCTYPE html>
         stopManagedJob(targetAlias, job.job_id, stopBtn);
       });
       right.appendChild(stopBtn);
+    } else if (job.state === "oom_killed" && !READ_ONLY && SESSION_TOKEN) {
+      const targetMem = Math.max(Math.round((job.req_mem_bytes || 0) * 2), Math.round((job.peak_mem_bytes || 0) * 1.5));
+      const step = 128 * 1024 * 1024;
+      const roundedMem = Math.max(step, Math.ceil(targetMem / step) * step);
+      const retryLbl = lang === "ko" ? ("🔄 " + fmtBytes(roundedMem) + "로 재실행") : ("🔄 Retry (" + fmtBytes(roundedMem) + ")");
+      const retryBtn = el("button", "btn btn-xs btn-ok", retryLbl);
+      retryBtn.type = "button";
+      retryBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        retryJob2x(targetAlias, job.job_id, retryBtn);
+      });
+      right.appendChild(retryBtn);
     }
     head.appendChild(right);
     card.appendChild(head);
@@ -1202,7 +1508,9 @@ UI_HTML = r"""<!DOCTYPE html>
       const grid = el("div", "agent-grid");
       for (const item of cliItems) {
         const a = item.agent;
-        const tile = el("div", "agent-tile" + (a.activity === "working" ? " working" : ""));
+        const aKey = item.target + ":" + a.pid;
+        const isPaused = Boolean(a.paused || a.activity === "paused");
+        const tile = el("div", "agent-tile" + (isPaused ? " paused" : a.activity === "working" ? " working" : ""));
         tile.style.borderLeftColor = agentColor(a.agent_name);
 
         const top = el("div", "agent-top");
@@ -1214,7 +1522,9 @@ UI_HTML = r"""<!DOCTYPE html>
         top.appendChild(nameRow);
 
         const pills = el("div", "job-head-right");
-        pills.appendChild(el("span", "pill " + (a.activity === "working" ? "pill-ok" : "pill-muted"), a.activity === "working" ? t("working") : t("idle")));
+        const actCls = isPaused ? "pill-warn" : a.activity === "working" ? "pill-ok" : "pill-muted";
+        const actTxt = isPaused ? t("paused") : a.activity === "working" ? t("working") : t("idle");
+        pills.appendChild(el("span", "pill " + actCls, actTxt));
         pills.appendChild(el("span", "pill pill-nocap", "⚠️ " + t("noCap")));
         top.appendChild(pills);
         tile.appendChild(top);
@@ -1230,6 +1540,39 @@ UI_HTML = r"""<!DOCTYPE html>
         foot.appendChild(el("span", "", "RAM " + fmtBytes(a.rss_bytes) + " · CPU " + Number(a.cpu_pct || 0).toFixed(1) + "%"));
         foot.appendChild(el("span", "", item.target + " · PID " + a.pid + " · " + a.proc_count + " " + t("procs")));
         tile.appendChild(foot);
+
+        if (!READ_ONLY && SESSION_TOKEN) {
+          const ctrls = el("div", "agent-controls");
+          const prBtn = el("button", "btn btn-xs " + (isPaused ? "btn-ok" : "btn-ghost"), isPaused ? t("resumeBtn") : t("pauseBtn"));
+          prBtn.type = "button";
+          prBtn.addEventListener("click", () => controlAgent(item.target, a, isPaused ? "resume" : "pause", prBtn));
+          ctrls.appendChild(prBtn);
+
+          if (a.active_child_pid && a.active_child_pid > 0) {
+            const scBtn = el("button", "btn btn-xs btn-warn", t("stopChildBtn"));
+            scBtn.type = "button";
+            scBtn.addEventListener("click", () => controlAgent(item.target, a, "stop_child", scBtn));
+            ctrls.appendChild(scBtn);
+          }
+
+          if (confirmTermKey === aKey) {
+            ctrls.appendChild(el("span", "section-sub", t("confirmTermQ")));
+            const yesB = el("button", "btn btn-xs btn-danger", t("confirmYes"));
+            yesB.type = "button";
+            yesB.addEventListener("click", () => controlAgent(item.target, a, "terminate", yesB));
+            const noB = el("button", "btn btn-xs btn-ghost", t("confirmNo"));
+            noB.type = "button";
+            noB.addEventListener("click", () => { confirmTermKey = null; if (latestPayload) renderAll(latestPayload); });
+            ctrls.appendChild(yesB);
+            ctrls.appendChild(noB);
+          } else {
+            const endB = el("button", "btn btn-xs btn-ghost", t("termBtn"));
+            endB.type = "button";
+            endB.addEventListener("click", () => { confirmTermKey = aKey; if (latestPayload) renderAll(latestPayload); });
+            ctrls.appendChild(endB);
+          }
+          tile.appendChild(ctrls);
+        }
         grid.appendChild(tile);
       }
       box.appendChild(grid);
@@ -1253,6 +1596,88 @@ UI_HTML = r"""<!DOCTYPE html>
       }
       box.appendChild(strip);
     }
+  }
+
+  function renderLocalLlms(llmEntries) {
+    const box = document.getElementById("llmContainer");
+    box.replaceChildren();
+    document.getElementById("llmBadge").textContent = String(llmEntries.length);
+    if (!llmEntries.length) {
+      box.appendChild(el("div", "empty", t("llmEmpty")));
+      return;
+    }
+    for (const item of llmEntries) {
+      const m = item.llm;
+      const card = el("div", "llm-item");
+      const head = el("div", "llm-head");
+      const left = el("span", "", "🧠 " + (m.display_name || m.engine) + (m.port ? " :" + m.port : ""));
+      head.appendChild(left);
+      head.appendChild(el("span", "pill pill-muted", item.target));
+      card.appendChild(head);
+      if (m.model) {
+        card.appendChild(el("div", "llm-model", m.model));
+      }
+      const meta = el("div", "llm-meta");
+      const bits = ["RAM " + fmtBytes(m.rss_bytes)];
+      if (m.vram_bytes > 0) {
+        const gids = (m.gpus || []).map(g => "#" + g.index).join(",");
+        bits.unshift("VRAM " + fmtBytes(m.vram_bytes) + (gids ? " (GPU " + gids + ")" : ""));
+      }
+      meta.appendChild(el("span", "", bits.join(" · ")));
+      meta.appendChild(el("span", "", "CPU " + Number(m.cpu_pct || 0).toFixed(0) + "% · PID " + m.pid));
+      card.appendChild(meta);
+      box.appendChild(card);
+    }
+  }
+
+  function renderBudgetPanel() {
+    const panel = document.getElementById("budgetPanel");
+    if (!activeBudgetTarget || READ_ONLY || !SESSION_TOKEN) {
+      panel.classList.add("hidden");
+      panel.replaceChildren();
+      return;
+    }
+    const targetMap = (latestPayload && latestPayload.targets) || {};
+    const h = (targetMap[activeBudgetTarget] && targetMap[activeBudgetTarget].host) || {};
+    panel.classList.remove("hidden");
+    panel.replaceChildren();
+    const alias = activeBudgetTarget;
+    const bBox = el("div", "budget-box");
+    const row1 = el("div", "budget-row");
+    row1.appendChild(el("strong", "", alias));
+    const fCpu = el("label", "budget-field");
+    fCpu.appendChild(el("span", "", t("budgetCpu")));
+    const cpuIn = document.createElement("input");
+    cpuIn.type = "number";
+    cpuIn.min = "1";
+    cpuIn.max = String(h.cpu_total || 128);
+    cpuIn.className = "budget-input";
+    cpuIn.value = String(h.cpu_budget || h.cpu_total || 1);
+    fCpu.appendChild(cpuIn);
+    row1.appendChild(fCpu);
+
+    const fRam = el("label", "budget-field");
+    fRam.appendChild(el("span", "", t("budgetReserve")));
+    const ramIn = document.createElement("input");
+    ramIn.type = "text";
+    ramIn.className = "budget-input";
+    ramIn.value = String(Math.max(1, Math.round((h.ram_reserve_bytes || 2147483648) / (1024 * 1024 * 1024)))) + "G";
+    fRam.appendChild(ramIn);
+    row1.appendChild(fRam);
+    bBox.appendChild(row1);
+
+    const row2 = el("div", "budget-row");
+    const applyB = el("button", "btn btn-xs btn-primary", t("applyBtn"));
+    applyB.type = "button";
+    applyB.addEventListener("click", () => applyBudget(alias, cpuIn.value, ramIn.value, applyB));
+    row2.appendChild(applyB);
+
+    const closeB = el("button", "btn btn-xs btn-ghost", t("confirmNo"));
+    closeB.type = "button";
+    closeB.addEventListener("click", () => { activeBudgetTarget = null; renderBudgetPanel(); });
+    row2.appendChild(closeB);
+    bBox.appendChild(row2);
+    panel.appendChild(bBox);
   }
 
   function renderMachines(targetMap) {
@@ -1280,6 +1705,27 @@ UI_HTML = r"""<!DOCTYPE html>
         continue;
       }
 
+      if (!READ_ONLY && SESSION_TOKEN) {
+        const qPaused = Boolean(h.queue_paused);
+        const ctrlRow = el("div", "machine-ctrl-row");
+        const qBtn = el("button", "btn btn-xs " + (qPaused ? "btn-ok" : "btn-ghost"), qPaused ? t("queueResumeBtn") : t("queuePauseBtn"));
+        qBtn.type = "button";
+        qBtn.addEventListener("click", () => toggleQueuePause(alias, !qPaused, qBtn));
+        ctrlRow.appendChild(qBtn);
+
+        const bBtn = el("button", "btn btn-xs btn-ghost", t("budgetBtn"));
+        bBtn.type = "button";
+        bBtn.addEventListener("click", () => {
+          activeBudgetTarget = (activeBudgetTarget === alias) ? null : alias;
+          renderBudgetPanel();
+        });
+        ctrlRow.appendChild(bBtn);
+        if (qPaused) {
+          ctrlRow.appendChild(el("span", "pill pill-warn", t("queuePausedTag")));
+        }
+        blk.appendChild(ctrlRow);
+      }
+
       // CPU bar (includes BOTH caprun protected jobs AND live detected AI agents!)
       const cpuMap = h.live_cpu_by_agent || h.cpu_by_agent || {};
       const cpuSegs = [];
@@ -1297,11 +1743,14 @@ UI_HTML = r"""<!DOCTYPE html>
         });
       }
       const cpuUsedTxt = cpuUsed >= 10 ? cpuUsed.toFixed(1) : (cpuUsed > 0 ? cpuUsed.toFixed(2) : "0");
-      const cpuPctTxt = cpuUsed > 0 ? " (" + Math.round(cpuUsed * 100) + "%)" : "";
-      blk.appendChild(renderStackedBar("CPU", cpuUsedTxt + " / " + (h.cpu_budget || h.cpu_total) + " cores" + cpuPctTxt, cpuSegs, h.cpu_total || 1));
+      const totalC = Math.max(1, Number(h.cpu_total || 1));
+      const hostCpuPct = Math.min(100, Math.round((cpuUsed / totalC) * 100));
+      const cpuPctTxt = cpuUsed > 0 ? " (" + hostCpuPct + "%)" : "";
+      blk.appendChild(renderStackedBar("CPU", cpuUsedTxt + " / " + (h.cpu_budget || totalC) + " cores" + cpuPctTxt, cpuSegs, totalC));
 
-      // RAM bar (includes BOTH caprun protected jobs AND live detected AI agents!)
+      // RAM bar (protected + live agents + dedicated indigo Local LLM slice + gray other apps!)
       const ramMap = h.live_ram_by_agent_bytes || h.ram_by_agent_bytes || {};
+      const ramLlm = Number(h.live_llm_ram_bytes || 0);
       const ramExt = (h.live_ram_external_bytes != null) ? h.live_ram_external_bytes : h.ram_external_bytes;
       const ramSegs = [];
       const ramEntries = Object.entries(ramMap).sort((a, b) => Number(b[1]) - Number(a[1]));
@@ -1309,6 +1758,9 @@ UI_HTML = r"""<!DOCTYPE html>
         const iv = Number(v) || 0;
         if (iv <= 0) continue;
         ramSegs.push({ label: ag, value: iv, display: fmtBytes(iv), color: agentColor(ag) });
+      }
+      if (ramLlm > 0) {
+        ramSegs.push({ label: t("localLlms"), value: ramLlm, display: fmtBytes(ramLlm), color: "#6366f1" });
       }
       if (ramExt > 0) {
         ramSegs.push({ label: t("otherApps"), value: ramExt, display: fmtBytes(ramExt), color: "var(--ext)" });
@@ -1320,11 +1772,14 @@ UI_HTML = r"""<!DOCTYPE html>
         h.ram_total_bytes || 1
       ));
 
-      // GPU bars (compact single-line name)
+      // GPU bars (compact single-line name + dedicated indigo Local LLM VRAM slice!)
       for (const g of (h.gpus || [])) {
         const gSegs = [];
         for (const [ag, v] of Object.entries(g.by_agent_bytes || {})) {
           gSegs.push({ label: ag, value: v, display: fmtBytes(v), color: agentColor(ag) });
+        }
+        if (g.llm_vram_bytes > 0) {
+          gSegs.push({ label: t("localLlms"), value: g.llm_vram_bytes, display: fmtBytes(g.llm_vram_bytes), color: "#6366f1" });
         }
         if (g.external_bytes > 0) {
           gSegs.push({ label: t("otherApps"), value: g.external_bytes, display: fmtBytes(g.external_bytes), color: "var(--ext)" });
@@ -1339,7 +1794,7 @@ UI_HTML = r"""<!DOCTYPE html>
       }
 
       const leg = el("div", "legend");
-      for (const [ag, v] of ramEntries.slice(0, 5)) {
+      for (const [ag, v] of ramEntries.slice(0, 4)) {
         const iv = Number(v) || 0;
         if (iv <= 0) continue;
         const item = el("span", "legend-item");
@@ -1347,6 +1802,13 @@ UI_HTML = r"""<!DOCTYPE html>
         item.appendChild(sw);
         item.appendChild(document.createTextNode(ag + " " + fmtBytes(iv)));
         leg.appendChild(item);
+      }
+      if (ramLlm > 0) {
+        const llmItem = el("span", "legend-item");
+        const swL = el("span", "swatch"); swL.style.background = "#6366f1";
+        llmItem.appendChild(swL);
+        llmItem.appendChild(document.createTextNode(t("localLlms") + " " + fmtBytes(ramLlm)));
+        leg.appendChild(llmItem);
       }
       const extItem = el("span", "legend-item");
       const swExt = el("span", "swatch"); swExt.style.background = "var(--ext)";
@@ -1395,6 +1857,7 @@ UI_HTML = r"""<!DOCTYPE html>
     const activeJobs = [];
     const recentJobs = [];
     const detectedEntries = [];
+    const llmEntries = [];
     const allEvents = [];
     let runningCnt = 0;
     let queuedCnt = 0;
@@ -1405,6 +1868,7 @@ UI_HTML = r"""<!DOCTYPE html>
       for (const j of (snap.queued || [])) { queuedCnt++; activeJobs.push({ target: alias, job: j }); }
       for (const j of (snap.recent || [])) { recentJobs.push({ target: alias, job: j }); }
       for (const a of (snap.detected_agents || [])) { detectedEntries.push({ target: alias, agent: a }); }
+      for (const m of (snap.detected_llms || [])) { llmEntries.push({ target: alias, llm: m }); }
       for (const ev of (snap.events || [])) { allEvents.push({ target: alias, ev }); }
     }
 
@@ -1446,8 +1910,9 @@ UI_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    // 4. Machines & timeline
+    // 4. Machines, Local LLMs & timeline
     renderMachines(targetMap);
+    renderLocalLlms(llmEntries);
 
     allEvents.sort((a, b) => (b.ev.ts || 0) - (a.ev.ts || 0));
     const evBox = document.getElementById("eventsFeed");
@@ -1468,6 +1933,7 @@ UI_HTML = r"""<!DOCTYPE html>
   }
 
   function setConnState(state) {
+    lastConnState = state;
     const dot = document.getElementById("liveDot");
     const txt = document.getElementById("liveText");
     dot.className = "dot" + (state === "live" ? "" : state === "stale" ? " stale" : " offline");

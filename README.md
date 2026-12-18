@@ -2,11 +2,11 @@
 
 **Activity Monitor + Automatic Seatbelt for AI Coding Agents.**
 
-Running 3–6 coding agents at once (Claude Code, Codex, Gemini CLI, Cursor, Antigravity, Hermes)?
+Running 3–6 coding agents at once (Claude Code, Codex, Gemini CLI, Cursor, Windsurf, Antigravity, OpenClaw, Pi, Grok, Hermes, Aider)?
 
-- **The pain**: You have to click through 6 terminals to know which agent is busy, idle, or stuck — and the moment two agents run `pytest`, a build, or a backtest at the same time, they fight over CPU/RAM, freeze your laptop, or OOM-kill another agent's 3-hour run.
+- **The pain**: You have to click through 6 terminals to know which agent is busy, idle, or stuck — and the moment two agents run `pytest`, a build, or a backtest at the same time, they fight over CPU/RAM/GPU (or collide with your local LLMs), freeze your laptop, or OOM-kill another agent's 3-hour run.
 - **What `caprun` gives you in 5 seconds**:
-  1. **Type `caprun`** (zero setup) → opens a live local browser dashboard (`127.0.0.1`) that **automatically detects every AI coding agent running on your Mac, Windows PC, or Linux machine** — which project folder it's in, whether it's working or idle, how much CPU/RAM/GPU it's using, and whether it has a memory cap.
+  1. **Type `caprun`** (zero setup) → opens a live local browser control board (`127.0.0.1`) that **automatically detects every AI coding agent AND local LLM server** (`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`, `SGLang`, `oMLX`/`MLX-LM`, `Basalt`, `ComfyUI`) across your Mac, Windows PC, and remote Linux boxes — with project folder, RAM/CPU/GPU bars, and **direct controls** (`Pause/Resume` agent, `Stop Child Task`, `Queue Pause`, `Budget`, and `Retry with More RAM`).
   2. **Click "Try 5s OOM Demo"** (or run `caprun demo`) → watch `caprun` block a runaway agent at its RAM cap while a sibling agent finishes completely untouched.
   3. **Run `caprun setup` once** → connects an automatic seatbelt hook to Claude Code (and saves any remote Linux SSH workstations you want to monitor or offload to). After that, you never have to type CLI flags again.
 
@@ -126,11 +126,16 @@ path = "data"                   # symlink (POSIX) or junction (Windows) inside e
 local = "~/quant-data"
 box = "/data/quant"
 mode = "ro"                     # "ro" or "exclusive"
+
+# Optional: register any custom coding agent for live auto-detection
+# [agents.myagent]
+# match = "my-cli-agent"
+# label = "My Agent"
 ```
 
 ### UI Security Model
 - Binds strictly to `127.0.0.1` with strict `Host`, `Origin`, and `Sec-Fetch-Site` validation plus per-request CSP nonces (`default-src 'self'`, `frame-ancestors 'none'`).
-- Interactive controls in the browser are strictly allowlisted to **Stop a `caprun` job** and **Run the built-in 5s OOM Demo** (never arbitrary commands) and require a cryptographic per-session `X-Caprun-Token`.
+- Interactive controls are strictly allowlisted (Stop/Retry managed job, Queue Pause, Budget ceiling, Pause/Resume/Stop-Child/End verified same-user coding agents, and the fixed 5s OOM Demo — never arbitrary commands or OS/LLM processes) and require a cryptographic per-session `X-Caprun-Token`.
 - Pass `caprun ui --read-only` to disable all `POST` endpoints (`405`).
 
 ### Exit Codes

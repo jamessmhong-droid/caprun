@@ -1233,10 +1233,59 @@ _DETECT_AGENT_META: Dict[str, Tuple[str, str]] = {
     "gemini": ("gemini", "Gemini CLI"),
     "antigravity": ("antigravity", "Antigravity"),
     "cursor": ("cursor", "Cursor"),
+    "windsurf": ("windsurf", "Windsurf"),
+    "kiro": ("kiro", "Kiro"),
     "opencode": ("opencode", "OpenCode"),
+    "openclaw": ("openclaw", "OpenClaw"),
+    "pi": ("pi", "Pi"),
+    "grok": ("grok", "Grok CLI"),
+    "amp": ("amp", "Amp"),
+    "goose": ("goose", "Goose"),
+    "qwen": ("qwen", "Qwen Code"),
+    "droid": ("droid", "Factory Droid"),
+    "cline": ("cline", "Cline"),
+    "roo": ("roo", "Roo Code"),
+    "continue": ("continue", "Continue"),
     "aider": ("aider", "Aider"),
     "hermes": ("hermes", "Hermes"),
 }
+_CLI_AGENT_KEYS = (
+    "claude",
+    "codex",
+    "gemini",
+    "opencode",
+    "openclaw",
+    "pi",
+    "grok",
+    "amp",
+    "goose",
+    "qwen",
+    "droid",
+    "cline",
+    "roo",
+    "aider",
+    "hermes",
+    "antigravity",
+    "cursor",
+    "windsurf",
+    "kiro",
+)
+_JS_AGENT_KEYS = (
+    "claude",
+    "codex",
+    "gemini",
+    "opencode",
+    "openclaw",
+    "pi",
+    "grok",
+    "amp",
+    "qwen",
+    "droid",
+    "cline",
+    "roo",
+    "aider",
+)
+_EXACT_ONLY_AGENT_KEYS = frozenset({"pi", "amp", "roo", "qwen", "goose", "grok", "droid", "kiro"})
 _SHELL_EXES = frozenset({"sh", "bash", "zsh", "fish", "dash", "csh", "tcsh", "cmd", "powershell", "pwsh", "login"})
 _HEAVY_TASK_EXES = frozenset(
     {
@@ -1293,7 +1342,21 @@ def _sanitize_cmd_preview(args_str: str, max_len: int = 64) -> str:
     return s
 
 
-def _classify_agent_proc(comm: str, args: str) -> Optional[Tuple[str, str, str]]:
+def _matches_agent_token(tok: str, key: str) -> bool:
+    if tok == key:
+        return True
+    if key == "pi":
+        return tok in ("pi-coding-agent", "pi-agent")
+    if key in _EXACT_ONLY_AGENT_KEYS:
+        return tok.startswith(f"{key}-cli") or tok.startswith(f"{key}-code") or tok.startswith(f"{key}-agent")
+    return tok.startswith(f"{key}-") or tok.startswith(f"{key}.")
+
+
+def _classify_agent_proc(
+    comm: str,
+    args: str,
+    custom_agents: Optional[Sequence[Dict[str, str]]] = None,
+) -> Optional[Tuple[str, str, str]]:
     """Return (agent_key, display_name, kind='cli'|'desktop') or None if not a known AI agent."""
     c_norm = comm.strip().replace("\\", "/")
     if not c_norm:
@@ -1321,16 +1384,33 @@ def _classify_agent_proc(comm: str, args: str) -> Optional[Tuple[str, str, str]]
         return ("antigravity", "Antigravity", "desktop")
     if base == "cursor" and (".app/contents/macos/" in c_low or IS_WINDOWS):
         return ("cursor", "Cursor", "desktop")
+    if base == "windsurf" and (".app/contents/macos/" in c_low or IS_WINDOWS):
+        return ("windsurf", "Windsurf", "desktop")
+    if base == "kiro" and (".app/contents/macos/" in c_low or IS_WINDOWS):
+        return ("kiro", "Kiro", "desktop")
     if base == "hermes" and ".app/contents/macos/" in c_low:
         return ("hermes", "Hermes App", "desktop")
 
+    # User-configured custom agents from config.toml [agents.<key>]
+    if custom_agents:
+        args_low = args.lower()
+        for entry in custom_agents:
+            ckey = str(entry.get("key") or "").strip().lower()
+            pat = str(entry.get("match") or "").strip().lower()
+            clabel = str(entry.get("label") or ckey).strip()
+            ckind = "desktop" if str(entry.get("kind") or "").lower() == "desktop" else "cli"
+            if not ckey or not pat:
+                continue
+            if base == pat or pat in args_low.split()[:4]:
+                return (ckey, clabel, ckind)
+
     # Direct CLI agent binaries
-    for key in ("claude", "codex", "gemini", "opencode", "aider", "hermes", "antigravity", "cursor"):
-        if base == key or base.startswith(f"{key}-"):
+    for key in _CLI_AGENT_KEYS:
+        if _matches_agent_token(base, key):
             _, label = _DETECT_AGENT_META[key]
             return (key, label, "cli")
 
-    # JS/TS CLI launchers (`node /path/to/gemini ...`, `node .../codex ...`, `node .../claude ...`)
+    # JS/TS CLI launchers (`node /path/to/gemini ...`, `node .../openclaw ...`, `node .../@mariozechner/pi-coding-agent`)
     if base in ("node", "nodejs", "bun", "deno"):
         rest = args.strip()
         if rest.startswith(comm.strip()):
@@ -1341,24 +1421,59 @@ def _classify_agent_proc(comm: str, args: str) -> Optional[Tuple[str, str, str]]
         for tok in rest.split()[:3]:
             if tok.startswith("-"):
                 continue
-            tb = _strip_exe_name(tok.strip("\"'"))
-            for key in ("claude", "codex", "gemini", "opencode", "aider"):
-                if tb == key or tb.startswith(f"{key}-") or tb.startswith(f"{key}."):
+            tok_clean = tok.strip("\"'").replace("\\", "/")
+            tb = _strip_exe_name(tok_clean)
+            for key in _JS_AGENT_KEYS:
+                if _matches_agent_token(tb, key):
+                    _, label = _DETECT_AGENT_META[key]
+                    return (key, label, "cli")
+            # Scoped package path fallback (e.g. .../@mariozechner/pi-coding-agent/dist/cli.js)
+            tlow = tok_clean.lower()
+            for needle, key in (
+                ("/pi-coding-agent/", "pi"),
+                ("/openclaw/", "openclaw"),
+                ("/@anthropic-ai/claude-code/", "claude"),
+                ("/@openai/codex/", "codex"),
+                ("/@google/gemini-cli/", "gemini"),
+                ("/@sourcegraph/amp/", "amp"),
+                ("/qwen-code/", "qwen"),
+                ("/opencode/", "opencode"),
+            ):
+                if needle in tlow:
                     _, label = _DETECT_AGENT_META[key]
                     return (key, label, "cli")
             break
 
-    # Python module launchers (e.g. `python3 -m hermes_cli.main ...`, `python -m aider ...`)
+    # Python script or module launchers (`python3 /path/to/aider`, `python3 -m hermes_cli.main ...`)
     if base in ("python", "python3") or re.fullmatch(r"python3\.\d+", base):
         toks = args.split()
-        for i, tok in enumerate(toks[1:6], start=1):
+        i = 1
+        while i < min(len(toks), 8):
+            tok = toks[i]
             if tok == "-m" and i + 1 < len(toks):
                 mod = toks[i + 1].lower()
                 if mod.startswith("hermes_cli"):
                     return ("hermes", "Hermes", "cli")
                 if mod == "aider" or mod.startswith("aider."):
                     return ("aider", "Aider", "cli")
+                if mod.startswith("openclaw"):
+                    return ("openclaw", "OpenClaw", "cli")
                 break
+            if tok in ("-c", "-W", "-X") and i + 1 < len(toks):
+                if tok == "-c":
+                    break
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            # Direct script path: match ONLY the script filename basename (never directory names!)
+            sb = _strip_exe_name(tok.strip("\"'"))
+            for key in _CLI_AGENT_KEYS:
+                if _matches_agent_token(sb, key):
+                    _, label = _DETECT_AGENT_META[key]
+                    return (key, label, "cli")
+            break
     return None
 
 
@@ -1435,14 +1550,10 @@ def _read_agent_cwds(pids: Sequence[int]) -> Dict[int, str]:
     return out
 
 
-def detect_live_agents(managed_pids: Optional[set] = None) -> List[Dict[str, Any]]:
-    """Discover running AI coding agents on this host with subtree RSS/CPU rollup (zero config)."""
-    skip_pids = set(managed_pids or ())
-    skip_pids.add(os.getpid())
-
+def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, List[int]]]:
+    """Single fast host process snapshot shared by agent & local-LLM detectors."""
     procs: Dict[int, Dict[str, Any]] = {}
     children: Dict[int, List[int]] = {}
-
     if IS_WINDOWS:
         try:
             class PROCESSENTRY32W(ctypes.Structure):
@@ -1478,7 +1589,15 @@ def detect_live_agents(managed_pids: Optional[set] = None) -> List[Dict[str, Any
                             pid_i = int(pe.th32ProcessID)
                             ppid_i = int(pe.th32ParentProcessID)
                             exe = str(pe.szExeFile)
-                            procs[pid_i] = {"pid": pid_i, "ppid": ppid_i, "rss": 0, "cpu": 0.0, "comm": exe, "args": exe}
+                            procs[pid_i] = {
+                                "pid": pid_i,
+                                "ppid": ppid_i,
+                                "rss": 0,
+                                "cpu": 0.0,
+                                "stat": "R",
+                                "comm": exe,
+                                "args": exe,
+                            }
                             if ppid_i != pid_i:
                                 children.setdefault(ppid_i, []).append(pid_i)
                             if not k32.Process32NextW(snap, ctypes.byref(pe)):
@@ -1486,55 +1605,82 @@ def detect_live_agents(managed_pids: Optional[set] = None) -> List[Dict[str, Any
                 finally:
                     k32.CloseHandle(snap)
         except Exception:
-            return []
-    else:
-        ps_env = _c_locale_env()
-        ps_env.pop("LC_ALL", None)
-        ps_env["LC_NUMERIC"] = "C"
-        ps_env["LC_CTYPE"] = "UTF-8"
-        rc1, out1, _ = _run_cmd(
-            ["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "rss=", "-o", "%cpu=", "-o", "comm="],
-            env=ps_env,
-            timeout=3.0,
-        )
-        if rc1 != 0:
-            return []
-        for line in out1.splitlines():
-            parts = line.split(None, 4)
-            if len(parts) < 5:
-                continue
-            try:
-                pid_i = int(parts[0])
-                ppid_i = int(parts[1])
-                rss_b = int(parts[2]) * 1024
-                cpu_p = float(parts[3])
-                comm_s = parts[4].strip()
-            except ValueError:
-                continue
-            procs[pid_i] = {"pid": pid_i, "ppid": ppid_i, "rss": rss_b, "cpu": cpu_p, "comm": comm_s, "args": comm_s}
-            if ppid_i != pid_i:
-                children.setdefault(ppid_i, []).append(pid_i)
+            return ({}, {})
+        return (procs, children)
 
-        # Fetch full args ONLY for potential JS/Python wrappers or active children of detected roots
-        rc2, out2, _ = _run_cmd(
-            ["ps", "-ax", "-o", "pid=", "-o", "args="],
-            env=ps_env,
-            timeout=3.0,
-        )
-        if rc2 == 0:
-            for line in out2.splitlines():
-                parts = line.split(None, 1)
-                if len(parts) == 2 and parts[0].isdigit():
-                    p_i = int(parts[0])
-                    if p_i in procs:
-                        procs[p_i]["args"] = unicodedata.normalize("NFC", parts[1].strip())
+    ps_env = _c_locale_env()
+    ps_env.pop("LC_ALL", None)
+    ps_env["LC_NUMERIC"] = "C"
+    ps_env["LC_CTYPE"] = "UTF-8"
+    rc1, out1, _ = _run_cmd(
+        ["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "rss=", "-o", "%cpu=", "-o", "state=", "-o", "comm="],
+        env=ps_env,
+        timeout=3.0,
+    )
+    if rc1 != 0:
+        return ({}, {})
+    for line in out1.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        try:
+            pid_i = int(parts[0])
+            ppid_i = int(parts[1])
+            rss_b = int(parts[2]) * 1024
+            cpu_p = float(parts[3])
+            stat_s = parts[4].strip()
+            comm_s = parts[5].strip()
+        except ValueError:
+            continue
+        procs[pid_i] = {
+            "pid": pid_i,
+            "ppid": ppid_i,
+            "rss": rss_b,
+            "cpu": cpu_p,
+            "stat": stat_s,
+            "comm": comm_s,
+            "args": comm_s,
+        }
+        if ppid_i != pid_i:
+            children.setdefault(ppid_i, []).append(pid_i)
 
-    # 1. Identify all agent root PIDs (excluding managed caprun job trees)
+    rc2, out2, _ = _run_cmd(
+        ["ps", "-ax", "-o", "pid=", "-o", "args="],
+        env=ps_env,
+        timeout=3.0,
+    )
+    if rc2 == 0:
+        for line in out2.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                p_i = int(parts[0])
+                if p_i in procs:
+                    procs[p_i]["args"] = unicodedata.normalize("NFC", parts[1].strip())
+    return (procs, children)
+
+
+def detect_live_agents(
+    managed_pids: Optional[set] = None,
+    *,
+    custom_agents: Optional[Sequence[Dict[str, str]]] = None,
+    pre_snap: Optional[Tuple[Dict[int, Dict[str, Any]], Dict[int, List[int]]]] = None,
+) -> List[Dict[str, Any]]:
+    """Discover running AI coding agents on this host with subtree RSS/CPU rollup (zero config)."""
+    managed_set = set(managed_pids or ())
+    self_pid = os.getpid()
+
+    procs, children = pre_snap if pre_snap is not None else _snapshot_host_processes()
+    if not procs:
+        return []
+
+    # 1. Identify all agent root PIDs (excluding managed caprun job trees, self, and zombies)
     roots: Dict[int, Tuple[str, str, str]] = {}
     for pid_i, pinfo in procs.items():
-        if pid_i in skip_pids:
+        if pid_i == self_pid or pid_i in managed_set:
             continue
-        cls = _classify_agent_proc(pinfo["comm"], pinfo["args"])
+        if str(pinfo.get("stat") or "").upper().startswith("Z"):
+            continue
+        cls = _classify_agent_proc(pinfo["comm"], pinfo["args"], custom_agents=custom_agents)
         if cls is not None:
             roots[pid_i] = cls
 
@@ -1545,10 +1691,9 @@ def detect_live_agents(managed_pids: Optional[set] = None) -> List[Dict[str, Any
         skip = False
         hops = 0
         while cur > 1 and cur in procs and hops < 24:
-            if cur in skip_pids:
+            if cur in managed_set:
                 skip = True
                 break
-            # Deduplicate identical kind under same agent (e.g. Electron sub-binary matching same name)
             if cur in roots and roots[cur][0] == cls[0]:
                 skip = True
                 break
@@ -1577,7 +1722,9 @@ def detect_live_agents(managed_pids: Optional[set] = None) -> List[Dict[str, Any
             cur = stack.pop()
             if cur in seen or cur not in procs:
                 continue
-            if cur != rpid and (cur in final_roots or cur in skip_pids):
+            if cur != rpid and (cur in final_roots or cur in managed_set or cur == self_pid):
+                continue
+            if str(procs[cur].get("stat") or "").upper().startswith("Z"):
                 continue
             seen.add(cur)
             tree.append(cur)
@@ -1589,7 +1736,9 @@ def detect_live_agents(managed_pids: Optional[set] = None) -> List[Dict[str, Any
         total_cpu = 0.0
         best_child_score = -1.0
         best_child_cmd = ""
+        best_child_pid = 0
         has_heavy_child = False
+        root_paused = str(procs[rpid].get("stat") or "").upper().startswith("T")
         for tp in tree:
             pi = procs[tp]
             rss_v = _win_pid_rss_bytes(tp) if IS_WINDOWS else int(pi["rss"])
@@ -1601,24 +1750,33 @@ def detect_live_agents(managed_pids: Optional[set] = None) -> List[Dict[str, Any
             clow = pi["comm"].lower()
             if (
                 cbase in _SHELL_EXES
+                or cbase == "caprun"
                 or "helper" in clow
                 or "crashpad" in clow
-                or "caprun" in pi["args"].lower()
+                or "caprun/worker" in pi["args"].lower()
+                or "caprun.cli" in pi["args"].lower()
                 or "mcp" in pi["args"].lower()
                 or "process_supervisor" in pi["args"].lower()
             ):
                 continue
-            if cbase in _HEAVY_TASK_EXES:
+            if cbase in _HEAVY_TASK_EXES or re.fullmatch(r"python3\.\d+", cbase):
                 has_heavy_child = True
                 score = float(pi["cpu"]) * 10.0 + (rss_v / (1024.0 * 1024.0))
                 if score > best_child_score:
                     best_child_score = score
                     best_child_cmd = _sanitize_cmd_preview(pi["args"])
+                    best_child_pid = tp
 
-        activity = "working" if (has_heavy_child or total_cpu >= 8.0) else "idle"
+        if root_paused:
+            activity = "paused"
+        elif has_heavy_child or total_cpu >= 8.0:
+            activity = "working"
+        else:
+            activity = "idle"
         results.append(
             {
                 "pid": rpid,
+                "proc_start_time": read_proc_start_time(rpid) if kind == "cli" else "",
                 "agent_name": agent_key,
                 "display_name": display_name,
                 "kind": kind,
@@ -1627,20 +1785,228 @@ def detect_live_agents(managed_pids: Optional[set] = None) -> List[Dict[str, Any
                 "rss_bytes": total_rss,
                 "cpu_pct": round(total_cpu, 1),
                 "active_child": best_child_cmd,
+                "active_child_pid": best_child_pid,
                 "activity": activity,
+                "paused": root_paused,
                 "protected": False,
             }
         )
 
-    # Sort: CLI working first, then CLI idle, then desktop apps by RSS descending
     results.sort(
         key=lambda x: (
             0 if x["kind"] == "cli" else 1,
-            0 if x["activity"] == "working" else 1,
+            0 if x["activity"] in ("working", "paused") else 1,
             -int(x["rss_bytes"]),
         )
     )
-    return results[:16]
+    return results[:20]
+
+
+# ---------------------------------------------------------------------------
+# Universal Local LLM / AI Inference Server Detection (Mac/Linux/Windows)
+# ---------------------------------------------------------------------------
+
+_LLM_FLAG_MODEL_KEYS = ("--model", "-m", "--model-path", "--served-model-name", "--hf-model", "--checkpoint")
+_LLM_FLAG_PORT_KEYS = ("--port", "-p")
+
+
+def _extract_llm_model_and_port(args: str, engine: str) -> Tuple[str, Optional[int]]:
+    toks = args.split()
+    model = ""
+    port: Optional[int] = None
+    n = len(toks)
+    for i, tok in enumerate(toks):
+        low = tok.lower()
+        for fk in _LLM_FLAG_MODEL_KEYS:
+            if low == fk and i + 1 < n:
+                model = toks[i + 1].strip("\"'")
+            elif low.startswith(fk + "="):
+                model = tok.split("=", 1)[1].strip("\"'")
+        for pk in _LLM_FLAG_PORT_KEYS:
+            if low == pk and i + 1 < n and toks[i + 1].isdigit():
+                port = int(toks[i + 1])
+            elif low.startswith(pk + "="):
+                pv = tok.split("=", 1)[1]
+                if pv.isdigit():
+                    port = int(pv)
+        if low in ("--host", "--listen", "--bind") and i + 1 < n and ":" in toks[i + 1]:
+            tail = toks[i + 1].rsplit(":", 1)[-1]
+            if tail.isdigit() and port is None:
+                port = int(tail)
+    # `vllm serve <model>` positional fallback
+    if not model and engine in ("vllm", "mlx-lm"):
+        for i, tok in enumerate(toks[:-1]):
+            if tok.lower() == "serve" and not toks[i + 1].startswith("-"):
+                model = toks[i + 1].strip("\"'")
+                break
+    if model:
+        # Shorten filesystem path to clean model basename
+        m_clean = model.replace("\\", "/").rstrip("/")
+        if "/" in m_clean:
+            parts = [p for p in m_clean.split("/") if p]
+            # Preserve org/repo if HuggingFace style (2 segments without file ext)
+            if len(parts) == 2 and "." not in parts[-1] and not m_clean.startswith("/"):
+                m_clean = "/".join(parts)
+            else:
+                m_clean = parts[-1]
+        for ext in (".gguf", ".basalt", ".safetensors", ".bin"):
+            if m_clean.lower().endswith(ext):
+                m_clean = m_clean[: -len(ext)]
+                break
+        if len(m_clean) > 46:
+            m_clean = m_clean[:45] + "…"
+        model = m_clean
+    return (model, port)
+
+
+def _classify_llm_proc(comm: str, args: str) -> Optional[Tuple[str, str]]:
+    """Return (engine_key, display_name) for known open-source local LLM / inference servers."""
+    c_norm = comm.strip().replace("\\", "/")
+    if not c_norm:
+        return None
+    c_low = c_norm.lower()
+    if c_low.startswith("/system/library/") or " helper" in c_low or "crashpad" in c_low or "caprun" in c_low:
+        return None
+    base = _strip_exe_name(c_norm)
+    args_low = args.lower()
+
+    if base in ("llama-server", "llama_server"):
+        return ("llama.cpp", "llama-server")
+    if base == "llama-cli" and "--server" in args_low:
+        return ("llama.cpp", "llama.cpp")
+    if base == "basalt" and ("--serve" in args_low or "--model" in args_low):
+        return ("basalt", "Basalt")
+    if base in ("omlx-server", "omlx"):
+        return ("omlx", "oMLX Server")
+    if base == "ollama":
+        if "runner" in args_low:
+            return ("ollama", "Ollama Runner")
+        if "serve" in args_low or len(args.split()) == 1:
+            return ("ollama", "Ollama")
+    if base in ("lmstudio", "lms") or "lm studio" in c_low:
+        return ("lmstudio", "LM Studio")
+    if base in ("vllm", "vllm-mlx"):
+        return ("vllm", "vLLM")
+    if base in ("mlx_lm.server", "mlx-lm"):
+        return ("mlx-lm", "MLX-LM")
+    if base in ("koboldcpp", "text-generation-launcher", "tabbyapi"):
+        return (base, base)
+    if base in ("python", "python3") or re.fullmatch(r"python3\.\d+", base):
+        if "vllm.entrypoints" in args_low or "vllm_mlx" in args_low:
+            return ("vllm", "vLLM")
+        if "sglang.launch_server" in args_low:
+            return ("sglang", "SGLang")
+        if "mlx_lm.server" in args_low or "mlx_lm server" in args_low:
+            return ("mlx-lm", "MLX-LM")
+        if "comfyui" in args_low and "main.py" in args_low:
+            return ("comfyui", "ComfyUI")
+        if "tabbyapi" in args_low or "exllamav2" in args_low:
+            return ("tabbyapi", "TabbyAPI")
+    return None
+
+
+def detect_live_llms(
+    gpu_procs: Sequence[Dict[str, Any]] = (),
+    *,
+    exclude_pids: Optional[set] = None,
+    pre_snap: Optional[Tuple[Dict[int, Dict[str, Any]], Dict[int, List[int]]]] = None,
+) -> List[Dict[str, Any]]:
+    """Auto-detect running local LLM & AI inference servers with RAM + per-GPU VRAM attribution."""
+    skip = set(exclude_pids or ())
+    skip.add(os.getpid())
+    procs, children = pre_snap if pre_snap is not None else _snapshot_host_processes()
+    if not procs:
+        return []
+
+    gpu_by_pid: Dict[int, Dict[int, int]] = {}
+    for gp in gpu_procs:
+        p = int(gp.get("pid") or 0)
+        gi = int(gp.get("gpu_index") or 0)
+        vb = int(gp.get("used_bytes") or 0)
+        if p > 0 and vb > 0:
+            gpu_by_pid.setdefault(p, {})[gi] = gpu_by_pid.setdefault(p, {}).get(gi, 0) + vb
+
+    matched: Dict[int, Tuple[str, str]] = {}
+    for pid_i, pinfo in procs.items():
+        if pid_i in skip:
+            continue
+        cls = _classify_llm_proc(pinfo["comm"], pinfo["args"])
+        if cls is not None:
+            matched[pid_i] = cls
+
+    # Deduplicate child processes of the same engine (e.g. vLLM worker forks under vLLM server)
+    final_roots: Dict[int, Tuple[str, str]] = {}
+    for rpid, cls in matched.items():
+        cur = procs[rpid]["ppid"]
+        dup = False
+        hops = 0
+        while cur > 1 and cur in procs and hops < 16:
+            if cur in matched and matched[cur][0] == cls[0]:
+                dup = True
+                break
+            nxt = procs[cur]["ppid"]
+            if nxt == cur:
+                break
+            cur = nxt
+            hops += 1
+        if not dup:
+            final_roots[rpid] = cls
+
+    results: List[Dict[str, Any]] = []
+    for rpid, (engine, display_name) in final_roots.items():
+        tree: List[int] = []
+        stack = [rpid]
+        seen = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen or cur not in procs:
+                continue
+            if cur != rpid and cur in final_roots:
+                continue
+            seen.add(cur)
+            tree.append(cur)
+            for ch in children.get(cur, ()):
+                if ch not in seen:
+                    stack.append(ch)
+
+        total_rss = 0
+        total_cpu = 0.0
+        vram_per_gpu: Dict[int, int] = {}
+        model = ""
+        port: Optional[int] = None
+        for tp in tree:
+            pi = procs[tp]
+            total_rss += _win_pid_rss_bytes(tp) if IS_WINDOWS else int(pi["rss"])
+            total_cpu += float(pi["cpu"])
+            if tp in gpu_by_pid:
+                for gi, vb in gpu_by_pid[tp].items():
+                    vram_per_gpu[gi] = vram_per_gpu.get(gi, 0) + vb
+            m_i, p_i = _extract_llm_model_and_port(pi["args"], engine)
+            if not model and m_i:
+                model = m_i
+            if port is None and p_i is not None:
+                port = p_i
+
+        total_vram = sum(vram_per_gpu.values())
+        # Skip tiny idle wrapper stubs (<5MB RAM and 0 VRAM)
+        if total_rss < 5 * 1024 * 1024 and total_vram == 0:
+            continue
+        results.append(
+            {
+                "pid": rpid,
+                "engine": engine,
+                "display_name": display_name,
+                "model": model,
+                "port": port,
+                "rss_bytes": total_rss,
+                "cpu_pct": round(total_cpu, 1),
+                "vram_bytes": total_vram,
+                "gpus": [{"index": gi, "vram_bytes": vb} for gi, vb in sorted(vram_per_gpu.items())],
+            }
+        )
+
+    results.sort(key=lambda x: (-(int(x["vram_bytes"]) + int(x["rss_bytes"])), x["display_name"]))
+    return results[:12]
 
 
 # ---------------------------------------------------------------------------
@@ -3349,10 +3715,19 @@ def dispatch_tick(
                     (f"Dispatcher reconcile error: {exc}", row["job_id"]),
                 )
 
-    # 2. Admit queued jobs (with anti-starvation head-of-line reservation)
+    # 2. Admit queued jobs (unless queue is paused by user; anti-starvation head-of-line reservation)
     active_rows = conn.execute("SELECT * FROM jobs WHERE state IN ('launching', 'running', 'stopping')").fetchall()
     running_dicts = [_row_to_job_dict(r) for r in active_rows]
     queued_rows = conn.execute("SELECT * FROM jobs WHERE state = 'queued' ORDER BY created_at ASC").fetchall()
+    prow = conn.execute("SELECT value FROM meta WHERE key = 'queue_paused'").fetchone()
+    if prow and prow["value"] == "1":
+        for qrow in queued_rows:
+            if qrow["wait_reason"] != "Queue paused by user":
+                conn.execute(
+                    "UPDATE jobs SET wait_reason = 'Queue paused by user' WHERE job_id = ? AND state = 'queued'",
+                    (qrow["job_id"],),
+                )
+        queued_rows = []
     default_launcher = "systemd" if systemd_info["available"] else ("windows" if IS_WINDOWS else "posix")
     head_blocked_resources: Optional[Dict[str, Any]] = None
 
@@ -4170,14 +4545,17 @@ def build_status_snapshot(
     limit: int = 25,
     cached_sd: Optional[Dict[str, Any]] = None,
     cached_cpu_total: Optional[int] = None,
+    custom_agents: Optional[Sequence[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     conn = open_db(root)
     total_cpu = cached_cpu_total if cached_cpu_total is not None else (len(get_allowed_cpus()) or (os.cpu_count() or 1))
     total_ram, avail_ram = read_host_memory()
     budget = get_host_budget(conn, total_cpu, total_ram)
-    gpus, _ = read_nvidia_gpus()
+    gpus, gpu_procs = read_nvidia_gpus()
     sd = cached_sd if cached_sd is not None else detect_systemd_capabilities()
     load1, load5, load15 = read_host_loadavg()
+    prow = conn.execute("SELECT value FROM meta WHERE key = 'queue_paused'").fetchone()
+    queue_paused = bool(prow and prow["value"] == "1")
 
     active_rows = conn.execute(
         """
@@ -4201,7 +4579,20 @@ def build_status_snapshot(
     for r in active_rows:
         if r["state"] in LIVE_STATES and r["pid"]:
             managed_pids.add(int(r["pid"]))
-    detected_agents = detect_live_agents(managed_pids=managed_pids)
+
+    # Single shared process snapshot for BOTH coding agents and local LLM servers
+    pre_snap = _snapshot_host_processes()
+    detected_agents = detect_live_agents(
+        managed_pids=managed_pids,
+        custom_agents=custom_agents,
+        pre_snap=pre_snap,
+    )
+    agent_pids = {int(a["pid"]) for a in detected_agents} | managed_pids
+    detected_llms = detect_live_llms(
+        gpu_procs=gpu_procs,
+        exclude_pids=agent_pids,
+        pre_snap=pre_snap,
+    )
 
     ram_by_agent: Dict[str, int] = {}
     cpu_by_agent: Dict[str, int] = {}
@@ -4215,18 +4606,24 @@ def build_status_snapshot(
     live_cpu_by_agent: Dict[str, float] = {k: float(v) for k, v in cpu_by_agent.items()}
     for a in detected_agents:
         ag_raw = str(a.get("agent_name") or "agent")
-        # Roll claude-desktop into claude family for clean stacked bars
         ag_key = "claude" if ag_raw == "claude-desktop" else ag_raw
         live_ram_by_agent[ag_key] = live_ram_by_agent.get(ag_key, 0) + max(0, int(a.get("rss_bytes") or 0))
         cores = max(0.0, float(a.get("cpu_pct") or 0.0) / 100.0)
         if cores > 0.0:
             live_cpu_by_agent[ag_key] = round(live_cpu_by_agent.get(ag_key, 0.0) + cores, 2)
 
+    llm_ram_total = sum(max(0, int(m.get("rss_bytes") or 0)) for m in detected_llms)
+    llm_vram_by_gpu: Dict[int, int] = {}
+    for m in detected_llms:
+        for mg in m.get("gpus") or []:
+            gi = int(mg["index"])
+            llm_vram_by_gpu[gi] = llm_vram_by_gpu.get(gi, 0) + max(0, int(mg["vram_bytes"]))
+
     managed_ram = sum(ram_by_agent.values())
     used_ram = max(0, total_ram - avail_ram)
     external_ram = max(0, used_ram - managed_ram)
     live_agents_ram = sum(live_ram_by_agent.values())
-    live_external_ram = max(0, used_ram - live_agents_ram)
+    live_external_ram = max(0, used_ram - live_agents_ram - llm_ram_total)
 
     gpu_views: List[Dict[str, Any]] = []
     for g in gpus:
@@ -4238,8 +4635,9 @@ def build_status_snapshot(
                 v = int(j["cur_vram_bytes"]) // max(1, len(j["assigned_gpus"]))
                 by_agent[j["agent_name"]] = by_agent.get(j["agent_name"], 0) + v
                 managed_v += v
-        ext_v = max(0, int(g["used_bytes"]) - managed_v)
-        gpu_views.append({**g, "by_agent_bytes": by_agent, "external_bytes": ext_v})
+        llm_v = min(max(0, int(g["used_bytes"]) - managed_v), llm_vram_by_gpu.get(gidx, 0))
+        ext_v = max(0, int(g["used_bytes"]) - managed_v - llm_v)
+        gpu_views.append({**g, "by_agent_bytes": by_agent, "llm_vram_bytes": llm_v, "external_bytes": ext_v})
 
     events = [
         {
@@ -4266,6 +4664,7 @@ def build_status_snapshot(
                 if sd["available"]
                 else ("hard (win32 job object)" if IS_WINDOWS else "soft (posix)")
             ),
+            "queue_paused": queue_paused,
             "cpu_total": total_cpu,
             "cpu_budget": budget["max_cpu"],
             "cpu_by_agent": cpu_by_agent,
@@ -4274,13 +4673,16 @@ def build_status_snapshot(
             "ram_total_bytes": total_ram,
             "ram_available_bytes": avail_ram,
             "ram_budget_bytes": budget["max_mem_bytes"],
+            "ram_reserve_bytes": budget["ram_reserve_bytes"],
             "ram_by_agent_bytes": ram_by_agent,
             "ram_external_bytes": external_ram,
             "live_ram_by_agent_bytes": live_ram_by_agent,
+            "live_llm_ram_bytes": llm_ram_total,
             "live_ram_external_bytes": live_external_ram,
             "gpus": gpu_views,
         },
         "detected_agents": detected_agents,
+        "detected_llms": detected_llms,
         "running": running_jobs,
         "queued": queued_jobs,
         "recent": recent_jobs,
@@ -4297,18 +4699,26 @@ def action_status(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         conn.close()
         if active > 0:
             ensure_dispatcher_running(root)
-    return build_status_snapshot(root, limit=int(req.get("limit", 25)))
+    custom = req.get("custom_agents") if isinstance(req.get("custom_agents"), list) else None
+    return build_status_snapshot(root, limit=int(req.get("limit", 25)), custom_agents=custom)
 
 
 def action_stream(root: Path, req: Dict[str, Any]) -> None:
     interval = max(0.5, float(req.get("interval_s", 1.0)))
     limit = int(req.get("limit", 25))
+    custom = req.get("custom_agents") if isinstance(req.get("custom_agents"), list) else None
     cached_sd = detect_systemd_capabilities()
     cached_cpu = len(get_allowed_cpus()) or (os.cpu_count() or 1)
     try:
         while True:
             t0 = time.monotonic()
-            snap = build_status_snapshot(root, limit=limit, cached_sd=cached_sd, cached_cpu_total=cached_cpu)
+            snap = build_status_snapshot(
+                root,
+                limit=limit,
+                cached_sd=cached_sd,
+                cached_cpu_total=cached_cpu,
+                custom_agents=custom,
+            )
             sys.stdout.buffer.write((json.dumps(snap, ensure_ascii=True) + "\n").encode("ascii"))
             sys.stdout.buffer.flush()
             dt = time.monotonic() - t0
@@ -4426,6 +4836,350 @@ def action_gc(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def action_set_queue_paused(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
+    paused = bool(req.get("paused", False))
+    conn = open_db(root)
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('queue_paused', ?)", ("1" if paused else "0",))
+    log_event(
+        conn,
+        "queue_paused" if paused else "queue_resumed",
+        "Queue paused by human (new jobs will wait; active jobs continue)" if paused else "Queue resumed by human",
+        agent_name="human-ui",
+    )
+    active_cnt = conn.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued','launching','running','stopping')").fetchone()[0]
+    conn.execute("COMMIT")
+    conn.close()
+    if not paused and active_cnt > 0:
+        ensure_dispatcher_running(root)
+    return {"ok": True, "queue_paused": paused}
+
+
+def action_retry_job(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
+    """Re-submit a finished job with boosted RAM cap (e.g. 2x or suggested memory)."""
+    conn = open_db(root)
+    row, err = _resolve_job_row(conn, str(req.get("job_id") or ""))
+    if not row:
+        conn.close()
+        return {"ok": False, "error": err}
+    if row["state"] not in TERMINAL_STATES:
+        conn.close()
+        return {"ok": False, "error": f"Job {row['job_id']} is still active ({row['state']})"}
+
+    if int(row["use_slot"] or 0):
+        # One-time snapshot bundle is removed after checkout; only retry if local cwd exists
+        cwd_s = str(row["cwd"] or "")
+        if not cwd_s or not Path(cwd_s).is_dir():
+            conn.close()
+            return {
+                "ok": False,
+                "error": "Original job used a one-time git snapshot; re-run from your repo with --mem.",
+            }
+    total_cpu = len(get_allowed_cpus()) or (os.cpu_count() or 1)
+    total_ram, _ = read_host_memory()
+    budget = get_host_budget(conn, total_cpu, total_ram)
+    conn.close()
+
+    old_mem = int(row["req_mem_bytes"] or DEFAULT_MEM_BYTES)
+    peak_mem = int(row["peak_mem_bytes"] or 0)
+    mult = max(1.0, min(8.0, float(req.get("mem_multiplier", 2.0))))
+    if req.get("mem"):
+        new_mem = parse_bytes(req["mem"])
+    else:
+        # Pick generous enough cap to clear observed peak (at least max(old*mult, peak*1.5))
+        raw_target = max(int(old_mem * mult), int(peak_mem * 1.5))
+        step = 128 * 1024 * 1024
+        new_mem = max(step, ((raw_target + step - 1) // step) * step)
+        if budget["max_mem_bytes"] > 0:
+            new_mem = min(new_mem, int(budget["max_mem_bytes"]))
+
+    sub_req: Dict[str, Any] = {
+        "job_id": uuid.uuid4().hex[:12],
+        "command": json.loads(row["command_json"]),
+        "cwd": str(row["cwd"] or ""),
+        "subdir": "",
+        "project_id": "",
+        "project_name": str(row["project_name"] or ""),
+        "git_branch": str(row["git_branch"] or ""),
+        "git_commit": str(row["git_commit"] or ""),
+        "git_dirty": bool(row["git_dirty"]),
+        "use_slot": False,
+        "locks": json.loads(row["locks_json"] or "[]"),
+        "setup_cmd": str(row["setup_cmd"] or ""),
+        "verify_import": str(row["verify_import"] or ""),
+        "artifacts_globs": json.loads(row["artifacts_globs_json"] or "[]"),
+        "cpu": int(row["req_cpu"] or 1),
+        "mem": new_mem,
+        "gpu": int(row["req_gpu_count"] or 0),
+        "gpu_mem": int(row["req_gpu_mem_bytes"] or 0),
+        "gpu_indices": json.loads(row["req_gpu_indices_json"] or "[]"),
+        "timeout": int(row["timeout_s"] or 3600),
+        "preset": str(row["preset"] or ""),
+        "wait_s": 0,
+        "agent_name": str(row["agent_name"] or "human"),
+        "agent_id": str(row["agent_id"] or "human"),
+        "owner_key": str(row["owner_key"] or "ui:retry"),
+    }
+    res = action_submit(root, sub_req)
+    if res.get("ok"):
+        res["new_mem_bytes"] = new_mem
+    return res
+
+
+def _win_suspend_or_resume(pid: int, *, suspend: bool) -> bool:
+    if not IS_WINDOWS or pid <= 0:
+        return False
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        fn = ntdll.NtSuspendProcess if suspend else ntdll.NtResumeProcess
+        fn.restype = ctypes.c_long
+        fn.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(0x0800, False, int(pid))  # PROCESS_SUSPEND_RESUME
+        if not h:
+            return False
+        try:
+            return int(fn(h)) == 0
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def _self_ancestor_pids(procs: Dict[int, Dict[str, Any]]) -> set:
+    out = {os.getpid()}
+    cur = os.getppid()
+    for _ in range(32):
+        if cur <= 1 or cur in out:
+            break
+        out.add(cur)
+        info = procs.get(cur)
+        if not info:
+            break
+        nxt = int(info.get("ppid") or 0)
+        if nxt == cur:
+            break
+        cur = nxt
+    return out
+
+
+_UNSAFE_CUSTOM_PATTERNS = frozenset(
+    {
+        "init",
+        "systemd",
+        "launchd",
+        "sshd",
+        "login",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "python",
+        "python3",
+        "node",
+        "nodejs",
+        "windowserver",
+        "finder",
+        "explorer",
+        "svchost",
+        "lsass",
+        "csrss",
+        "wininit",
+        "ollama",
+        "basalt",
+        "llama-server",
+        "omlx-server",
+        "vllm",
+        "sglang",
+    }
+)
+
+
+def _sanitize_custom_agents(raw: Any) -> Optional[List[Dict[str, str]]]:
+    if not isinstance(raw, list):
+        return None
+    out: List[Dict[str, str]] = []
+    for item in raw[:32]:
+        if not isinstance(item, dict):
+            continue
+        pat = str(item.get("match") or "").strip().lower()
+        key = str(item.get("key") or pat).strip().lower()
+        label = str(item.get("label") or key).strip()
+        if len(pat) < 3 or pat in _UNSAFE_CUSTOM_PATTERNS:
+            continue
+        out.append({"key": key, "match": pat, "label": label, "kind": str(item.get("kind") or "cli")})
+    return out or None
+
+
+def _pid_owned_by_current_user(pid: int) -> bool:
+    if IS_WINDOWS:
+        return True
+    my_uid = os.getuid()
+    if sys.platform == "linux":
+        try:
+            return os.stat(f"/proc/{pid}").st_uid == my_uid
+        except OSError:
+            return False
+    rc, out, _ = _run_cmd(["ps", "-o", "uid=", "-p", str(pid)], env=_c_locale_env(), timeout=2.0)
+    return rc == 0 and out.strip().isdigit() and int(out.strip()) == my_uid
+
+
+def action_control_agent(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
+    """Safely control a verified live AI coding agent (pause/resume/stop_child/terminate).
+
+    Safety invariants:
+    - Refuses pid <= 1, self, or any ancestor of caprun.
+    - Refuses any process not owned by the current OS user or classified as a local LLM server.
+    - Re-verifies target pid is currently classified as a live coding agent (with sanitized custom rules).
+    - Re-verifies proc_start_time when supplied (immune to PID reuse).
+    - For `stop_child`, verifies child_pid is a live descendant of target pid and not a shell/caprun.
+    """
+    op = str(req.get("op") or "").strip().lower()
+    if op not in ("pause", "resume", "stop_child", "terminate"):
+        return {"ok": False, "error": f"Unsupported op: {op!r}"}
+    try:
+        pid = int(req.get("pid") or 0)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "Invalid pid"}
+    if pid <= 1:
+        return {"ok": False, "error": "Invalid target PID"}
+
+    expected_start = str(req.get("proc_start_time") or "").strip()
+    custom = _sanitize_custom_agents(req.get("custom_agents"))
+
+    procs, children = _snapshot_host_processes()
+    protected_self = _self_ancestor_pids(procs)
+    if pid in protected_self:
+        return {"ok": False, "error": "Refusing to control caprun or its ancestor process"}
+    if not _pid_owned_by_current_user(pid):
+        return {"ok": False, "error": f"Refusing to control PID {pid} owned by another user"}
+    pinfo = procs.get(pid)
+    if pinfo and _classify_llm_proc(pinfo["comm"], pinfo["args"]) is not None:
+        return {"ok": False, "error": f"Refusing to control local LLM server PID {pid}"}
+
+    # Re-verify PID is currently a live detected AI agent!
+    detected = detect_live_agents(custom_agents=custom, pre_snap=(procs, children))
+    target_agent = next((a for a in detected if int(a["pid"]) == pid), None)
+    if target_agent is None:
+        return {"ok": False, "error": f"PID {pid} is not a recognized live AI coding agent"}
+
+    cur_start = read_proc_start_time(pid)
+    if expected_start and cur_start and cur_start != expected_start:
+        return {"ok": False, "error": f"PID {pid} start time changed (process exited/reused)"}
+
+    # Build subtree strictly under this agent (without crossing into nested agents or caprun)
+    other_agent_pids = {int(a["pid"]) for a in detected if int(a["pid"]) != pid}
+    subtree: List[int] = []
+    stack = [pid]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur not in procs or cur in protected_self:
+            continue
+        if cur != pid and cur in other_agent_pids:
+            continue
+        seen.add(cur)
+        subtree.append(cur)
+        for ch in children.get(cur, ()):
+            if ch not in seen:
+                stack.append(ch)
+
+    label = str(target_agent.get("display_name") or target_agent.get("agent_name") or f"PID {pid}")
+    agent_key = str(target_agent.get("agent_name") or "agent")
+
+    if op in ("pause", "resume"):
+        is_pause = op == "pause"
+        changed = 0
+        for tp in subtree:
+            if IS_WINDOWS:
+                if _win_suspend_or_resume(tp, suspend=is_pause):
+                    changed += 1
+            else:
+                try:
+                    os.kill(tp, signal.SIGSTOP if is_pause else signal.SIGCONT)
+                    changed += 1
+                except (ProcessLookupError, PermissionError):
+                    pass
+        if changed == 0:
+            return {"ok": False, "error": f"Could not {op} {label} (PID {pid}) — permission denied or exited"}
+        conn = open_db(root)
+        log_event(
+            conn,
+            "agent_paused" if is_pause else "agent_resumed",
+            f"{'Paused' if is_pause else 'Resumed'} {label} (PID {pid}, {changed} proc(s))",
+            agent_name=agent_key,
+        )
+        conn.close()
+        return {"ok": True, "op": op, "pid": pid, "affected": changed}
+
+    if op == "stop_child":
+        try:
+            child_pid = int(req.get("child_pid") or target_agent.get("active_child_pid") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid child_pid"}
+        if child_pid <= 1 or child_pid == pid or child_pid not in subtree or child_pid in protected_self:
+            return {"ok": False, "error": f"Child PID {child_pid} is no longer an active task under {label}"}
+        c_tree: List[int] = []
+        c_stack = [child_pid]
+        c_seen = set()
+        while c_stack:
+            c = c_stack.pop()
+            if c in c_seen or c not in procs or c in protected_self:
+                continue
+            c_seen.add(c)
+            c_tree.append(c)
+            for ch in children.get(c, ()):
+                if ch not in c_seen:
+                    c_stack.append(ch)
+        for cp in reversed(c_tree):
+            if IS_WINDOWS:
+                _win_terminate_pid(cp)
+            else:
+                try:
+                    os.kill(cp, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        conn = open_db(root)
+        log_event(
+            conn,
+            "child_stopped",
+            f"Stopped child task (PID {child_pid}) under {label} (agent kept alive)",
+            agent_name=agent_key,
+        )
+        conn.close()
+        return {"ok": True, "op": op, "pid": pid, "child_pid": child_pid}
+
+    # op == "terminate": cleanly terminate agent subtree (SIGTERM on POSIX, TerminateProcess on Windows)
+    # First resume if paused so SIGTERM is delivered immediately
+    for tp in reversed(subtree):
+        if IS_WINDOWS:
+            _win_terminate_pid(tp)
+        else:
+            try:
+                os.kill(tp, signal.SIGCONT)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                os.kill(tp, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+    conn = open_db(root)
+    log_event(
+        conn,
+        "agent_terminated",
+        f"Terminated {label} (PID {pid}) by human control",
+        agent_name=agent_key,
+    )
+    conn.close()
+    return {"ok": True, "op": op, "pid": pid}
+
+
 def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:
     handlers = {
         "doctor": action_doctor,
@@ -4436,6 +5190,9 @@ def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:
         "status": action_status,
         "tar_artifacts": action_tar_artifacts,
         "set_budget": action_set_budget,
+        "set_queue_paused": action_set_queue_paused,
+        "retry_job": action_retry_job,
+        "control_agent": action_control_agent,
         "gc": action_gc,
     }
     fn = handlers.get(action)
