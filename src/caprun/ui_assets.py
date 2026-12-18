@@ -877,6 +877,38 @@ UI_HTML = r"""<!DOCTYPE html>
     return String(s || "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
   }
 
+  function localizeEvent(msg) {
+    const s = String(msg || "");
+    if (lang !== "ko") return s;
+    let m = s.match(/^(\S+)\s+job\s+([0-9a-f]+)\s+hit\s+(\S+)\s+(?:soft\s+)?(RAM|VRAM)\s+cap\s+and\s+stopped\s+—\s+(\d+)\s+other\s+job\(s\)\s+kept\s+running/i);
+    if (m) return "🛡️ " + m[1] + " 작업(" + m[2] + ")이 " + m[3] + " " + m[4] + " 상한에 걸려 차단됨 — 다른 " + m[5] + "개 작업 무영향 유지";
+    m = s.match(/^(\S+)\s+job\s+([0-9a-f]+)\s+finished\s+in\s+(\S+)\s+\(peak\s+(\S+)\)/i);
+    if (m) return "✅ " + m[1] + " 작업(" + m[2] + ") 완료 (" + m[3] + ", 최대 RAM " + m[4] + ")";
+    m = s.match(/^(\S+)\s+job\s+([0-9a-f]+)\s+failed\s+\(exit\s+(-?\d+)\)\s+in\s+(\S+)\s+\(peak\s+(\S+)\)/i);
+    if (m) return "❌ " + m[1] + " 작업(" + m[2] + ") 실패 (exit " + m[3] + ", " + m[4] + ", 최대 RAM " + m[5] + ")";
+    m = s.match(/^(\S+)\s+job\s+([0-9a-f]+)\s+canceled\s+by\s+(.+)$/i);
+    if (m) return "⏹ " + m[1] + " 작업(" + m[2] + ") 중지됨 (" + m[3] + ")";
+    m = s.match(/^(\S+)\s+job\s+([0-9a-f]+)\s+timed\s+out\s+after\s+(.+)$/i);
+    if (m) return "⏱ " + m[1] + " 작업(" + m[2] + ") 시간 초과 (" + m[3] + ")";
+    m = s.match(/^(\S+)\s+started\s+(.+?)\s+\(([^)]+)\)$/);
+    if (m) return "▶ " + m[1] + " 시작 (" + m[3] + ")";
+    return s;
+  }
+
+  function localizeWait(msg) {
+    const s = String(msg || "");
+    if (lang !== "ko") return s;
+    let m = s.match(/^Waiting for GPU VRAM:\s*needs\s+(\S+),\s*max\s+(\S+)\s+free\s+\(([^)]+)\)/i);
+    if (m) return "GPU VRAM 여유 대기 중: " + m[1] + " 필요, 현재 최대 " + m[2] + " 여유 (" + m[3].replace("external", "상주 앱") + ")";
+    m = s.match(/^Waiting for RAM:\s*needs\s+(\S+),\s*(\S+)\s+available/i);
+    if (m) return "RAM 여유 대기 중: " + m[1] + " 필요, 현재 " + m[2] + " 여유";
+    m = s.match(/^Waiting for CPU:\s*(.+)$/i);
+    if (m) return "CPU 여유 대기 중: " + m[1];
+    m = s.match(/^Waiting for lock\s+(.+)$/i);
+    if (m) return "공유 잠금 대기 중: " + m[1];
+    return s;
+  }
+
   function humanTaskLabel(job) {
     const cmd = String(job.command_display || "");
     const low = cmd.toLowerCase();
@@ -1056,6 +1088,7 @@ UI_HTML = r"""<!DOCTYPE html>
       usedPct += pct;
       const sEl = el("div", "bar-seg");
       sEl.style.width = pct.toFixed(2) + "%";
+      if (pct > 0 && pct < 1.2) sEl.style.minWidth = "3px";
       sEl.style.background = seg.color;
       sEl.title = seg.label + ": " + seg.display;
       track.appendChild(sEl);
@@ -1129,7 +1162,7 @@ UI_HTML = r"""<!DOCTYPE html>
     }
 
     if (job.wait_reason) {
-      card.appendChild(el("div", "wait-box", "⏳ " + job.wait_reason));
+      card.appendChild(el("div", "wait-box", "⏳ " + localizeWait(job.wait_reason)));
     }
     if (job.state === "oom_killed") {
       card.appendChild(el("div", "shield-box", "🛡️ " + t("oomSaved") + (job.retry_hint ? " · " + job.retry_hint : "")));
@@ -1195,7 +1228,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
         const foot = el("div", "agent-foot");
         foot.appendChild(el("span", "", "RAM " + fmtBytes(a.rss_bytes) + " · CPU " + Number(a.cpu_pct || 0).toFixed(1) + "%"));
-        foot.appendChild(el("span", "", item.target + " · " + a.proc_count + " " + t("procs")));
+        foot.appendChild(el("span", "", item.target + " · PID " + a.pid + " · " + a.proc_count + " " + t("procs")));
         tile.appendChild(foot);
         grid.appendChild(tile);
       }
@@ -1247,22 +1280,38 @@ UI_HTML = r"""<!DOCTYPE html>
         continue;
       }
 
-      // CPU bar
+      // CPU bar (includes BOTH caprun protected jobs AND live detected AI agents!)
+      const cpuMap = h.live_cpu_by_agent || h.cpu_by_agent || {};
       const cpuSegs = [];
       let cpuUsed = 0;
-      for (const [ag, v] of Object.entries(h.cpu_by_agent || {})) {
-        cpuUsed += v;
-        cpuSegs.push({ label: ag, value: v, display: v + "c", color: agentColor(ag) });
+      const cpuEntries = Object.entries(cpuMap).sort((a, b) => Number(b[1]) - Number(a[1]));
+      for (const [ag, v] of cpuEntries) {
+        const fv = Number(v) || 0;
+        if (fv <= 0) continue;
+        cpuUsed += fv;
+        cpuSegs.push({
+          label: ag,
+          value: fv,
+          display: fv.toFixed(2) + "c (" + Math.round(fv * 100) + "%)",
+          color: agentColor(ag)
+        });
       }
-      blk.appendChild(renderStackedBar("CPU", cpuUsed + " / " + (h.cpu_budget || h.cpu_total) + " cores", cpuSegs, h.cpu_total || 1));
+      const cpuUsedTxt = cpuUsed >= 10 ? cpuUsed.toFixed(1) : (cpuUsed > 0 ? cpuUsed.toFixed(2) : "0");
+      const cpuPctTxt = cpuUsed > 0 ? " (" + Math.round(cpuUsed * 100) + "%)" : "";
+      blk.appendChild(renderStackedBar("CPU", cpuUsedTxt + " / " + (h.cpu_budget || h.cpu_total) + " cores" + cpuPctTxt, cpuSegs, h.cpu_total || 1));
 
-      // RAM bar
+      // RAM bar (includes BOTH caprun protected jobs AND live detected AI agents!)
+      const ramMap = h.live_ram_by_agent_bytes || h.ram_by_agent_bytes || {};
+      const ramExt = (h.live_ram_external_bytes != null) ? h.live_ram_external_bytes : h.ram_external_bytes;
       const ramSegs = [];
-      for (const [ag, v] of Object.entries(h.ram_by_agent_bytes || {})) {
-        ramSegs.push({ label: ag, value: v, display: fmtBytes(v), color: agentColor(ag) });
+      const ramEntries = Object.entries(ramMap).sort((a, b) => Number(b[1]) - Number(a[1]));
+      for (const [ag, v] of ramEntries) {
+        const iv = Number(v) || 0;
+        if (iv <= 0) continue;
+        ramSegs.push({ label: ag, value: iv, display: fmtBytes(iv), color: agentColor(ag) });
       }
-      if (h.ram_external_bytes > 0) {
-        ramSegs.push({ label: t("otherApps"), value: h.ram_external_bytes, display: fmtBytes(h.ram_external_bytes), color: "var(--ext)" });
+      if (ramExt > 0) {
+        ramSegs.push({ label: t("otherApps"), value: ramExt, display: fmtBytes(ramExt), color: "var(--ext)" });
       }
       blk.appendChild(renderStackedBar(
         "RAM",
@@ -1271,7 +1320,7 @@ UI_HTML = r"""<!DOCTYPE html>
         h.ram_total_bytes || 1
       ));
 
-      // GPU bars
+      // GPU bars (compact single-line name)
       for (const g of (h.gpus || [])) {
         const gSegs = [];
         for (const [ag, v] of Object.entries(g.by_agent_bytes || {})) {
@@ -1280,8 +1329,9 @@ UI_HTML = r"""<!DOCTYPE html>
         if (g.external_bytes > 0) {
           gSegs.push({ label: t("otherApps"), value: g.external_bytes, display: fmtBytes(g.external_bytes), color: "var(--ext)" });
         }
+        const shortGpu = String(g.name || "GPU").replace(/^NVIDIA\s+GeForce\s+/i, "").replace(/^NVIDIA\s+/i, "");
         blk.appendChild(renderStackedBar(
-          "GPU " + g.index + " · " + g.name,
+          "GPU " + g.index + " · " + shortGpu,
           fmtBytes(g.free_bytes) + " " + t("free") + " / " + fmtBytes(g.total_bytes),
           gSegs,
           g.total_bytes || 1
@@ -1289,6 +1339,15 @@ UI_HTML = r"""<!DOCTYPE html>
       }
 
       const leg = el("div", "legend");
+      for (const [ag, v] of ramEntries.slice(0, 5)) {
+        const iv = Number(v) || 0;
+        if (iv <= 0) continue;
+        const item = el("span", "legend-item");
+        const sw = el("span", "swatch"); sw.style.background = agentColor(ag);
+        item.appendChild(sw);
+        item.appendChild(document.createTextNode(ag + " " + fmtBytes(iv)));
+        leg.appendChild(item);
+      }
       const extItem = el("span", "legend-item");
       const swExt = el("span", "swatch"); swExt.style.background = "var(--ext)";
       extItem.appendChild(swExt); extItem.appendChild(document.createTextNode(t("otherApps")));
@@ -1402,7 +1461,7 @@ UI_HTML = r"""<!DOCTYPE html>
         const isGood = k === "succeeded";
         const row = el("div", "event-item" + (isAlert ? " alert" : isGood ? " good" : ""));
         row.appendChild(el("div", "event-ts", fmtTime(item.ev.ts) + " · " + item.target));
-        row.appendChild(el("div", "", item.ev.message));
+        row.appendChild(el("div", "", localizeEvent(item.ev.message)));
         evBox.appendChild(row);
       }
     }

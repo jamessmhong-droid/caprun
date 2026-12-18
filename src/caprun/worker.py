@@ -4197,6 +4197,12 @@ def build_status_snapshot(
     queued_jobs = [_row_to_job_dict(r, public=True) for r in active_rows if r["state"] == "queued"]
     recent_jobs = [_row_to_job_dict(r, public=True) for r in recent_rows]
 
+    managed_pids: set = set()
+    for r in active_rows:
+        if r["state"] in LIVE_STATES and r["pid"]:
+            managed_pids.add(int(r["pid"]))
+    detected_agents = detect_live_agents(managed_pids=managed_pids)
+
     ram_by_agent: Dict[str, int] = {}
     cpu_by_agent: Dict[str, int] = {}
     for j in running_jobs:
@@ -4204,9 +4210,23 @@ def build_status_snapshot(
         ram_by_agent[ag] = ram_by_agent.get(ag, 0) + max(0, int(j["cur_mem_bytes"]))
         cpu_by_agent[ag] = cpu_by_agent.get(ag, 0) + max(1, int(j["req_cpu"]))
 
+    # Combined live resource attribution (protected jobs + auto-detected live AI agents; zero double-count)
+    live_ram_by_agent: Dict[str, int] = dict(ram_by_agent)
+    live_cpu_by_agent: Dict[str, float] = {k: float(v) for k, v in cpu_by_agent.items()}
+    for a in detected_agents:
+        ag_raw = str(a.get("agent_name") or "agent")
+        # Roll claude-desktop into claude family for clean stacked bars
+        ag_key = "claude" if ag_raw == "claude-desktop" else ag_raw
+        live_ram_by_agent[ag_key] = live_ram_by_agent.get(ag_key, 0) + max(0, int(a.get("rss_bytes") or 0))
+        cores = max(0.0, float(a.get("cpu_pct") or 0.0) / 100.0)
+        if cores > 0.0:
+            live_cpu_by_agent[ag_key] = round(live_cpu_by_agent.get(ag_key, 0.0) + cores, 2)
+
     managed_ram = sum(ram_by_agent.values())
     used_ram = max(0, total_ram - avail_ram)
     external_ram = max(0, used_ram - managed_ram)
+    live_agents_ram = sum(live_ram_by_agent.values())
+    live_external_ram = max(0, used_ram - live_agents_ram)
 
     gpu_views: List[Dict[str, Any]] = []
     for g in gpus:
@@ -4220,12 +4240,6 @@ def build_status_snapshot(
                 managed_v += v
         ext_v = max(0, int(g["used_bytes"]) - managed_v)
         gpu_views.append({**g, "by_agent_bytes": by_agent, "external_bytes": ext_v})
-
-    managed_pids: set = set()
-    for r in active_rows:
-        if r["state"] in LIVE_STATES and r["pid"]:
-            managed_pids.add(int(r["pid"]))
-    detected_agents = detect_live_agents(managed_pids=managed_pids)
 
     events = [
         {
@@ -4255,12 +4269,15 @@ def build_status_snapshot(
             "cpu_total": total_cpu,
             "cpu_budget": budget["max_cpu"],
             "cpu_by_agent": cpu_by_agent,
+            "live_cpu_by_agent": live_cpu_by_agent,
             "loadavg": [round(load1, 2), round(load5, 2), round(load15, 2)],
             "ram_total_bytes": total_ram,
             "ram_available_bytes": avail_ram,
             "ram_budget_bytes": budget["max_mem_bytes"],
             "ram_by_agent_bytes": ram_by_agent,
             "ram_external_bytes": external_ram,
+            "live_ram_by_agent_bytes": live_ram_by_agent,
+            "live_ram_external_bytes": live_external_ram,
             "gpus": gpu_views,
         },
         "detected_agents": detected_agents,
