@@ -25,8 +25,18 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
+import re
 
-from .transport import TargetTransport
+from .config import ConfigError, normalize_target_uri
+from .setup_cmd import (
+    get_setup_status,
+    install_claude_hook,
+    is_claude_hook_installed,
+    remove_claude_hook,
+    remove_target_from_user_config,
+    save_target_to_user_config,
+)
+from .transport import TargetTransport, TransportError, parse_ssh_uri
 from .ui_assets import UI_HTML
 
 
@@ -69,55 +79,148 @@ class TargetHub:
         }
         self._subscribers: List[queue.Queue] = []
         self._stop = threading.Event()
+        self._target_stops: Dict[str, threading.Event] = {}
+        self._started = False
         self._threads: List[threading.Thread] = []
 
+    def _spawn_target_poller(self, alias: str, uri: str, tr: TargetTransport, stop_ev: threading.Event) -> None:
+        t = threading.Thread(
+            target=self._poll_loop,
+            args=(alias, uri, tr, stop_ev),
+            daemon=True,
+            name=f"caprun-stream-{alias}",
+        )
+        t.start()
+        self._threads.append(t)
+
     def start(self) -> None:
-        for alias, uri in self.targets:
-            t = threading.Thread(
-                target=self._poll_loop,
-                args=(alias, uri),
-                daemon=True,
-                name=f"caprun-stream-{alias}",
-            )
-            t.start()
-            self._threads.append(t)
+        with self._lock:
+            self._started = True
+            items = [(alias, uri, self.transports[alias]) for alias, uri in self.targets]
+            for alias, _uri, _tr in items:
+                self._target_stops[alias] = threading.Event()
+            stops = {alias: self._target_stops[alias] for alias, _, _ in items}
+        for alias, uri, tr in items:
+            self._spawn_target_poller(alias, uri, tr, stops[alias])
         broadcaster = threading.Thread(target=self._broadcast_loop, daemon=True, name="caprun-sse")
         broadcaster.start()
         self._threads.append(broadcaster)
 
     def stop(self) -> None:
         self._stop.set()
+        with self._lock:
+            for ev in self._target_stops.values():
+                ev.set()
 
-    def _poll_loop(self, alias: str, uri: str) -> None:
-        tr = self.transports[alias]
+    def list_targets(self) -> List[Tuple[str, str]]:
+        with self._lock:
+            return list(self.targets)
+
+    def add_target(self, alias: str, raw_target: str, *, persist: bool = True) -> Dict[str, Any]:
+        raw_s = str(raw_target or "").strip()
+        raw_alias = str(alias or "").strip()
+        if not raw_alias and raw_s:
+            raw_alias = raw_s.replace("ssh://", "").split("@")[-1].split(":")[0]
+        alias_clean = re.sub(r"[^A-Za-z0-9_-]", "", raw_alias)
+        if not alias_clean or alias_clean == "local" or alias_clean.startswith("-") or len(alias_clean) > 48:
+            return {"ok": False, "error": f"Invalid machine alias: {raw_alias!r}"}
+        try:
+            uri = normalize_target_uri(raw_s)
+            if uri == "local":
+                return {"ok": False, "error": "Cannot add 'local' as a remote machine"}
+            parse_ssh_uri(uri)
+        except (ConfigError, TransportError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+        with self._lock:
+            existing_tr = self.transports.get(alias_clean)
+            if existing_tr is not None:
+                if existing_tr.target_uri == uri:
+                    return {
+                        "ok": True,
+                        "already": True,
+                        "alias": alias_clean,
+                        "uri": uri,
+                        "targets": [a for a, _ in self.targets],
+                    }
+                return {"ok": False, "error": f"Machine alias '{alias_clean}' already exists"}
+
+        if persist:
+            try:
+                save_target_to_user_config(alias_clean, uri)
+            except ConfigError as exc:
+                return {"ok": False, "error": str(exc)}
+
+        tr = TargetTransport(uri, state_dir=self.state_dir)
+        stop_ev = threading.Event()
+        with self._lock:
+            self.targets.append((alias_clean, uri))
+            self.transports[alias_clean] = tr
+            self._target_stops[alias_clean] = stop_ev
+            self._latest[alias_clean] = {
+                "ok": False,
+                "connecting": True,
+                "uri": uri,
+                "received_at": time.time(),
+            }
+            should_start = self._started
+            target_names = [a for a, _ in self.targets]
+        if should_start:
+            self._spawn_target_poller(alias_clean, uri, tr, stop_ev)
+        return {"ok": True, "alias": alias_clean, "uri": uri, "targets": target_names}
+
+    def remove_target(self, alias: str, *, persist: bool = True) -> Dict[str, Any]:
+        alias_clean = re.sub(r"[^A-Za-z0-9_-]", "", str(alias or "").strip())
+        if not alias_clean or alias_clean == "local":
+            return {"ok": False, "error": "Cannot remove the local machine"}
+        with self._lock:
+            ev = self._target_stops.pop(alias_clean, None)
+            if ev is not None:
+                ev.set()
+            self.transports.pop(alias_clean, None)
+            self._latest.pop(alias_clean, None)
+            self.targets = [(a, u) for a, u in self.targets if a != alias_clean]
+            target_names = [a for a, _ in self.targets]
+        if persist:
+            try:
+                remove_target_from_user_config(alias_clean)
+            except ConfigError as exc:
+                return {"ok": False, "error": str(exc)}
+        return {"ok": True, "alias": alias_clean, "targets": target_names}
+
+    def _poll_loop(self, alias: str, uri: str, tr: TargetTransport, stop_ev: threading.Event) -> None:
         backoff = 1.5
-        while not self._stop.is_set():
+        while not self._stop.is_set() and not stop_ev.is_set():
             got_any = False
             try:
                 for snap in tr.stream_status(interval_s=1.0, limit=20, custom_agents=self.custom_agents or None):
-                    if self._stop.is_set():
+                    if self._stop.is_set() or stop_ev.is_set():
                         return
                     got_any = True
                     backoff = 1.5
                     snap["received_at"] = time.time()
                     snap["uri"] = uri
                     with self._lock:
-                        self._latest[alias] = snap
-                if not self._stop.is_set():
+                        if self._target_stops.get(alias) is stop_ev:
+                            self._latest[alias] = snap
+                if not self._stop.is_set() and not stop_ev.is_set():
                     with self._lock:
+                        if self._target_stops.get(alias) is stop_ev:
+                            prev = dict(self._latest.get(alias) or {})
+                            prev["ok"] = False
+                            prev["connecting"] = False
+                            prev["error"] = "Stream closed unexpectedly; reconnecting..."
+                            self._latest[alias] = prev
+            except Exception as exc:
+                with self._lock:
+                    if self._target_stops.get(alias) is stop_ev:
                         prev = dict(self._latest.get(alias) or {})
                         prev["ok"] = False
                         prev["connecting"] = False
-                        prev["error"] = "Stream closed unexpectedly; reconnecting..."
+                        prev["error"] = str(exc)
                         self._latest[alias] = prev
-            except Exception as exc:
-                with self._lock:
-                    prev = dict(self._latest.get(alias) or {})
-                    prev["ok"] = False
-                    prev["connecting"] = False
-                    prev["error"] = str(exc)
-                    self._latest[alias] = prev
-            self._stop.wait(backoff if not got_any else 1.5)
+            if stop_ev.wait(backoff if not got_any else 1.5):
+                return
             backoff = min(15.0, backoff * 1.7)
 
     def snapshot_payload(self) -> Dict[str, Any]:
@@ -158,8 +261,12 @@ class TargetHub:
                         pass
             self._stop.wait(1.0)
 
+    def _get_transport(self, target_alias: str) -> Optional[TargetTransport]:
+        with self._lock:
+            return self.transports.get(target_alias)
+
     def fetch_log_tail(self, target_alias: str, job_id: str) -> Dict[str, Any]:
-        tr = self.transports.get(target_alias)
+        tr = self._get_transport(target_alias)
         if not tr:
             return {"ok": False, "error": f"Unknown target: {target_alias}"}
         try:
@@ -168,7 +275,7 @@ class TargetHub:
             return {"ok": False, "error": str(exc)}
 
     def cancel_job(self, target_alias: str, job_id: str) -> Dict[str, Any]:
-        tr = self.transports.get(target_alias)
+        tr = self._get_transport(target_alias)
         if not tr:
             return {"ok": False, "error": f"Unknown target: {target_alias}"}
         try:
@@ -186,7 +293,7 @@ class TargetHub:
             return {"ok": False, "error": str(exc)}
 
     def retry_job(self, target_alias: str, job_id: str, *, mem_multiplier: float = 2.0) -> Dict[str, Any]:
-        tr = self.transports.get(target_alias)
+        tr = self._get_transport(target_alias)
         if not tr:
             return {"ok": False, "error": f"Unknown target: {target_alias}"}
         try:
@@ -199,7 +306,7 @@ class TargetHub:
             return {"ok": False, "error": str(exc)}
 
     def set_queue_paused(self, target_alias: str, *, paused: bool) -> Dict[str, Any]:
-        tr = self.transports.get(target_alias)
+        tr = self._get_transport(target_alias)
         if not tr:
             return {"ok": False, "error": f"Unknown target: {target_alias}"}
         try:
@@ -214,7 +321,7 @@ class TargetHub:
         max_cpu: Optional[int] = None,
         ram_reserve: Optional[str] = None,
     ) -> Dict[str, Any]:
-        tr = self.transports.get(target_alias)
+        tr = self._get_transport(target_alias)
         if not tr:
             return {"ok": False, "error": f"Unknown target: {target_alias}"}
         req: Dict[str, Any] = {}
@@ -236,7 +343,7 @@ class TargetHub:
         proc_start_time: str = "",
         child_pid: int = 0,
     ) -> Dict[str, Any]:
-        tr = self.transports.get(target_alias)
+        tr = self._get_transport(target_alias)
         if not tr:
             return {"ok": False, "error": f"Unknown target: {target_alias}"}
         req: Dict[str, Any] = {
@@ -252,10 +359,33 @@ class TargetHub:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def run_doctor(self, target_alias: str) -> Dict[str, Any]:
+        tr = self._get_transport(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        try:
+            return tr.call("doctor", {}, timeout=15.0)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def run_gc(self, target_alias: str, *, days: float = 0.0, clean_slots: bool = False) -> Dict[str, Any]:
+        tr = self._get_transport(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        try:
+            return tr.call(
+                "gc",
+                {"days": max(0.0, float(days)), "clean_slots": bool(clean_slots)},
+                timeout=20.0,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def launch_oom_demo(self, target_alias: str) -> Dict[str, Any]:
         """Launch fixed, safe 5-second OOM containment demo (no user-supplied command)."""
-        alias = target_alias or (self.targets[0][0] if self.targets else "local")
-        tr = self.transports.get(alias)
+        with self._lock:
+            alias = target_alias or (self.targets[0][0] if self.targets else "local")
+            tr = self.transports.get(alias)
         if not tr:
             return {"ok": False, "error": f"Unknown target: {alias}"}
         py_cmd = "python3" if tr.is_remote else sys.executable
@@ -379,6 +509,10 @@ def make_handler(
                 "/api/action/queue",
                 "/api/action/budget",
                 "/api/action/agent",
+                "/api/action/setup_hook",
+                "/api/action/target_add",
+                "/api/action/target_remove",
+                "/api/action/gc",
             }
             if parsed.path not in allowed_post:
                 self.send_error(HTTPStatus.NOT_FOUND, "Not found")
@@ -482,6 +616,50 @@ def make_handler(
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
+            if parsed.path == "/api/action/setup_hook":
+                enabled = bool(payload.get("enabled", True))
+                ok, msg = install_claude_hook() if enabled else remove_claude_hook()
+                res = {
+                    "ok": ok,
+                    "message": msg,
+                    "claude_hook_installed": is_claude_hook_installed(),
+                }
+                self._send_json(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/target_add":
+                alias = str(payload.get("alias") or "").strip()
+                target = str(payload.get("target") or "").strip()
+                if not target:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing target"})
+                    return
+                res = hub.add_target(alias, target, persist=True)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/target_remove":
+                alias = str(payload.get("alias") or "").strip()
+                if not alias:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing alias"})
+                    return
+                res = hub.remove_target(alias, persist=True)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/gc":
+                target = str(payload.get("target") or "").strip()
+                if not target:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing target"})
+                    return
+                try:
+                    days = max(0.0, float(payload.get("days", 0.0)))
+                except (TypeError, ValueError):
+                    days = 0.0
+                clean_slots = bool(payload.get("clean_slots", False))
+                res = hub.run_gc(target, days=days, clean_slots=clean_slots)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
         def do_PUT(self) -> None:
             self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed")
 
@@ -529,6 +707,20 @@ def make_handler(
                 job_id = (qs.get("job_id") or [""])[0]
                 res = hub.fetch_log_tail(target, job_id)
                 self._send_json(HTTPStatus.OK, res)
+                return
+
+            if parsed.path == "/api/setup/status":
+                status = get_setup_status()
+                status["live_targets"] = [{"alias": a, "uri": u} for a, u in hub.list_targets()]
+                status["read_only"] = read_only
+                self._send_json(HTTPStatus.OK, status)
+                return
+
+            if parsed.path == "/api/doctor":
+                qs = urllib.parse.parse_qs(parsed.query)
+                target = (qs.get("target") or ["local"])[0]
+                res = hub.run_doctor(target)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
             if parsed.path == "/api/events":

@@ -681,6 +681,179 @@ UI_HTML = r"""<!DOCTYPE html>
     border-color: rgba(245, 158, 11, 0.55);
     background: rgba(245, 158, 11, 0.06);
   }
+  .agent-tile.stale-idle {
+    border-color: rgba(245, 158, 11, 0.32);
+  }
+  .uptime-stale { color: #fcd34d; font-weight: 600; }
+  .agent-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+    padding-bottom: 9px;
+    border-bottom: 1px solid rgba(36, 50, 74, 0.7);
+  }
+  .toolbar-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .chip-sm {
+    padding: 3px 9px;
+    font-size: 11.5px;
+  }
+  .sort-select {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 7px;
+    padding: 3px 8px;
+    font-size: 12px;
+    font-family: var(--sans);
+  }
+  .doctor-box {
+    background: #0b1120;
+    border: 1px solid var(--border-hi);
+    border-radius: 9px;
+    padding: 10px 12px;
+    margin-bottom: 11px;
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .doctor-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-weight: 700;
+  }
+  .doctor-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px 10px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 8, 16, 0.74);
+    backdrop-filter: blur(4px);
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .modal-dialog {
+    width: 100%;
+    max-width: 680px;
+    max-height: 88vh;
+    background: var(--panel);
+    border: 1px solid var(--border-hi);
+    border-radius: 14px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel-2);
+  }
+  .modal-title {
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .modal-tabs {
+    display: flex;
+    gap: 6px;
+    padding: 10px 18px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(17, 24, 39, 0.7);
+    flex-wrap: wrap;
+  }
+  .modal-body {
+    padding: 16px 18px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+  .modal-feedback {
+    margin: 10px 18px 0;
+  }
+  .setup-card {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .setup-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .code-line {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: #070b12;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 10px;
+    color: #93c5fd;
+    word-break: break-all;
+    white-space: pre-wrap;
+    margin: 0;
+  }
+  .form-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .text-input {
+    background: #0b1120;
+    border: 1px solid var(--border-hi);
+    border-radius: 7px;
+    color: var(--text);
+    padding: 6px 9px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    flex: 1 1 150px;
+    min-width: 120px;
+  }
+  .select-input {
+    background: #0b1120;
+    border: 1px solid var(--border-hi);
+    border-radius: 7px;
+    color: var(--text);
+    padding: 6px 9px;
+    font-family: var(--sans);
+    font-size: 12.5px;
+  }
+  .field-label {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 600;
+    min-width: 78px;
+  }
 </style>
 </head>
 <body>
@@ -692,6 +865,8 @@ UI_HTML = r"""<!DOCTYPE html>
   <div id="headline" class="headline">Connecting...</div>
   <div class="header-actions">
     <button id="demoBtn" class="btn btn-primary hidden" type="button">Try 5s OOM Demo</button>
+    <button id="notifyBtn" class="btn btn-ghost" type="button">🔔 Alerts</button>
+    <button id="setupBtn" class="btn btn-ghost" type="button">⚙️ Setup</button>
     <button id="langBtn" class="btn btn-ghost" type="button">한국어</button>
     <div class="live-pill">
       <span id="liveDot" class="dot"></span>
@@ -742,6 +917,7 @@ UI_HTML = r"""<!DOCTYPE html>
           </div>
           <span id="detectedSub" class="section-sub">Auto-detected · Zero config</span>
         </div>
+        <div id="agentToolbar" class="agent-toolbar hidden"></div>
         <div id="detectedAgents"></div>
         <div id="setupHint" class="setup-hint">
           <span id="setupHintText"></span>
@@ -768,6 +944,7 @@ UI_HTML = r"""<!DOCTYPE html>
           <span id="machinesSub" class="section-sub">CPU · RAM · GPU</span>
         </div>
         <div id="budgetPanel" class="hidden"></div>
+        <div id="doctorPanel" class="hidden"></div>
         <div id="targetsContainer"></div>
       </section>
 
@@ -792,6 +969,18 @@ UI_HTML = r"""<!DOCTYPE html>
   </main>
 </div>
 
+<div id="setupModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <div class="modal-dialog">
+    <div class="modal-header">
+      <div id="setupModalTitle" class="modal-title">Setup &amp; Tools</div>
+      <button id="setupCloseBtn" class="btn btn-ghost btn-xs" type="button">✕</button>
+    </div>
+    <div id="setupTabs" class="modal-tabs"></div>
+    <div id="setupFeedback" class="modal-feedback hidden"></div>
+    <div id="setupBody" class="modal-body"></div>
+  </div>
+</div>
+
 <script nonce="__CSP_NONCE__">
 (function() {
   const SESSION_TOKEN = "__CAPRUN_TOKEN__";
@@ -811,7 +1000,7 @@ UI_HTML = r"""<!DOCTYPE html>
       vt2Head: "2. Stop one runaway from freezing your PC",
       vt2Body: "Each protected job gets a real RAM/CPU cap. If one agent spikes memory, only that job stops — siblings stay untouched.",
       vt3Head: "3. Connect once, forget CLI flags",
-      vt3Body: "Run `caprun setup` once in your terminal to wire Claude/Codex/Gemini automatically, or click the 5s Demo button above.",
+      vt3Body: "Click '⚙️ Setup' above (or run `caprun setup`) to wire Claude/Codex/Gemini and SSH servers in one click, or try the 5s Demo.",
       protectedTitle: "Who Is Doing What Right Now",
       protectedSub: "Protected by caprun seatbelt (RAM/CPU capped)",
       protectedEmpty: "No protected jobs running right now. Click 'Try 5s OOM Demo' above to watch caprun stop a runaway job live.",
@@ -825,9 +1014,55 @@ UI_HTML = r"""<!DOCTYPE html>
       noCap: "No RAM Cap",
       capped: "Capped",
       procs: "procs",
-      setupHint: "Tip: Put heavy agent runs under automatic RAM/CPU caps with one command: caprun setup",
-      copySetup: "Copy `caprun setup`",
+      setupHint: "Tip: Connect automatic RAM/CPU seatbelts for Claude, Codex, Gemini & SSH servers right from the browser.",
+      copySetup: "⚙️ Open 1-Click Setup",
       copied: "Copied!",
+      notifyOff: "🔔 Alerts",
+      notifyOn: "🔔 Alerts ON",
+      notifyEnabledToast: "Desktop alerts & gentle chime enabled (notifies when jobs finish, OOM blocks, or a working agent becomes idle).",
+      notifyDisabledToast: "Alerts turned off.",
+      setupBtn: "⚙️ Setup",
+      setupModalTitle: "caprun Setup & Beginner Tools",
+      tabSetup: "🛡️ 1-Click Setup",
+      tabMachines: "🖥️ Machines",
+      tabBuilder: "🧰 Command Builder",
+      filterAll: "All",
+      filterWorking: "Working",
+      filterIdle: "Idle",
+      sortDefault: "Sort: Status",
+      sortRam: "Sort: RAM ↓",
+      sortUptime: "Sort: Oldest ↓",
+      longIdleTag: "💤 Long idle",
+      doctorBtn: "🩺 Doctor",
+      gcBtn: "🧹 Clean",
+      doctorTitle: "Machine Health Check",
+      doctorOk: "No warnings — ready for protected runs.",
+      closeBtn: "Close",
+      copyBtn: "Copy",
+      hookConnected: "Connected ✓",
+      hookNotConnected: "Not connected",
+      hookConnectBtn: "🛡️ Enable Claude Seatbelt",
+      hookDisconnectBtn: "Disconnect Hook",
+      hookDesc: "Automatically wraps heavy pytest, cargo, npm test, and backtest commands inside caprun RAM/CPU caps. Backs up ~/.claude/settings.json to .bak first.",
+      detectedToolsLbl: "Detected AI tools on this PC",
+      otherAgentsLbl: "Connect other AI agents (1-click copy)",
+      liveMachinesLbl: "Monitored machines (live hot-add / remove)",
+      sshFoundLbl: "Discovered from ~/.ssh/config (click to add live)",
+      sshNone: "No extra SSH hosts found in ~/.ssh/config.",
+      addMachineLbl: "Add SSH machine manually",
+      addBtn: "+ Add",
+      removeBtn: "Remove",
+      defaultTag: "Local",
+      builderTargetLbl: "Machine",
+      builderPresetLbl: "Preset",
+      builderCmdLbl: "Command",
+      builderPreviewLbl: "Copy & paste into your terminal or AI agent",
+      builderTip: "Runs your command inside caprun's automatic RAM/CPU queue so it cannot freeze your machine.",
+      presetTest: "test (4 cores / 8G RAM)",
+      presetBacktest: "backtest (16 cores / 48G RAM)",
+      presetGpu: "gpu (8 cores / 32G RAM / 1 GPU)",
+      presetCustom: "Custom CPU / RAM",
+      gcDone: (t, n) => n > 0 ? (t + ": cleaned " + n + " finished job record(s).") : (t + ": no finished job records to clean."),
       recentTitle: "Recent Protected Runs",
       recentSub: "Click any card to view output logs",
       recentEmpty: "No completed protected jobs yet.",
@@ -853,8 +1088,8 @@ UI_HTML = r"""<!DOCTYPE html>
       confirmYes: "Confirm",
       confirmNo: "Cancel",
       retry2xBtn: "🔄 Retry (2× RAM)",
-      queuePauseBtn: "⏸ Pause Queue",
-      queueResumeBtn: "▶ Resume Queue",
+      queuePauseBtn: "⏸ Queue",
+      queueResumeBtn: "▶ Resume",
       queuePausedTag: "Queue Paused",
       budgetBtn: "⚙️ Budget",
       budgetCpu: "Max CPU",
@@ -898,7 +1133,7 @@ UI_HTML = r"""<!DOCTYPE html>
       vt2Head: "2. 한 놈이 폭주해도 내 PC와 다른 에이전트 보호",
       vt2Body: "안전벨트가 켜진 작업은 RAM/CPU 상한을 넘기면 그 작업만 즉시 차단되고, 같이 돌던 다른 에이전트는 끝까지 안전합니다.",
       vt3Head: "3. 한 번만 연결하면 명령어 신경 쓸 필요 없음",
-      vt3Body: "터미널에서 `caprun setup` 한 번이면 자동 연결됩니다. 먼저 위 '5초 OOM 방어 체험' 버튼을 눌러 직접 확인해 보세요.",
+      vt3Body: "위 '⚙️ 설정' 버튼 한 번으로 Claude·원격 SSH 서버를 바로 연결할 수 있습니다. 먼저 '5초 OOM 방어 체험'으로 직접 확인해 보세요.",
       protectedTitle: "안전벨트 보호 작업 (실행 · 대기 중)",
       protectedSub: "RAM·CPU 상한이 실제로 적용되는 작업",
       protectedEmpty: "현재 보호 실행 중인 작업이 없습니다. 위 '▶ 5초 OOM 방어 체험'을 눌러 폭주 차단을 직접 확인해 보세요.",
@@ -912,9 +1147,55 @@ UI_HTML = r"""<!DOCTYPE html>
       noCap: "제한 없음",
       capped: "안전벨트 ON",
       procs: "프로세스",
-      setupHint: "팁: 터미널에서 `caprun setup` 한 번만 실행하면 무거운 테스트·빌드가 자동으로 RAM/CPU 제한을 받습니다.",
-      copySetup: "`caprun setup` 복사",
+      setupHint: "팁: 터미널을 열지 않고도 Claude·Codex·Gemini 자동 안전벨트와 원격 SSH 서버를 버튼 한 번으로 연결할 수 있습니다.",
+      copySetup: "⚙️ 브라우저에서 바로 설정",
       copied: "복사됨!",
+      notifyOff: "🔔 알림",
+      notifyOn: "🔔 알림 켜짐",
+      notifyEnabledToast: "완료·차단 알림이 켜졌습니다 (작업 완료, OOM 방어, 작업 중이던 에이전트가 입력 대기로 바뀌면 알림).",
+      notifyDisabledToast: "알림이 꺼졌습니다.",
+      setupBtn: "⚙️ 설정",
+      setupModalTitle: "caprun 원클릭 설정 · 초보자 도구",
+      tabSetup: "🛡️ 1클릭 연결",
+      tabMachines: "🖥️ 기기 관리",
+      tabBuilder: "🧰 명령어 조립기",
+      filterAll: "전체",
+      filterWorking: "작업 중",
+      filterIdle: "대기 중",
+      sortDefault: "정렬: 상태순",
+      sortRam: "정렬: RAM 많은 순",
+      sortUptime: "정렬: 오래된 순",
+      longIdleTag: "💤 오래 대기",
+      doctorBtn: "🩺 진단",
+      gcBtn: "🧹 기록 정리",
+      doctorTitle: "기기 상태 진단",
+      doctorOk: "경고 없음 — 보호 실행 준비 완료.",
+      closeBtn: "닫기",
+      copyBtn: "복사",
+      hookConnected: "연결됨 ✓",
+      hookNotConnected: "미연결",
+      hookConnectBtn: "🛡️ Claude 안전벨트 켜기",
+      hookDisconnectBtn: "연결 해제",
+      hookDesc: "Claude Code가 무거운 pytest·cargo·npm test·backtest 명령을 실행할 때 자동으로 caprun RAM/CPU 제한을 겁니다. 기존 ~/.claude/settings.json은 .bak 백업 후 안전하게 병합합니다.",
+      detectedToolsLbl: "이 PC에서 감지된 AI 도구",
+      otherAgentsLbl: "다른 AI 에이전트 연결 (1클릭 복사)",
+      liveMachinesLbl: "현재 모니터링 중인 기기 (재시작 없이 추가/제거)",
+      sshFoundLbl: "~/.ssh/config에서 발견된 서버 (클릭하면 즉시 추가)",
+      sshNone: "~/.ssh/config에서 추가 가능한 SSH 서버를 찾지 못했습니다.",
+      addMachineLbl: "원격 SSH 서버 직접 추가",
+      addBtn: "+ 추가",
+      removeBtn: "제거",
+      defaultTag: "기본",
+      builderTargetLbl: "실행 기기",
+      builderPresetLbl: "안전벨트 프리셋",
+      builderCmdLbl: "실행 명령어",
+      builderPreviewLbl: "터미널이나 AI 에이전트에 그대로 복사해서 쓰세요",
+      builderTip: "명령어를 외울 필요 없이 골라서 복사하면, RAM/CPU 상한이 걸린 상태로 안전하게 실행됩니다.",
+      presetTest: "테스트 (4코어 / RAM 8G)",
+      presetBacktest: "백테스트 (16코어 / RAM 48G)",
+      presetGpu: "GPU 작업 (8코어 / RAM 32G / GPU 1)",
+      presetCustom: "직접 CPU / RAM 지정",
+      gcDone: (t, n) => n > 0 ? (t + ": 완료된 작업 기록 " + n + "건을 정리했습니다.") : (t + ": 정리할 완료 작업 기록이 없습니다."),
       recentTitle: "최근 완료 · 차단 기록",
       recentSub: "카드를 클릭하면 출력 로그가 열립니다",
       recentEmpty: "아직 완료된 보호 작업이 없습니다.",
@@ -1036,6 +1317,19 @@ UI_HTML = r"""<!DOCTYPE html>
     return Math.floor(m / 60) + "h " + (m % 60) + "m";
   }
 
+  function fmtUptime(sec) {
+    if (sec == null || isNaN(sec) || Number(sec) <= 0) return "";
+    const s = Math.floor(Number(sec));
+    const ko = lang === "ko";
+    if (s < 60) return ko ? "1분 미만" : "<1m";
+    const m = Math.floor(s / 60);
+    if (m < 60) return ko ? (m + "분") : (m + "m");
+    const h = Math.floor(m / 60), rm = m % 60;
+    if (h < 24) return ko ? (h + "시간" + (rm ? " " + rm + "분" : "")) : (h + "h" + (rm ? " " + rm + "m" : ""));
+    const d = Math.floor(h / 24), rh = h % 24;
+    return ko ? (d + "일" + (rh ? " " + rh + "시간" : "")) : (d + "d" + (rh ? " " + rh + "h" : ""));
+  }
+
   function fmtTime(ts) {
     if (!ts) return "";
     return new Date(ts * 1000).toLocaleTimeString(lang === "ko" ? "ko-KR" : "en-US", { hour12: false });
@@ -1072,6 +1366,24 @@ UI_HTML = r"""<!DOCTYPE html>
     if (m) return "✕ " + m[1] + " 종료됨 (PID " + m[2] + ")";
     if (/^Queue paused by human/i.test(s)) return "⏸ 큐 일시정지됨 (새 작업 진입 대기)";
     if (/^Queue resumed by human/i.test(s)) return "▶ 큐 재개됨";
+    return s;
+  }
+
+  function localizeDoctorWarn(msg) {
+    const s = String(msg || "");
+    if (lang !== "ko") return s;
+    if (/macOS has no cgroups/i.test(s)) {
+      return "macOS는 커널 cgroup이 없어 동시 실행 큐 + 소프트 RSS 감시기로 동작합니다 (하드 커널 RAM 제한은 Linux/Windows에서 지원).";
+    }
+    if (/loginctl linger is not enabled/i.test(s)) {
+      return "loginctl linger가 꺼져 있어 SSH 연결이 끊기면 실행 중인 작업이 종료될 수 있습니다. 서버에서 1회 실행: loginctl enable-linger $(whoami)";
+    }
+    if (/User systemd cgroup v2 unavailable/i.test(s)) {
+      return "사용자 systemd cgroup v2를 사용할 수 없어 소프트 POSIX 모드로 동작합니다 (" + s.replace(/^.*?\((.*?)\).*$/, "$1") + ").";
+    }
+    if (/cpu controller not delegated/i.test(s)) {
+      return "cgroup v2 CPU 컨트롤러가 위임되지 않아 sched_setaffinity만 적용됩니다.";
+    }
     return s;
   }
 
@@ -1120,27 +1432,163 @@ UI_HTML = r"""<!DOCTYPE html>
 
   let latestPayload = null;
   let selectedTargetFilter = "ALL";
+  let agentFilter = "all";
+  let agentSort = "default";
   let selectedKey = null;
   let logReqSeq = 0;
   let cachedLogs = { key: null, text: "", error: "" };
   let activeBudgetTarget = null;
+  let activeDoctor = null; // { target, data }
   let confirmTermKey = null;
   let lastConnState = "live";
+  let setupModalOpen = false;
+  let setupTab = "setup";
+  let setupData = null;
+  let builderState = { target: "local", preset: "test", cpu: "4", mem: "8G", cmd: "pytest -q" };
+  let notifyEnabled = (() => {
+    try { return localStorage.getItem("caprun_notify") === "1"; } catch (_) { return false; }
+  })();
+  let seenInitialSnap = false;
+  const prevJobStates = new Map();
+  const prevAgentStates = new Map();
 
   const demoBtn = document.getElementById("demoBtn");
+  const notifyBtn = document.getElementById("notifyBtn");
+  const setupBtn = document.getElementById("setupBtn");
   const langBtn = document.getElementById("langBtn");
   const toastBanner = document.getElementById("toastBanner");
   const errorBanner = document.getElementById("errorBanner");
 
+  function copyText(text, btn, restoreText) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+    if (btn) {
+      const old = restoreText || btn.textContent;
+      btn.textContent = t("copied");
+      setTimeout(() => { btn.textContent = old; }, 1300);
+    }
+  }
+
+  function playChime(isAlert) {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const notes = isAlert ? [520, 390] : [587.3, 880];
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        const start = ctx.currentTime + idx * 0.13;
+        gain.gain.setValueAtTime(0.001, start);
+        gain.gain.exponentialRampToValueAtTime(0.06, start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.22);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.24);
+      });
+      setTimeout(() => { try { ctx.close(); } catch (_) {} }, 700);
+    } catch (_) {}
+  }
+
+  function fireUserAlert(title, body, isAlert) {
+    if (!notifyEnabled) return;
+    playChime(isAlert);
+    showToast(title + (body ? " — " + body : ""), false);
+    try {
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+        new Notification(title, { body: body || "" });
+      }
+    } catch (_) {}
+  }
+
+  function checkNotifications(payload) {
+    const targetMap = (payload && payload.targets) || {};
+    const curJobs = new Map();
+    const curAgents = new Map();
+    for (const [alias, snap] of Object.entries(targetMap)) {
+      for (const j of (snap.running || [])) curJobs.set(alias + ":" + j.job_id, { state: j.state, job: j, target: alias });
+      for (const j of (snap.queued || [])) curJobs.set(alias + ":" + j.job_id, { state: j.state, job: j, target: alias });
+      for (const j of (snap.recent || [])) curJobs.set(alias + ":" + j.job_id, { state: j.state, job: j, target: alias });
+      for (const a of (snap.detected_agents || [])) {
+        if (a.kind === "cli") {
+          curAgents.set(alias + ":" + a.pid, {
+            activity: a.activity,
+            name: a.display_name || a.agent_name,
+            project: a.project_name || "",
+            target: alias
+          });
+        }
+      }
+    }
+    if (!seenInitialSnap) {
+      for (const [k, v] of curJobs) prevJobStates.set(k, v.state);
+      for (const [k, v] of curAgents) prevAgentStates.set(k, v.activity);
+      if (Object.keys(targetMap).length > 0) seenInitialSnap = true;
+      return;
+    }
+    if (notifyEnabled) {
+      const ko = lang === "ko";
+      for (const [k, info] of curJobs) {
+        const old = prevJobStates.get(k);
+        if (old && old !== info.state) {
+          const ag = info.job.agent_id || info.job.agent_name || "job";
+          if (info.state === "succeeded") {
+            fireUserAlert(ko ? ("✅ 작업 완료 · " + ag) : ("✅ Job finished · " + ag), info.target + " · " + humanTaskLabel(info.job), false);
+          } else if (info.state === "oom_killed" || info.state === "vram_killed") {
+            fireUserAlert(ko ? ("🛡️ 폭주 차단됨 · " + ag) : ("🛡️ Runaway blocked · " + ag), info.target + " · " + fmtBytes(info.job.req_mem_bytes), true);
+          } else if (info.state === "failed" || info.state === "timed_out") {
+            fireUserAlert(ko ? ("❌ 작업 실패 · " + ag) : ("❌ Job failed · " + ag), info.target + " · " + info.state, true);
+          }
+        }
+      }
+      for (const [k, info] of curAgents) {
+        const old = prevAgentStates.get(k);
+        if (old === "working" && info.activity === "idle") {
+          fireUserAlert(
+            ko ? ("🤖 " + info.name + " 작업 완료") : ("🤖 " + info.name + " finished task"),
+            (info.project ? "📁 " + info.project + " · " : "") + info.target + (ko ? " (입력 대기 중)" : " (waiting for input)"),
+            false
+          );
+        }
+      }
+    }
+    prevJobStates.clear();
+    for (const [k, v] of curJobs) prevJobStates.set(k, v.state);
+    prevAgentStates.clear();
+    for (const [k, v] of curAgents) prevAgentStates.set(k, v.activity);
+  }
+
+  function updateNotifyButton() {
+    notifyBtn.textContent = notifyEnabled ? t("notifyOn") : t("notifyOff");
+    notifyBtn.className = "btn " + (notifyEnabled ? "btn-ok" : "btn-ghost");
+  }
+
   function showToast(msg, isErr) {
+    if (setupModalOpen) {
+      const sf = document.getElementById("setupFeedback");
+      if (sf) {
+        sf.className = "modal-feedback " + (isErr ? "err-box" : "shield-box");
+        sf.textContent = msg;
+        sf.classList.remove("hidden");
+        setTimeout(() => { if (sf.textContent === msg) sf.classList.add("hidden"); }, 8000);
+        return;
+      }
+    }
     const box = isErr ? errorBanner : toastBanner;
     const other = isErr ? toastBanner : errorBanner;
     other.classList.add("hidden");
-    box.textContent = msg;
+    box.replaceChildren();
+    box.appendChild(el("span", "", msg));
+    const xBtn = el("button", "btn btn-xs btn-ghost", "✕");
+    xBtn.type = "button";
+    xBtn.addEventListener("click", () => box.classList.add("hidden"));
+    box.appendChild(xBtn);
     box.classList.remove("hidden");
-    if (!isErr) {
-      setTimeout(() => { if (box.textContent === msg) box.classList.add("hidden"); }, 7000);
-    }
+    setTimeout(() => { if (box.firstChild && box.firstChild.textContent === msg) box.classList.add("hidden"); }, isErr ? 9000 : 7000);
   }
 
   function applyStaticLabels() {
@@ -1148,6 +1596,9 @@ UI_HTML = r"""<!DOCTYPE html>
     document.getElementById("brandSub").textContent = t("brandSub");
     demoBtn.textContent = t("demoBtn");
     if (!READ_ONLY && SESSION_TOKEN) demoBtn.classList.remove("hidden");
+    updateNotifyButton();
+    setupBtn.textContent = t("setupBtn");
+    document.getElementById("setupModalTitle").textContent = t("setupModalTitle");
     langBtn.textContent = t("langToggle");
     document.getElementById("vt1Head").textContent = t("vt1Head");
     document.getElementById("vt1Body").textContent = t("vt1Body");
@@ -1169,6 +1620,349 @@ UI_HTML = r"""<!DOCTYPE html>
     document.getElementById("eventsTitle").textContent = t("eventsTitle");
     setConnState(lastConnState);
     renderBudgetPanel();
+    renderDoctorPanel();
+    if (setupModalOpen) renderSetupModal();
+  }
+
+  notifyBtn.addEventListener("click", async () => {
+    notifyEnabled = !notifyEnabled;
+    try { localStorage.setItem("caprun_notify", notifyEnabled ? "1" : "0"); } catch (_) {}
+    if (notifyEnabled) {
+      try {
+        if (typeof Notification !== "undefined" && Notification.permission === "default") {
+          await Notification.requestPermission();
+        }
+      } catch (_) {}
+      playChime(false);
+      showToast(t("notifyEnabledToast"), false);
+    } else {
+      showToast(t("notifyDisabledToast"), false);
+    }
+    updateNotifyButton();
+  });
+
+  async function loadSetupStatus() {
+    try {
+      const r = await fetch("/api/setup/status");
+      setupData = await r.json();
+    } catch (e) {
+      setupData = { ok: false, error: String(e), agents: {}, ssh_hosts: [], live_targets: [] };
+    }
+    if (setupModalOpen) renderSetupModal();
+  }
+
+  function openSetupModal(tab) {
+    if (tab) setupTab = tab;
+    setupModalOpen = true;
+    document.getElementById("setupModal").classList.remove("hidden");
+    renderSetupModal();
+    loadSetupStatus();
+  }
+
+  function closeSetupModal() {
+    setupModalOpen = false;
+    document.getElementById("setupModal").classList.add("hidden");
+    const sf = document.getElementById("setupFeedback");
+    if (sf) { sf.classList.add("hidden"); sf.textContent = ""; }
+  }
+
+  setupBtn.addEventListener("click", () => openSetupModal());
+  document.getElementById("setupCloseBtn").addEventListener("click", closeSetupModal);
+  document.getElementById("setupModal").addEventListener("click", (ev) => {
+    if (ev.target && ev.target.id === "setupModal") closeSetupModal();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && setupModalOpen) closeSetupModal();
+  });
+
+  function buildCaprunCommand() {
+    const parts = ["caprun", "run"];
+    if (builderState.target && builderState.target !== "local") {
+      parts.push("-t", builderState.target);
+    }
+    if (builderState.preset === "custom") {
+      if (builderState.cpu) parts.push("--cpu", String(builderState.cpu).trim());
+      if (builderState.mem) parts.push("--mem", String(builderState.mem).trim());
+    } else if (builderState.preset) {
+      parts.push("--preset", builderState.preset);
+    }
+    parts.push("--", (builderState.cmd || "pytest -q").trim() || "pytest -q");
+    return parts.join(" ");
+  }
+
+  function renderSetupModal() {
+    const tabsBox = document.getElementById("setupTabs");
+    const body = document.getElementById("setupBody");
+    tabsBox.replaceChildren();
+    body.replaceChildren();
+    const tabs = [
+      ["setup", t("tabSetup")],
+      ["machines", t("tabMachines")],
+      ["builder", t("tabBuilder")]
+    ];
+    for (const [id, lbl] of tabs) {
+      const b = el("button", "chip" + (setupTab === id ? " active" : ""), lbl);
+      b.type = "button";
+      b.addEventListener("click", () => { setupTab = id; renderSetupModal(); });
+      tabsBox.appendChild(b);
+    }
+
+    if (setupTab === "setup") {
+      const d = setupData;
+      if (!d) {
+        body.appendChild(el("div", "empty", t("loadingLogs")));
+        return;
+      }
+      // 1. Detected tools
+      const detCard = el("div", "setup-card");
+      detCard.appendChild(el("strong", "", t("detectedToolsLbl")));
+      const pillRow = el("div", "toolbar-group");
+      const agentMap = d.agents || {};
+      const pretty = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", cursor: "Cursor" };
+      for (const [k, name] of Object.entries(pretty)) {
+        const installed = Boolean(agentMap[k]);
+        pillRow.appendChild(el("span", "pill " + (installed ? "pill-cap" : "pill-muted"), (installed ? "✓ " : "· ") + name));
+      }
+      detCard.appendChild(pillRow);
+      body.appendChild(detCard);
+
+      // 2. Claude 1-Click Seatbelt Hook
+      const hookCard = el("div", "setup-card");
+      const hRow = el("div", "setup-row");
+      const hLeft = el("div", "toolbar-group");
+      hLeft.appendChild(el("strong", "", "Claude Code PreToolUse Hook"));
+      const hooked = Boolean(d.claude_hook_installed);
+      hLeft.appendChild(el("span", "pill " + (hooked ? "pill-cap" : "pill-warn"), hooked ? t("hookConnected") : t("hookNotConnected")));
+      hRow.appendChild(hLeft);
+      if (!READ_ONLY && SESSION_TOKEN) {
+        const hBtn = el("button", "btn btn-xs " + (hooked ? "btn-danger" : "btn-primary"), hooked ? t("hookDisconnectBtn") : t("hookConnectBtn"));
+        hBtn.type = "button";
+        hBtn.addEventListener("click", async () => {
+          hBtn.disabled = true;
+          try {
+            const res = await postAction("/api/action/setup_hook", { enabled: !hooked });
+            if (!res.ok) {
+              showToast(res.message || res.error || "Failed", true);
+            } else {
+              showToast(res.message || "Updated", false);
+            }
+          } catch (e) {
+            showToast(String(e), true);
+          } finally {
+            await loadSetupStatus();
+          }
+        });
+        hRow.appendChild(hBtn);
+      }
+      hookCard.appendChild(hRow);
+      hookCard.appendChild(el("div", "section-sub", t("hookDesc")));
+      body.appendChild(hookCard);
+
+      // 3. Other agents (MCP & AGENTS.md copy)
+      const othCard = el("div", "setup-card");
+      othCard.appendChild(el("strong", "", t("otherAgentsLbl")));
+
+      const addCopyRow = (label, codeStr) => {
+        const r = el("div", "setup-row");
+        r.appendChild(el("span", "section-sub", label));
+        const cp = el("button", "btn btn-xs btn-ghost", t("copyBtn"));
+        cp.type = "button";
+        cp.addEventListener("click", () => copyText(codeStr, cp, t("copyBtn")));
+        r.appendChild(cp);
+        othCard.appendChild(r);
+        othCard.appendChild(el("pre", "code-line", codeStr));
+      };
+      addCopyRow("Claude Code MCP", "claude mcp add caprun -- caprun mcp");
+      addCopyRow("Codex / Gemini CLI / Cursor MCP", "caprun mcp");
+      if (d.agents_snippet) {
+        addCopyRow("AGENTS.md / CLAUDE.md (OpenClaw, Pi, Grok, Aider...)", d.agents_snippet.trim());
+      }
+      body.appendChild(othCard);
+      return;
+    }
+
+    if (setupTab === "machines") {
+      const d = setupData || { live_targets: [], ssh_hosts: [] };
+      const liveList = d.live_targets || [];
+      const liveAliases = new Set(liveList.map(x => x.alias));
+
+      const curCard = el("div", "setup-card");
+      curCard.appendChild(el("strong", "", t("liveMachinesLbl")));
+      for (const item of liveList) {
+        const row = el("div", "setup-row");
+        const left = el("div", "toolbar-group");
+        left.appendChild(el("strong", "", item.alias));
+        left.appendChild(el("span", "inline-code", item.uri));
+        row.appendChild(left);
+        if (item.alias === "local") {
+          row.appendChild(el("span", "pill pill-muted", t("defaultTag")));
+        } else if (!READ_ONLY && SESSION_TOKEN) {
+          const rm = el("button", "btn btn-xs btn-danger", t("removeBtn"));
+          rm.type = "button";
+          rm.addEventListener("click", async () => {
+            rm.disabled = true;
+            const res = await postAction("/api/action/target_remove", { alias: item.alias });
+            if (!res.ok) showToast(res.error || "Remove failed", true);
+            else {
+              if (selectedTargetFilter === item.alias) selectedTargetFilter = "ALL";
+              showToast((lang === "ko" ? "기기 제거됨: " : "Removed machine: ") + item.alias, false);
+            }
+            await loadSetupStatus();
+          });
+          row.appendChild(rm);
+        }
+        curCard.appendChild(row);
+      }
+      body.appendChild(curCard);
+
+      const sshCard = el("div", "setup-card");
+      sshCard.appendChild(el("strong", "", t("sshFoundLbl")));
+      const unsaved = (d.ssh_hosts || []).filter(h => !liveAliases.has(h));
+      if (!unsaved.length) {
+        sshCard.appendChild(el("div", "section-sub", t("sshNone")));
+      } else {
+        const chips = el("div", "toolbar-group");
+        for (const host of unsaved.slice(0, 16)) {
+          const b = el("button", "btn btn-xs btn-ok", "+ " + host);
+          b.type = "button";
+          b.disabled = READ_ONLY || !SESSION_TOKEN;
+          b.addEventListener("click", async () => {
+            b.disabled = true;
+            const res = await postAction("/api/action/target_add", { alias: host, target: "ssh://" + host });
+            if (!res.ok) showToast(res.error || "Add failed", true);
+            else showToast((lang === "ko" ? "기기 연결 시작: " : "Added machine live: ") + host, false);
+            await loadSetupStatus();
+          });
+          chips.appendChild(b);
+        }
+        sshCard.appendChild(chips);
+      }
+      body.appendChild(sshCard);
+
+      if (!READ_ONLY && SESSION_TOKEN) {
+        const manCard = el("div", "setup-card");
+        manCard.appendChild(el("strong", "", t("addMachineLbl")));
+        const fRow = el("div", "form-row");
+        const alIn = document.createElement("input");
+        alIn.type = "text";
+        alIn.className = "text-input";
+        alIn.placeholder = lang === "ko" ? "별칭 (예: gpu-box)" : "Alias (e.g. gpu-box)";
+        const uriIn = document.createElement("input");
+        uriIn.type = "text";
+        uriIn.className = "text-input";
+        uriIn.placeholder = "ssh://user@host";
+        const addB = el("button", "btn btn-xs btn-primary", t("addBtn"));
+        addB.type = "button";
+        addB.addEventListener("click", async () => {
+          const tgt = uriIn.value.trim();
+          if (!tgt) return;
+          addB.disabled = true;
+          const res = await postAction("/api/action/target_add", { alias: alIn.value.trim(), target: tgt });
+          if (!res.ok) {
+            showToast(res.error || "Add failed", true);
+            addB.disabled = false;
+          } else {
+            showToast((lang === "ko" ? "기기 연결 시작: " : "Added machine live: ") + res.alias, false);
+            await loadSetupStatus();
+          }
+        });
+        fRow.appendChild(alIn);
+        fRow.appendChild(uriIn);
+        fRow.appendChild(addB);
+        manCard.appendChild(fRow);
+        if (d.config_path) {
+          manCard.appendChild(el("div", "section-sub", "Config: " + d.config_path));
+        }
+        body.appendChild(manCard);
+      }
+      return;
+    }
+
+    // Tab 3: Beginner Command Builder (safe CLI generator)
+    const bCard = el("div", "setup-card");
+    const targetNames = Object.keys((latestPayload && latestPayload.targets) || { local: {} });
+    if (!targetNames.includes(builderState.target)) builderState.target = targetNames[0] || "local";
+
+    const preview = el("pre", "code-line", buildCaprunCommand());
+    const refreshPreview = () => { preview.textContent = buildCaprunCommand(); };
+
+    const rTgt = el("div", "form-row");
+    rTgt.appendChild(el("span", "field-label", t("builderTargetLbl")));
+    const tSel = document.createElement("select");
+    tSel.className = "select-input";
+    for (const tn of targetNames) {
+      const opt = document.createElement("option");
+      opt.value = tn; opt.textContent = tn;
+      if (tn === builderState.target) opt.selected = true;
+      tSel.appendChild(opt);
+    }
+    tSel.addEventListener("change", () => { builderState.target = tSel.value; refreshPreview(); });
+    rTgt.appendChild(tSel);
+    bCard.appendChild(rTgt);
+
+    const rPre = el("div", "form-row");
+    rPre.appendChild(el("span", "field-label", t("builderPresetLbl")));
+    const pSel = document.createElement("select");
+    pSel.className = "select-input";
+    const presetOpts = [
+      ["test", t("presetTest")],
+      ["backtest", t("presetBacktest")],
+      ["gpu", t("presetGpu")],
+      ["custom", t("presetCustom")]
+    ];
+    for (const [val, lbl] of presetOpts) {
+      const opt = document.createElement("option");
+      opt.value = val; opt.textContent = lbl;
+      if (val === builderState.preset) opt.selected = true;
+      pSel.appendChild(opt);
+    }
+    rPre.appendChild(pSel);
+    bCard.appendChild(rPre);
+
+    const rCust = el("div", "form-row" + (builderState.preset === "custom" ? "" : " hidden"));
+    rCust.appendChild(el("span", "field-label", "CPU / RAM"));
+    const cpuIn = document.createElement("input");
+    cpuIn.type = "number"; cpuIn.min = "1"; cpuIn.className = "budget-input"; cpuIn.value = builderState.cpu;
+    cpuIn.addEventListener("input", () => { builderState.cpu = cpuIn.value; refreshPreview(); });
+    const memIn = document.createElement("input");
+    memIn.type = "text"; memIn.className = "budget-input"; memIn.value = builderState.mem;
+    memIn.addEventListener("input", () => { builderState.mem = memIn.value; refreshPreview(); });
+    rCust.appendChild(cpuIn);
+    rCust.appendChild(memIn);
+    bCard.appendChild(rCust);
+    pSel.addEventListener("change", () => {
+      builderState.preset = pSel.value;
+      rCust.classList.toggle("hidden", builderState.preset !== "custom");
+      refreshPreview();
+    });
+
+    const rCmd = el("div", "form-row");
+    rCmd.appendChild(el("span", "field-label", t("builderCmdLbl")));
+    const cmdIn = document.createElement("input");
+    cmdIn.type = "text"; cmdIn.className = "text-input"; cmdIn.value = builderState.cmd;
+    cmdIn.addEventListener("input", () => { builderState.cmd = cmdIn.value; refreshPreview(); });
+    rCmd.appendChild(cmdIn);
+    bCard.appendChild(rCmd);
+
+    const exRow = el("div", "toolbar-group");
+    for (const ex of ["pytest -q", "npm test", "cargo test", "python3 backtest.py"]) {
+      const ch = el("button", "chip chip-sm", ex);
+      ch.type = "button";
+      ch.addEventListener("click", () => { builderState.cmd = ex; cmdIn.value = ex; refreshPreview(); });
+      exRow.appendChild(ch);
+    }
+    bCard.appendChild(exRow);
+
+    const pHead = el("div", "setup-row");
+    pHead.appendChild(el("strong", "", t("builderPreviewLbl")));
+    const cpCmd = el("button", "btn btn-xs btn-primary", t("copyBtn"));
+    cpCmd.type = "button";
+    cpCmd.addEventListener("click", () => copyText(buildCaprunCommand(), cpCmd, t("copyBtn")));
+    pHead.appendChild(cpCmd);
+    bCard.appendChild(pHead);
+    bCard.appendChild(preview);
+    bCard.appendChild(el("div", "section-sub", t("builderTip")));
+    body.appendChild(bCard);
   }
 
   langBtn.addEventListener("click", () => {
@@ -1179,12 +1973,7 @@ UI_HTML = r"""<!DOCTYPE html>
   });
 
   document.getElementById("copySetupBtn").addEventListener("click", () => {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText("caprun setup").catch(() => {});
-    }
-    const b = document.getElementById("copySetupBtn");
-    b.textContent = t("copied");
-    setTimeout(() => { b.textContent = t("copySetup"); }, 1400);
+    openSetupModal("setup");
   });
 
   demoBtn.addEventListener("click", async () => {
@@ -1494,88 +2283,151 @@ UI_HTML = r"""<!DOCTYPE html>
 
   function renderDetectedAgents(entries) {
     const box = document.getElementById("detectedAgents");
+    const toolbar = document.getElementById("agentToolbar");
     box.replaceChildren();
+    toolbar.replaceChildren();
     document.getElementById("detectedBadge").textContent = String(entries.length);
     if (!entries.length) {
+      toolbar.classList.add("hidden");
       box.appendChild(el("div", "empty", t("detectedEmpty")));
       return;
     }
-    const cliItems = entries.filter(x => x.agent.kind === "cli");
+    const allCli = entries.filter(x => x.agent.kind === "cli");
     const deskItems = entries.filter(x => x.agent.kind !== "cli");
 
-    if (cliItems.length) {
-      box.appendChild(el("div", "sub-group-label", t("cliGroup") + " (" + cliItems.length + ")"));
-      const grid = el("div", "agent-grid");
-      for (const item of cliItems) {
-        const a = item.agent;
-        const aKey = item.target + ":" + a.pid;
-        const isPaused = Boolean(a.paused || a.activity === "paused");
-        const tile = el("div", "agent-tile" + (isPaused ? " paused" : a.activity === "working" ? " working" : ""));
-        tile.style.borderLeftColor = agentColor(a.agent_name);
+    if (allCli.length > 0) {
+      toolbar.classList.remove("hidden");
+      const workingCnt = allCli.filter(x => x.agent.activity === "working" || x.agent.paused).length;
+      const idleCnt = allCli.length - workingCnt;
+      const leftG = el("div", "toolbar-group");
+      const makeFilterBtn = (id, label) => {
+        const b = el("button", "chip chip-sm" + (agentFilter === id ? " active" : ""), label);
+        b.type = "button";
+        b.addEventListener("click", () => { agentFilter = id; if (latestPayload) renderAll(latestPayload); });
+        return b;
+      };
+      leftG.appendChild(makeFilterBtn("all", t("filterAll") + " (" + allCli.length + ")"));
+      leftG.appendChild(makeFilterBtn("working", t("filterWorking") + " (" + workingCnt + ")"));
+      leftG.appendChild(makeFilterBtn("idle", t("filterIdle") + " (" + idleCnt + ")"));
+      toolbar.appendChild(leftG);
 
-        const top = el("div", "agent-top");
-        const nameRow = el("div", "agent-name-row");
-        const sw = el("span", "swatch");
-        sw.style.background = agentColor(a.agent_name);
-        nameRow.appendChild(sw);
-        nameRow.appendChild(el("span", "", a.display_name || a.agent_name));
-        top.appendChild(nameRow);
-
-        const pills = el("div", "job-head-right");
-        const actCls = isPaused ? "pill-warn" : a.activity === "working" ? "pill-ok" : "pill-muted";
-        const actTxt = isPaused ? t("paused") : a.activity === "working" ? t("working") : t("idle");
-        pills.appendChild(el("span", "pill " + actCls, actTxt));
-        pills.appendChild(el("span", "pill pill-nocap", "⚠️ " + t("noCap")));
-        top.appendChild(pills);
-        tile.appendChild(top);
-
-        if (a.project_name) {
-          tile.appendChild(el("div", "agent-folder", "📁 " + a.project_name));
-        }
-        if (a.active_child) {
-          tile.appendChild(el("div", "agent-child", "↳ " + a.active_child));
-        }
-
-        const foot = el("div", "agent-foot");
-        foot.appendChild(el("span", "", "RAM " + fmtBytes(a.rss_bytes) + " · CPU " + Number(a.cpu_pct || 0).toFixed(1) + "%"));
-        foot.appendChild(el("span", "", item.target + " · PID " + a.pid + " · " + a.proc_count + " " + t("procs")));
-        tile.appendChild(foot);
-
-        if (!READ_ONLY && SESSION_TOKEN) {
-          const ctrls = el("div", "agent-controls");
-          const prBtn = el("button", "btn btn-xs " + (isPaused ? "btn-ok" : "btn-ghost"), isPaused ? t("resumeBtn") : t("pauseBtn"));
-          prBtn.type = "button";
-          prBtn.addEventListener("click", () => controlAgent(item.target, a, isPaused ? "resume" : "pause", prBtn));
-          ctrls.appendChild(prBtn);
-
-          if (a.active_child_pid && a.active_child_pid > 0) {
-            const scBtn = el("button", "btn btn-xs btn-warn", t("stopChildBtn"));
-            scBtn.type = "button";
-            scBtn.addEventListener("click", () => controlAgent(item.target, a, "stop_child", scBtn));
-            ctrls.appendChild(scBtn);
-          }
-
-          if (confirmTermKey === aKey) {
-            ctrls.appendChild(el("span", "section-sub", t("confirmTermQ")));
-            const yesB = el("button", "btn btn-xs btn-danger", t("confirmYes"));
-            yesB.type = "button";
-            yesB.addEventListener("click", () => controlAgent(item.target, a, "terminate", yesB));
-            const noB = el("button", "btn btn-xs btn-ghost", t("confirmNo"));
-            noB.type = "button";
-            noB.addEventListener("click", () => { confirmTermKey = null; if (latestPayload) renderAll(latestPayload); });
-            ctrls.appendChild(yesB);
-            ctrls.appendChild(noB);
-          } else {
-            const endB = el("button", "btn btn-xs btn-ghost", t("termBtn"));
-            endB.type = "button";
-            endB.addEventListener("click", () => { confirmTermKey = aKey; if (latestPayload) renderAll(latestPayload); });
-            ctrls.appendChild(endB);
-          }
-          tile.appendChild(ctrls);
-        }
-        grid.appendChild(tile);
+      const rightG = el("div", "toolbar-group");
+      const sel = document.createElement("select");
+      sel.className = "sort-select";
+      for (const [sv, sl] of [["default", t("sortDefault")], ["ram", t("sortRam")], ["uptime", t("sortUptime")]]) {
+        const opt = document.createElement("option");
+        opt.value = sv; opt.textContent = sl;
+        if (sv === agentSort) opt.selected = true;
+        sel.appendChild(opt);
       }
-      box.appendChild(grid);
+      sel.addEventListener("change", () => { agentSort = sel.value; if (latestPayload) renderAll(latestPayload); });
+      rightG.appendChild(sel);
+      toolbar.appendChild(rightG);
+    } else {
+      toolbar.classList.add("hidden");
+    }
+
+    let cliItems = allCli.slice();
+    if (agentFilter === "working") {
+      cliItems = cliItems.filter(x => x.agent.activity === "working" || x.agent.paused);
+    } else if (agentFilter === "idle") {
+      cliItems = cliItems.filter(x => x.agent.activity === "idle" && !x.agent.paused);
+    }
+    if (agentSort === "ram") {
+      cliItems.sort((a, b) => Number(b.agent.rss_bytes || 0) - Number(a.agent.rss_bytes || 0));
+    } else if (agentSort === "uptime") {
+      cliItems.sort((a, b) => Number(b.agent.uptime_s || 0) - Number(a.agent.uptime_s || 0));
+    }
+
+    if (allCli.length) {
+      box.appendChild(el("div", "sub-group-label", t("cliGroup") + " (" + cliItems.length + (cliItems.length !== allCli.length ? " / " + allCli.length : "") + ")"));
+      if (!cliItems.length) {
+        box.appendChild(el("div", "empty", lang === "ko" ? "선택한 필터에 해당하는 에이전트가 없습니다." : "No sessions match this filter."));
+      } else {
+        const grid = el("div", "agent-grid");
+        for (const item of cliItems) {
+          const a = item.agent;
+          const aKey = item.target + ":" + a.pid;
+          const isPaused = Boolean(a.paused || a.activity === "paused");
+          const upSec = Number(a.uptime_s || 0);
+          const isStaleIdle = !isPaused && a.activity === "idle" && upSec >= 3600;
+          const tile = el("div", "agent-tile" + (isPaused ? " paused" : a.activity === "working" ? " working" : isStaleIdle ? " stale-idle" : ""));
+          tile.style.borderLeftColor = agentColor(a.agent_name);
+
+          const top = el("div", "agent-top");
+          const nameRow = el("div", "agent-name-row");
+          const sw = el("span", "swatch");
+          sw.style.background = agentColor(a.agent_name);
+          nameRow.appendChild(sw);
+          nameRow.appendChild(el("span", "", a.display_name || a.agent_name));
+          top.appendChild(nameRow);
+
+          const pills = el("div", "job-head-right");
+          const actCls = isPaused ? "pill-warn" : a.activity === "working" ? "pill-ok" : "pill-muted";
+          const actTxt = isPaused ? t("paused") : a.activity === "working" ? t("working") : t("idle");
+          pills.appendChild(el("span", "pill " + actCls, actTxt));
+          if (isStaleIdle) {
+            pills.appendChild(el("span", "pill pill-warn", t("longIdleTag")));
+          }
+          pills.appendChild(el("span", "pill pill-nocap", "⚠️ " + t("noCap")));
+          top.appendChild(pills);
+          tile.appendChild(top);
+
+          if (a.project_name) {
+            tile.appendChild(el("div", "agent-folder", "📁 " + a.project_name));
+          }
+          if (a.active_child) {
+            tile.appendChild(el("div", "agent-child", "↳ " + a.active_child));
+          }
+
+          const foot = el("div", "agent-foot");
+          const upTxt = fmtUptime(upSec);
+          const leftMeta = el("span", "");
+          leftMeta.appendChild(document.createTextNode("RAM " + fmtBytes(a.rss_bytes) + " · CPU " + Number(a.cpu_pct || 0).toFixed(1) + "%"));
+          if (upTxt) {
+            leftMeta.appendChild(document.createTextNode(" · "));
+            leftMeta.appendChild(el("span", isStaleIdle ? "uptime-stale" : "", "⏱ " + upTxt));
+          }
+          foot.appendChild(leftMeta);
+          foot.appendChild(el("span", "", item.target + " · PID " + a.pid + " · " + a.proc_count + " " + t("procs")));
+          tile.appendChild(foot);
+
+          if (!READ_ONLY && SESSION_TOKEN) {
+            const ctrls = el("div", "agent-controls");
+            const prBtn = el("button", "btn btn-xs " + (isPaused ? "btn-ok" : "btn-ghost"), isPaused ? t("resumeBtn") : t("pauseBtn"));
+            prBtn.type = "button";
+            prBtn.addEventListener("click", () => controlAgent(item.target, a, isPaused ? "resume" : "pause", prBtn));
+            ctrls.appendChild(prBtn);
+
+            if (a.active_child_pid && a.active_child_pid > 0) {
+              const scBtn = el("button", "btn btn-xs btn-warn", t("stopChildBtn"));
+              scBtn.type = "button";
+              scBtn.addEventListener("click", () => controlAgent(item.target, a, "stop_child", scBtn));
+              ctrls.appendChild(scBtn);
+            }
+
+            if (confirmTermKey === aKey) {
+              ctrls.appendChild(el("span", "section-sub", t("confirmTermQ")));
+              const yesB = el("button", "btn btn-xs btn-danger", t("confirmYes"));
+              yesB.type = "button";
+              yesB.addEventListener("click", () => controlAgent(item.target, a, "terminate", yesB));
+              const noB = el("button", "btn btn-xs btn-ghost", t("confirmNo"));
+              noB.type = "button";
+              noB.addEventListener("click", () => { confirmTermKey = null; if (latestPayload) renderAll(latestPayload); });
+              ctrls.appendChild(yesB);
+              ctrls.appendChild(noB);
+            } else {
+              const endB = el("button", "btn btn-xs btn-ghost", t("termBtn"));
+              endB.type = "button";
+              endB.addEventListener("click", () => { confirmTermKey = aKey; if (latestPayload) renderAll(latestPayload); });
+              ctrls.appendChild(endB);
+            }
+            tile.appendChild(ctrls);
+          }
+          grid.appendChild(tile);
+        }
+        box.appendChild(grid);
+      }
     }
 
     if (deskItems.length) {
@@ -1680,6 +2532,85 @@ UI_HTML = r"""<!DOCTYPE html>
     panel.appendChild(bBox);
   }
 
+  async function runMachineDoctor(alias, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const r = await fetch("/api/doctor?target=" + encodeURIComponent(alias));
+      const data = await r.json();
+      activeDoctor = { target: alias, data };
+      renderDoctorPanel();
+    } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function runMachineGc(alias, btn) {
+    if (READ_ONLY || !SESSION_TOKEN) return;
+    if (btn) btn.disabled = true;
+    try {
+      const data = await postAction("/api/action/gc", { target: alias, days: 0, clean_slots: false });
+      if (!data.ok) {
+        showToast(data.error || "Cleanup failed", true);
+      } else {
+        showToast(t("gcDone")(alias, Number(data.removed_jobs || 0)), false);
+      }
+    } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderDoctorPanel() {
+    const panel = document.getElementById("doctorPanel");
+    if (!activeDoctor) {
+      panel.classList.add("hidden");
+      panel.replaceChildren();
+      return;
+    }
+    panel.classList.remove("hidden");
+    panel.replaceChildren();
+    const d = activeDoctor.data || {};
+    const box = el("div", "doctor-box");
+    const head = el("div", "doctor-head");
+    head.appendChild(el("span", "", "🩺 " + t("doctorTitle") + " · " + activeDoctor.target));
+    const closeB = el("button", "btn btn-xs btn-ghost", t("closeBtn"));
+    closeB.type = "button";
+    closeB.addEventListener("click", () => { activeDoctor = null; renderDoctorPanel(); });
+    head.appendChild(closeB);
+    box.appendChild(head);
+    if (!d.ok) {
+      box.appendChild(el("div", "err-box", d.error || "Doctor failed"));
+      panel.appendChild(box);
+      return;
+    }
+    const grid = el("div", "doctor-grid");
+    grid.appendChild(el("span", "", "OS: " + (d.os || "-")));
+    grid.appendChild(el("span", "", "Python: " + (d.python || "-")));
+    grid.appendChild(el("span", "", "Mode: " + (d.enforcement || "-")));
+    grid.appendChild(el("span", "", "git/uv: " + (d.git_available ? "✓" : "✕") + " / " + (d.uv_available ? "✓" : "✕")));
+    box.appendChild(grid);
+    const warns = d.warnings || [];
+    if (!warns.length) {
+      box.appendChild(el("div", "shield-box", "✓ " + t("doctorOk")));
+    } else {
+      for (const w of warns) {
+        const wb = el("div", "wait-box", "⚠️ " + localizeDoctorWarn(w));
+        if (String(w).includes("enable-linger")) {
+          const cp = el("button", "btn btn-xs btn-ghost", t("copyBtn"));
+          cp.type = "button";
+          cp.style.marginLeft = "8px";
+          cp.addEventListener("click", () => copyText("loginctl enable-linger $(whoami)", cp, t("copyBtn")));
+          wb.appendChild(cp);
+        }
+        box.appendChild(wb);
+      }
+    }
+    panel.appendChild(box);
+  }
+
   function renderMachines(targetMap) {
     const box = document.getElementById("targetsContainer");
     box.replaceChildren();
@@ -1705,9 +2636,9 @@ UI_HTML = r"""<!DOCTYPE html>
         continue;
       }
 
+      const ctrlRow = el("div", "machine-ctrl-row");
       if (!READ_ONLY && SESSION_TOKEN) {
         const qPaused = Boolean(h.queue_paused);
-        const ctrlRow = el("div", "machine-ctrl-row");
         const qBtn = el("button", "btn btn-xs " + (qPaused ? "btn-ok" : "btn-ghost"), qPaused ? t("queueResumeBtn") : t("queuePauseBtn"));
         qBtn.type = "button";
         qBtn.addEventListener("click", () => toggleQueuePause(alias, !qPaused, qBtn));
@@ -1720,11 +2651,21 @@ UI_HTML = r"""<!DOCTYPE html>
           renderBudgetPanel();
         });
         ctrlRow.appendChild(bBtn);
+
+        const gcB = el("button", "btn btn-xs btn-ghost", t("gcBtn"));
+        gcB.type = "button";
+        gcB.addEventListener("click", () => runMachineGc(alias, gcB));
+        ctrlRow.appendChild(gcB);
+
         if (qPaused) {
           ctrlRow.appendChild(el("span", "pill pill-warn", t("queuePausedTag")));
         }
-        blk.appendChild(ctrlRow);
       }
+      const docB = el("button", "btn btn-xs btn-ghost", t("doctorBtn"));
+      docB.type = "button";
+      docB.addEventListener("click", () => runMachineDoctor(alias, docB));
+      ctrlRow.appendChild(docB);
+      blk.appendChild(ctrlRow);
 
       // CPU bar (includes BOTH caprun protected jobs AND live detected AI agents!)
       const cpuMap = h.live_cpu_by_agent || h.cpu_by_agent || {};
@@ -1850,6 +2791,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
   function renderAll(payload) {
     latestPayload = payload;
+    checkNotifications(payload);
     const targetMap = payload.targets || {};
     const nowTs = payload.ts || (Date.now() / 1000);
     renderFilterBar(targetMap);

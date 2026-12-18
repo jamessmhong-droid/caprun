@@ -160,7 +160,7 @@ class TestPosixLocalIntegration(unittest.TestCase):
             expected_sha = hashlib.sha256(secret_val.encode("utf-8")).hexdigest()
 
             # Setup command verifies secret is NOT exposed to setup_cmd!
-            setup_cmd = f"{sys.executable} -c \"import os, sys; sys.exit(0 if 'MY_API_KEY' not in os.environ else 99)\""
+            setup_cmd = f'"{sys.executable}" -c "import os, sys; sys.exit(0 if \'MY_API_KEY\' not in os.environ else 99)"'
             cmd = [
                 sys.executable,
                 "-c",

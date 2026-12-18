@@ -1550,6 +1550,46 @@ def _read_agent_cwds(pids: Sequence[int]) -> Dict[int, str]:
     return out
 
 
+def _parse_ps_etime(raw: str) -> int:
+    """Parse POSIX `ps -o etime=` (`[[dd-]hh:]mm:ss`) into elapsed seconds."""
+    s = str(raw or "").strip()
+    if not s:
+        return 0
+    days = 0
+    if "-" in s:
+        d_part, s = s.split("-", 1)
+        try:
+            days = int(d_part)
+        except ValueError:
+            return 0
+    parts = s.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return 0
+    if len(nums) == 2:
+        h, m, sec = 0, nums[0], nums[1]
+    elif len(nums) == 3:
+        h, m, sec = nums[0], nums[1], nums[2]
+    else:
+        return 0
+    return max(0, days * 86400 + h * 3600 + m * 60 + sec)
+
+
+def _win_filetime_uptime_s(start_tok: str) -> int:
+    """Convert `win:<FILETIME>` from read_proc_start_time into elapsed seconds."""
+    if not start_tok.startswith("win:"):
+        return 0
+    try:
+        ct_ft = int(start_tok[4:])
+    except ValueError:
+        return 0
+    if ct_ft <= 0:
+        return 0
+    now_ft = int((time.time() + 11644473600.0) * 10_000_000)
+    return max(0, (now_ft - ct_ft) // 10_000_000)
+
+
 def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, List[int]]]:
     """Single fast host process snapshot shared by agent & local-LLM detectors."""
     procs: Dict[int, Dict[str, Any]] = {}
@@ -1595,6 +1635,7 @@ def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Lis
                                 "rss": 0,
                                 "cpu": 0.0,
                                 "stat": "R",
+                                "uptime_s": 0,
                                 "comm": exe,
                                 "args": exe,
                             }
@@ -1613,15 +1654,32 @@ def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Lis
     ps_env["LC_NUMERIC"] = "C"
     ps_env["LC_CTYPE"] = "UTF-8"
     rc1, out1, _ = _run_cmd(
-        ["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "rss=", "-o", "%cpu=", "-o", "state=", "-o", "comm="],
+        [
+            "ps",
+            "-ax",
+            "-o",
+            "pid=",
+            "-o",
+            "ppid=",
+            "-o",
+            "rss=",
+            "-o",
+            "%cpu=",
+            "-o",
+            "state=",
+            "-o",
+            "etime=",
+            "-o",
+            "comm=",
+        ],
         env=ps_env,
         timeout=3.0,
     )
     if rc1 != 0:
         return ({}, {})
     for line in out1.splitlines():
-        parts = line.split(None, 5)
-        if len(parts) < 6:
+        parts = line.split(None, 6)
+        if len(parts) < 7:
             continue
         try:
             pid_i = int(parts[0])
@@ -1629,7 +1687,8 @@ def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Lis
             rss_b = int(parts[2]) * 1024
             cpu_p = float(parts[3])
             stat_s = parts[4].strip()
-            comm_s = parts[5].strip()
+            uptime_s = _parse_ps_etime(parts[5])
+            comm_s = parts[6].strip()
         except ValueError:
             continue
         procs[pid_i] = {
@@ -1638,6 +1697,7 @@ def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Lis
             "rss": rss_b,
             "cpu": cpu_p,
             "stat": stat_s,
+            "uptime_s": uptime_s,
             "comm": comm_s,
             "args": comm_s,
         }
@@ -1773,10 +1833,13 @@ def detect_live_agents(
             activity = "working"
         else:
             activity = "idle"
+        start_tok = read_proc_start_time(rpid) if kind == "cli" else ""
+        uptime_s = _win_filetime_uptime_s(start_tok) if IS_WINDOWS else int(procs[rpid].get("uptime_s") or 0)
         results.append(
             {
                 "pid": rpid,
-                "proc_start_time": read_proc_start_time(rpid) if kind == "cli" else "",
+                "proc_start_time": start_tok,
+                "uptime_s": uptime_s,
                 "agent_name": agent_key,
                 "display_name": display_name,
                 "kind": kind,

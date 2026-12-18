@@ -17,11 +17,13 @@ import re
 import shutil
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import IS_WINDOWS, ConfigError, load_user_config, normalize_target_uri
-from .hooks import HOOK_SCRIPT
+from .config import IS_WINDOWS, ConfigError, _targets_map, load_user_config, normalize_target_uri
+from .hooks import AGENTS_SNIPPET, HOOK_SCRIPT
+from .transport import TransportError, parse_ssh_uri
 from .worker import _chmod_safe, _replace_retry
 
 SSH_SKIP_HOSTS = frozenset({"*", "github.com", "gitlab.com", "bitbucket.org", "ssh.github.com"})
@@ -213,18 +215,58 @@ def remove_claude_hook(*, dry_run: bool = False) -> Tuple[bool, str]:
     return (True, "No caprun hook found in Claude Code.")
 
 
+def is_claude_hook_installed() -> bool:
+    claude_dir = Path.home() / ".claude"
+    hook_path = claude_dir / "hooks" / HOOK_MARKER
+    settings_path = claude_dir / "settings.json"
+    if not hook_path.is_file() or not settings_path.is_file():
+        return False
+    try:
+        loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+        return isinstance(loaded, dict) and _has_caprun_hook(loaded)
+    except (OSError, ValueError):
+        return False
+
+
+def get_setup_status() -> Dict[str, Any]:
+    agents = detect_installed_agents()
+    ssh_hosts = discover_ssh_hosts()
+    cfg_error = ""
+    saved_targets: Dict[str, str] = {}
+    try:
+        user_cfg = load_user_config()
+        saved_targets = _targets_map(user_cfg)
+    except ConfigError as exc:
+        cfg_error = str(exc)
+    return {
+        "ok": True,
+        "agents": agents,
+        "claude_hook_installed": is_claude_hook_installed(),
+        "claude_settings_path": str(Path.home() / ".claude" / "settings.json"),
+        "ssh_hosts": ssh_hosts,
+        "saved_targets": saved_targets,
+        "config_path": str(user_config_path()),
+        "config_error": cfg_error,
+        "agents_snippet": AGENTS_SNIPPET,
+    }
+
+
 def save_target_to_user_config(alias: str, raw_target: str, *, dry_run: bool = False) -> Tuple[bool, str]:
     alias_clean = re.sub(r"[^A-Za-z0-9_-]", "", alias.strip())
-    if not alias_clean or alias_clean == "local":
+    if not alias_clean or alias_clean == "local" or alias_clean.startswith("-") or len(alias_clean) > 48:
         raise ConfigError(f"Invalid target alias: {alias!r}")
     uri = normalize_target_uri(raw_target)
     if uri == "local":
         raise ConfigError("Cannot register 'local' as a remote target alias")
+    try:
+        parse_ssh_uri(uri)
+    except TransportError as exc:
+        raise ConfigError(str(exc)) from exc
 
     cfg_path = user_config_path()
     existing_cfg = load_user_config()
-    targets_map = existing_cfg.get("targets") or {}
-    if isinstance(targets_map, dict) and alias_clean in targets_map:
+    targets_map = _targets_map(existing_cfg)
+    if alias_clean in targets_map:
         return (True, f"Target `{alias_clean}` already saved in {cfg_path}")
 
     block = f'\n[targets.{alias_clean}]\nssh = "{uri}"\n'
@@ -241,8 +283,64 @@ def save_target_to_user_config(alias: str, raw_target: str, *, dry_run: bool = F
             'default_target = "local"\n'
             + block
         )
+    try:
+        tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Generated invalid TOML for target `{alias_clean}`: {exc}") from exc
     _atomic_write_text(cfg_path, new_text, mode=0o600)
     return (True, f"Saved machine `{alias_clean}` ({uri}) to {cfg_path}")
+
+
+def remove_target_from_user_config(alias: str, *, dry_run: bool = False) -> Tuple[bool, str]:
+    alias_clean = re.sub(r"[^A-Za-z0-9_-]", "", alias.strip())
+    if not alias_clean or alias_clean == "local":
+        raise ConfigError(f"Cannot remove target alias: {alias!r}")
+    cfg_path = user_config_path()
+    if not cfg_path.is_file():
+        return (True, f"Target `{alias_clean}` not in {cfg_path}")
+
+    raw_text = cfg_path.read_text(encoding="utf-8")
+    lines = raw_text.splitlines(keepends=True)
+    out_lines: List[str] = []
+    cur_section = ""
+    skip_section = False
+    removed = False
+    sec_re = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+    inline_key_re = re.compile(rf"^\s*{re.escape(alias_clean)}\s*=")
+
+    for line in lines:
+        m = sec_re.match(line)
+        if m:
+            sec_name = m.group(1).strip()
+            cur_section = sec_name
+            if sec_name in (f"targets.{alias_clean}", f"target.{alias_clean}"):
+                skip_section = True
+                removed = True
+                continue
+            skip_section = False
+            out_lines.append(line)
+            continue
+        if skip_section:
+            continue
+        if cur_section in ("targets", "target") and inline_key_re.match(line):
+            removed = True
+            continue
+        out_lines.append(line)
+
+    if not removed:
+        return (True, f"Target `{alias_clean}` not found in {cfg_path}")
+
+    new_text = re.sub(r"\n{3,}", "\n\n", "".join(out_lines)).rstrip() + "\n"
+    try:
+        tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Refusing to write invalid TOML after removing `{alias_clean}`: {exc}") from exc
+
+    if dry_run:
+        return (True, f"[dry-run] Would remove `{alias_clean}` from {cfg_path}")
+    shutil.copy2(cfg_path, cfg_path.with_suffix(".toml.caprun.bak"))
+    _atomic_write_text(cfg_path, new_text, mode=0o600)
+    return (True, f"Removed machine `{alias_clean}` from {cfg_path}")
 
 
 def _ask_yes_no(prompt: str, default: bool = False) -> bool:

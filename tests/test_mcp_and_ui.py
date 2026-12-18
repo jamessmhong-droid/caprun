@@ -473,6 +473,175 @@ class TestMCPAndUI(unittest.TestCase):
             st2 = worker.handle_rpc("status", {}, root)
             self.assertFalse(st2["host"]["queue_paused"])
 
+    def test_agent_uptime_setup_status_hot_targets_doctor_and_gc(self) -> None:
+        # 1. POSIX ps etime & Windows FILETIME uptime parsers
+        self.assertEqual(worker._parse_ps_etime("05:12"), 312)
+        self.assertEqual(worker._parse_ps_etime("02:05:12"), 7512)
+        self.assertEqual(worker._parse_ps_etime("3-04:05:12"), 273912)
+        self.assertEqual(worker._parse_ps_etime(""), 0)
+        ft_120s_ago = int((time.time() - 120 + 11644473600.0) * 10_000_000)
+        up_win = worker._win_filetime_uptime_s(f"win:{ft_120s_ago}")
+        self.assertTrue(110 <= up_win <= 135, up_win)
+
+        # 2. Isolated HOME + XDG_CONFIG_HOME: setup status, hook toggle, target add/remove, doctor, GC
+        with tempfile.TemporaryDirectory(prefix="caprun-beginner-", ignore_cleanup_errors=True) as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / ".claude").mkdir(parents=True)
+            (fake_home / ".ssh").mkdir(parents=True)
+            (fake_home / ".ssh" / "config").write_text(
+                "Host *\n  ServerAliveInterval 30\nHost github.com\n  User git\nHost gpu-lab\n  HostName 10.0.0.5\n",
+                encoding="utf-8",
+            )
+            fake_xdg = str(Path(tmp) / "xdg_cfg")
+            state_dir = str(Path(tmp) / "state")
+            old_xdg = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = fake_xdg
+            try:
+                with mock.patch.object(Path, "home", return_value=fake_home):
+                    st0 = setup_cmd.get_setup_status()
+                    self.assertTrue(st0["ok"])
+                    self.assertFalse(st0["claude_hook_installed"])
+                    self.assertEqual(st0["ssh_hosts"], ["gpu-lab"])
+
+                    # Config target save/remove validation
+                    with self.assertRaises(config.ConfigError):
+                        setup_cmd.save_target_to_user_config("bad", "-oProxyCommand=id")
+                    ok_s1, _ = setup_cmd.save_target_to_user_config("keepbox", "ssh://keep.example")
+                    ok_s2, _ = setup_cmd.save_target_to_user_config("dropbox", "ssh://drop.example")
+                    self.assertTrue(ok_s1 and ok_s2)
+                    ok_rm, _ = setup_cmd.remove_target_from_user_config("drop_missing")
+                    self.assertTrue(ok_rm)
+                    ok_rm2, _ = setup_cmd.remove_target_from_user_config("dropbox")
+                    self.assertTrue(ok_rm2)
+                    cfg_after = config.load_user_config()
+                    self.assertIn("keepbox", cfg_after.get("targets", {}))
+                    self.assertNotIn("dropbox", cfg_after.get("targets", {}))
+
+                    # HTTP UI tests for setup modal, doctor, hot target add/remove, GC, and CSRF/RO guards
+                    srv, hub, port = create_ui_server(targets=[("local", "local")], port=0, state_dir=state_dir)
+                    t = threading.Thread(target=srv.serve_forever, daemon=True)
+                    t.start()
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        host_hdr = f"127.0.0.1:{port}"
+                        conn.request("GET", "/", headers={"Host": host_hdr})
+                        html = conn.getresponse().read().decode("utf-8")
+                        token = re.search(r'SESSION_TOKEN = "([^"]+)"', html).group(1)
+                        auth_hdrs = {
+                            "Host": host_hdr,
+                            "Origin": f"http://{host_hdr}",
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Caprun-Token": token,
+                            "Content-Type": "application/json",
+                        }
+
+                        # GET /api/setup/status
+                        conn.request("GET", "/api/setup/status", headers={"Host": host_hdr})
+                        r_st = conn.getresponse()
+                        self.assertEqual(r_st.status, 200)
+                        d_st = json.loads(r_st.read().decode("utf-8"))
+                        self.assertIn("gpu-lab", d_st["ssh_hosts"])
+                        self.assertEqual([x["alias"] for x in d_st["live_targets"]], ["local"])
+
+                        # GET /api/doctor?target=local
+                        conn.request("GET", "/api/doctor?target=local", headers={"Host": host_hdr})
+                        r_doc = conn.getresponse()
+                        self.assertEqual(r_doc.status, 200)
+                        d_doc = json.loads(r_doc.read().decode("utf-8"))
+                        self.assertTrue(d_doc["ok"])
+                        self.assertIn("enforcement", d_doc)
+
+                        # POST /api/action/setup_hook without token -> 403
+                        conn.request("POST", "/api/action/setup_hook", body='{"enabled":true}', headers={"Host": host_hdr})
+                        r_no = conn.getresponse()
+                        r_no.read()
+                        self.assertEqual(r_no.status, 403)
+
+                        # POST /api/action/setup_hook enable & disable with token
+                        conn.request("POST", "/api/action/setup_hook", body='{"enabled":true}', headers=auth_hdrs)
+                        r_h1 = conn.getresponse()
+                        d_h1 = json.loads(r_h1.read().decode("utf-8"))
+                        self.assertEqual(r_h1.status, 200, d_h1)
+                        self.assertTrue(d_h1["claude_hook_installed"])
+
+                        conn.request("POST", "/api/action/setup_hook", body='{"enabled":false}', headers=auth_hdrs)
+                        r_h2 = conn.getresponse()
+                        d_h2 = json.loads(r_h2.read().decode("utf-8"))
+                        self.assertEqual(r_h2.status, 200, d_h2)
+                        self.assertFalse(d_h2["claude_hook_installed"])
+
+                        # POST /api/action/target_add rejects SSH option injection
+                        conn.request(
+                            "POST",
+                            "/api/action/target_add",
+                            body='{"alias":"evil","target":"-oProxyCommand=id"}',
+                            headers=auth_hdrs,
+                        )
+                        r_bad = conn.getresponse()
+                        r_bad.read()
+                        self.assertEqual(r_bad.status, 400)
+
+                        # Hot-add valid remote target & hot-remove it immediately
+                        conn.request(
+                            "POST",
+                            "/api/action/target_add",
+                            body='{"alias":"labbox","target":"ssh://labbox.invalid"}',
+                            headers=auth_hdrs,
+                        )
+                        r_add = conn.getresponse()
+                        d_add = json.loads(r_add.read().decode("utf-8"))
+                        self.assertEqual(r_add.status, 200, d_add)
+                        self.assertIn("labbox", [a for a, _ in hub.list_targets()])
+
+                        # Refuse removing local
+                        conn.request("POST", "/api/action/target_remove", body='{"alias":"local"}', headers=auth_hdrs)
+                        r_rml = conn.getresponse()
+                        r_rml.read()
+                        self.assertEqual(r_rml.status, 400)
+
+                        # Remove labbox cleanly
+                        conn.request("POST", "/api/action/target_remove", body='{"alias":"labbox"}', headers=auth_hdrs)
+                        r_rmx = conn.getresponse()
+                        d_rmx = json.loads(r_rmx.read().decode("utf-8"))
+                        self.assertEqual(r_rmx.status, 200, d_rmx)
+                        self.assertNotIn("labbox", [a for a, _ in hub.list_targets()])
+
+                        # POST /api/action/gc
+                        conn.request("POST", "/api/action/gc", body='{"target":"local","days":0}', headers=auth_hdrs)
+                        r_gc = conn.getresponse()
+                        d_gc = json.loads(r_gc.read().decode("utf-8"))
+                        self.assertEqual(r_gc.status, 200, d_gc)
+                        self.assertTrue(d_gc["ok"])
+                        conn.close()
+                    finally:
+                        hub.stop()
+                        srv.shutdown()
+                        srv.server_close()
+
+                    # Read-only mode blocks setup_hook/target_add/gc with 405
+                    srv_ro, hub_ro, port_ro = create_ui_server(
+                        targets=[("local", "local")], port=0, state_dir=state_dir, read_only=True
+                    )
+                    t_ro = threading.Thread(target=srv_ro.serve_forever, daemon=True)
+                    t_ro.start()
+                    try:
+                        conn_ro = http.client.HTTPConnection("127.0.0.1", port_ro, timeout=5)
+                        for ep in ("/api/action/setup_hook", "/api/action/target_add", "/api/action/gc"):
+                            conn_ro.request("POST", ep, body="{}", headers={"Host": f"127.0.0.1:{port_ro}"})
+                            resp = conn_ro.getresponse()
+                            resp.read()
+                            self.assertEqual(resp.status, 405, ep)
+                        conn_ro.close()
+                    finally:
+                        hub_ro.stop()
+                        srv_ro.shutdown()
+                        srv_ro.server_close()
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_xdg
+
 
 if __name__ == "__main__":
     unittest.main()
