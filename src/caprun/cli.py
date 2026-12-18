@@ -220,11 +220,30 @@ def _render_status_table(snap: Dict[str, Any], target_label: str) -> str:
             f"{format_bytes(g['free_bytes'])} free (external {format_bytes(g.get('external_bytes', 0))})"
         )
 
+    detected = snap.get("detected_agents") or []
     running = snap.get("running") or []
     queued = snap.get("queued") or []
     recent = snap.get("recent") or []
 
-    lines.append(f"\nRUNNING ({len(running)}):")
+    if detected:
+        cli_det = [a for a in detected if a.get("kind") == "cli"]
+        desk_det = [a for a in detected if a.get("kind") != "cli"]
+        lines.append(f"\nLIVE AI AGENTS ({len(detected)} auto-detected, no RAM cap):")
+        for a in cli_det[:8]:
+            proj = f" ({a['project_name']})" if a.get("project_name") else ""
+            child = f" -> {a['active_child']}" if a.get("active_child") else ""
+            lines.append(
+                f"  [{a.get('display_name', a['agent_name'])}]{proj} "
+                f"{format_bytes(a.get('rss_bytes'))}  {a.get('cpu_pct', 0):.1f}% CPU  "
+                f"({a.get('activity', 'idle')}){child}"
+            )
+        if desk_det:
+            desk_str = ", ".join(
+                f"{a.get('display_name', a['agent_name'])} {format_bytes(a.get('rss_bytes'))}" for a in desk_det
+            )
+            lines.append(f"  Desktop apps: {desk_str}")
+
+    lines.append(f"\nPROTECTED RUNNING ({len(running)}):")
     if not running:
         lines.append("  (none)")
     for j in running:
@@ -707,6 +726,93 @@ def cmd_ui(args: argparse.Namespace) -> int:
         port=args.port,
         state_dir=args.state_dir,
         open_browser=(not args.no_open),
+        read_only=bool(getattr(args, "read_only", False)),
+    )
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    """Run a 5-second side-by-side OOM containment demo on local or remote SSH target."""
+    from .ui_server import DEMO_HEALTHY_CODE, DEMO_RUNAWAY_CODE
+
+    _, cfg = load_effective_config(Path.cwd())
+    target_alias, target_uri = resolve_target(args.target, cfg)
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    py_cmd = "python3" if tr.is_remote else sys.executable
+
+    print(f"[caprun demo] Target: {target_alias} ({target_uri})")
+    print("  1. Launching `claude` (128M RAM cap) -> healthy 5s work")
+    print("  2. Launching `codex`  (64M RAM cap)  -> runaway allocating 150MB")
+
+    good = tr.call(
+        "submit",
+        {
+            "job_id": uuid.uuid4().hex[:12],
+            "command": [py_cmd, "-c", DEMO_HEALTHY_CODE],
+            "cwd": "",
+            "project_name": "caprun-demo",
+            "use_slot": False,
+            "cpu": 1,
+            "mem": "128M",
+            "timeout": "30s",
+            "preset": "demo",
+            "wait_s": 0,
+            "agent_name": "claude",
+            "agent_id": "claude-demo",
+            "owner_key": "cli:demo",
+        },
+        timeout=20.0,
+    )
+    bad = tr.call(
+        "submit",
+        {
+            "job_id": uuid.uuid4().hex[:12],
+            "command": [py_cmd, "-c", DEMO_RUNAWAY_CODE],
+            "cwd": "",
+            "project_name": "caprun-demo",
+            "use_slot": False,
+            "cpu": 1,
+            "mem": "64M",
+            "timeout": "30s",
+            "preset": "demo",
+            "wait_s": 0,
+            "agent_name": "codex",
+            "agent_id": "codex-demo",
+            "owner_key": "cli:demo",
+        },
+        timeout=20.0,
+    )
+    if not good.get("ok") or not bad.get("ok"):
+        sys.stderr.write(f"[caprun demo] submit failed: {good.get('error') or bad.get('error')}\n")
+        return 1
+
+    print("  Waiting for both jobs to finish...")
+    wb = tr.call("wait", {"job_id": bad["job_id"], "timeout_s": 25.0}, timeout=35.0)
+    wg = tr.call("wait", {"job_id": good["job_id"], "timeout_s": 25.0}, timeout=35.0)
+
+    print("\n--- Result ---")
+    print(
+        f"  codex  (64M cap):  state={wb.get('state')} exit={wb.get('exit_code')} "
+        f"peak={format_bytes(wb.get('peak_mem_bytes'))}"
+        + (f"  ({wb['retry_hint']})" if wb.get("retry_hint") else "")
+    )
+    print(
+        f"  claude (128M cap): state={wg.get('state')} exit={wg.get('exit_code')} "
+        f"peak={format_bytes(wg.get('peak_mem_bytes'))}"
+    )
+    if wb.get("state") == "oom_killed" and wg.get("state") == "succeeded":
+        print("\n✓ Seatbelt worked: runaway codex was stopped at its RAM cap while claude finished safely!")
+        return 0
+    return 1
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    from .setup_cmd import run_setup
+
+    return run_setup(
+        yes=bool(args.yes),
+        dry_run=bool(args.dry_run),
+        remove=bool(args.remove),
+        add_targets=list(args.add_target or []),
     )
 
 
@@ -740,11 +846,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog="caprun",
-        description="Resource-capped job queue, warm slot runner, and live visibility board for parallel coding agents.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="AI Agent Task Manager & Automatic Seatbelt — see every coding agent live and stop runaway OOMs.",
+        epilog=(
+            "Start here:\n"
+            "  caprun                  Open the live AI Agent Task Manager in your browser\n"
+            "  caprun demo             Run a 5-second live OOM protection demo\n"
+            "  caprun setup            Auto-connect Claude Code & save remote SSH machines\n"
+            "  caprun run -- pytest    Run a command under CPU/RAM caps\n"
+            "  caprun status           Show live agents & protected jobs in terminal\n"
+        ),
     )
     p.add_argument("--version", action="version", version=f"caprun {__version__}")
     p.add_argument("--state-dir", default=None, help="Override target state directory")
-    sub = p.add_subparsers(dest="subcmd", required=True)
+    sub = p.add_subparsers(dest="subcmd", required=False)
+
+    # demo
+    pdm = sub.add_parser("demo", parents=[common], help="Watch a 5-second live OOM containment demo")
+    pdm.add_argument("-t", "--target", default=None, help="Target alias, 'local', or 'ssh://<host>'")
+    pdm.set_defaults(func=cmd_demo)
+
+    # setup
+    psu = sub.add_parser("setup", parents=[common], help="1-step wizard to wire Claude Code hook & save SSH machines")
+    psu.add_argument("--yes", "-y", action="store_true", help="Apply detected integrations without prompting")
+    psu.add_argument("--dry-run", action="store_true", help="Preview changes without modifying any files")
+    psu.add_argument("--remove", action="store_true", help="Remove caprun hook cleanly from Claude Code")
+    psu.add_argument("--add-target", action="append", default=None, help="Save a remote SSH machine (e.g. box=ssh://mybox)")
+    psu.set_defaults(func=cmd_setup)
 
     # run
     pr = sub.add_parser("run", parents=[common], help="Submit a resource-capped job to local or SSH target")
@@ -841,10 +969,11 @@ def build_parser() -> argparse.ArgumentParser:
     pwh.set_defaults(func=cmd_whoami)
 
     # ui
-    pu = sub.add_parser("ui", parents=[common], help="Start read-only local live visibility web board (127.0.0.1)")
+    pu = sub.add_parser("ui", parents=[common], help="Open live AI Agent Task Manager web board (127.0.0.1)")
     pu.add_argument("-t", "--target", action="append", default=None, help="Target(s) to monitor (repeatable)")
     pu.add_argument("--port", type=int, default=7421)
     pu.add_argument("--no-open", action="store_true")
+    pu.add_argument("--read-only", action="store_true", help="Strict read-only mode (disable Stop and Demo buttons)")
     pu.set_defaults(func=cmd_ui)
 
     # mcp
@@ -868,8 +997,20 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not getattr(args, "subcmd", None):
+        # Bare `caprun` opens the live AI Agent Task Manager directly!
+        args = argparse.Namespace(
+            state_dir=args.state_dir,
+            target=None,
+            port=7421,
+            no_open=False,
+            read_only=False,
+        )
+        func = cmd_ui
+    else:
+        func = args.func
     try:
-        return int(args.func(args))
+        return int(func(args))
     except (ConfigError, SnapshotError, ValueError) as exc:
         sys.stderr.write(f"[caprun] error: {exc}\n")
         return EX_USAGE

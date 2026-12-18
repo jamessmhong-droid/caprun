@@ -1,15 +1,18 @@
-"""Read-only local Live Visibility Web UI server (127.0.0.1, SSE, zero external deps).
+"""Local Live Visibility & Control Web UI server (127.0.0.1, SSE, zero external deps).
 
 Security invariants:
 - Binds strictly to 127.0.0.1 AFTER resolving actual port (fixes --port 0!).
 - Validates Host header strictly (400 if missing, 403 if mismatched) and rejects
   Sec-Fetch-Site: cross-site (403) to block CSRF & DNS rebinding.
 - Uses per-request CSP nonce (no 'unsafe-inline'), frame-ancestors 'none', nosniff.
-- Strictly GET-only; never opens ports on remote Linux boxes.
+- Optional interactive actions (ONLY Stop managed job & built-in 5s OOM Demo; never arbitrary
+  commands) require a 256-bit per-session CSRF token in X-Caprun-Token + same-origin check.
+- Pass read_only=True (`--read-only`) to enforce strict GET-only 405 mode.
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import queue
 import secrets
@@ -17,6 +20,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +28,23 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .transport import TargetTransport
 from .ui_assets import UI_HTML
+
+
+DEMO_HEALTHY_CODE = (
+    "import time; "
+    "print('[demo] Healthy sibling agent started (128M cap)...', flush=True); "
+    "time.sleep(4.8); "
+    "print('[demo] SURVIVED: finished cleanly while runaway neighbor was blocked!', flush=True)"
+)
+DEMO_RUNAWAY_CODE = (
+    "import time; "
+    "print('[demo] Runaway agent trying to allocate 150MB inside a 64MB cap...', flush=True); "
+    "time.sleep(0.5); "
+    "buf = bytearray(150 * 1024 * 1024); "
+    "buf[:] = b'a' * len(buf); "
+    "time.sleep(5.5); "
+    "print('[demo] SHOULD_NOT_REACH', flush=True)"
+)
 
 
 class TargetHub:
@@ -140,19 +161,102 @@ class TargetHub:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def cancel_job(self, target_alias: str, job_id: str) -> Dict[str, Any]:
+        tr = self.transports.get(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        try:
+            return tr.call(
+                "cancel",
+                {
+                    "job_id": job_id,
+                    "owner_key": "ui:human",
+                    "agent_name": "human-ui",
+                    "force": True,
+                },
+                timeout=15.0,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
-def make_handler(hub: TargetHub, bound_port: int) -> type[BaseHTTPRequestHandler]:
+    def launch_oom_demo(self, target_alias: str) -> Dict[str, Any]:
+        """Launch fixed, safe 5-second OOM containment demo (no user-supplied command)."""
+        alias = target_alias or (self.targets[0][0] if self.targets else "local")
+        tr = self.transports.get(alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {alias}"}
+        py_cmd = "python3" if tr.is_remote else sys.executable
+        try:
+            good = tr.call(
+                "submit",
+                {
+                    "job_id": uuid.uuid4().hex[:12],
+                    "command": [py_cmd, "-c", DEMO_HEALTHY_CODE],
+                    "cwd": "",
+                    "project_name": "caprun-demo",
+                    "use_slot": False,
+                    "cpu": 1,
+                    "mem": "128M",
+                    "timeout": "30s",
+                    "preset": "demo",
+                    "wait_s": 0,
+                    "agent_name": "claude",
+                    "agent_id": "claude-demo",
+                    "owner_key": "ui:demo",
+                },
+                timeout=15.0,
+            )
+            bad = tr.call(
+                "submit",
+                {
+                    "job_id": uuid.uuid4().hex[:12],
+                    "command": [py_cmd, "-c", DEMO_RUNAWAY_CODE],
+                    "cwd": "",
+                    "project_name": "caprun-demo",
+                    "use_slot": False,
+                    "cpu": 1,
+                    "mem": "64M",
+                    "timeout": "30s",
+                    "preset": "demo",
+                    "wait_s": 0,
+                    "agent_name": "codex",
+                    "agent_id": "codex-demo",
+                    "owner_key": "ui:demo",
+                },
+                timeout=15.0,
+            )
+            if not good.get("ok") or not bad.get("ok"):
+                return {"ok": False, "error": good.get("error") or bad.get("error") or "Demo submit failed"}
+            return {
+                "ok": True,
+                "target": alias,
+                "healthy_job_id": good.get("job_id"),
+                "runaway_job_id": bad.get("job_id"),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+
+def make_handler(
+    hub: TargetHub,
+    bound_port: int,
+    *,
+    read_only: bool = False,
+    session_token: str = "",
+) -> type[BaseHTTPRequestHandler]:
     allowed_hosts = {
         f"127.0.0.1:{bound_port}",
         f"localhost:{bound_port}",
         f"[::1]:{bound_port}",
     }
+    allowed_origins = {f"http://{h}" for h in allowed_hosts}
+    csrf_token = session_token or secrets.token_urlsafe(32)
 
     class CaprunUIHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _validate_request_security(self) -> bool:
+        def _validate_request_security(self, *, require_csrf: bool = False) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
             if not host:
                 self.send_error(HTTPStatus.BAD_REQUEST, "Missing Host header")
@@ -164,19 +268,80 @@ def make_handler(hub: TargetHub, bound_port: int) -> type[BaseHTTPRequestHandler
             if fetch_site == "cross-site":
                 self.send_error(HTTPStatus.FORBIDDEN, "Cross-site requests blocked")
                 return False
+            if require_csrf:
+                if fetch_site and fetch_site != "same-origin":
+                    self.send_error(HTTPStatus.FORBIDDEN, "Same-origin required")
+                    return False
+                origin = (self.headers.get("Origin") or "").strip().lower()
+                if origin and origin not in allowed_origins:
+                    self.send_error(HTTPStatus.FORBIDDEN, "Forbidden Origin header")
+                    return False
+                hdr_tok = (self.headers.get("X-Caprun-Token") or "").strip()
+                if not hdr_tok or not hmac.compare_digest(hdr_tok, csrf_token):
+                    self.send_error(HTTPStatus.FORBIDDEN, "Invalid session token")
+                    return False
             return True
 
+        def _send_json(self, status: int, data: Any) -> None:
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_POST(self) -> None:
-            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Read-only UI")
+            if read_only:
+                self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Read-only UI")
+                return
+            if not self._validate_request_security(require_csrf=True):
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path not in ("/api/action/cancel", "/api/action/demo"):
+                self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+                return
+            try:
+                clen = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                clen = 0
+            if clen < 0 or clen > 16384:
+                self.send_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+                return
+            raw = self.rfile.read(clen) if clen > 0 else b"{}"
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("expected JSON object")
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body"})
+                return
+
+            if parsed.path == "/api/action/cancel":
+                target = str(payload.get("target") or "").strip()
+                job_id = str(payload.get("job_id") or "").strip()
+                if not target or not job_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing target or job_id"})
+                    return
+                res = hub.cancel_job(target, job_id)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/demo":
+                target = str(payload.get("target") or "").strip()
+                res = hub.launch_oom_demo(target)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
 
         def do_PUT(self) -> None:
-            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Read-only UI")
+            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed")
 
         def do_DELETE(self) -> None:
-            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Read-only UI")
+            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed")
 
         def do_PATCH(self) -> None:
-            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Read-only UI")
+            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed")
 
         def do_GET(self) -> None:
             if not self._validate_request_security():
@@ -184,7 +349,11 @@ def make_handler(hub: TargetHub, bound_port: int) -> type[BaseHTTPRequestHandler
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/":
                 nonce = secrets.token_urlsafe(16)
-                html = UI_HTML.replace("__CSP_NONCE__", nonce)
+                html = (
+                    UI_HTML.replace("__CSP_NONCE__", nonce)
+                    .replace("__CAPRUN_TOKEN__", "" if read_only else csrf_token)
+                    .replace("__CAPRUN_READONLY__", "1" if read_only else "0")
+                )
                 body = html.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -203,14 +372,7 @@ def make_handler(hub: TargetHub, bound_port: int) -> type[BaseHTTPRequestHandler
                 return
 
             if parsed.path == "/api/snapshot":
-                body = json.dumps(hub.snapshot_payload(), ensure_ascii=False).encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(HTTPStatus.OK, hub.snapshot_payload())
                 return
 
             if parsed.path == "/api/logs":
@@ -218,14 +380,7 @@ def make_handler(hub: TargetHub, bound_port: int) -> type[BaseHTTPRequestHandler
                 target = (qs.get("target") or [""])[0]
                 job_id = (qs.get("job_id") or [""])[0]
                 res = hub.fetch_log_tail(target, job_id)
-                body = json.dumps(res, ensure_ascii=False).encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(HTTPStatus.OK, res)
                 return
 
             if parsed.path == "/api/events":
@@ -265,12 +420,14 @@ def create_ui_server(
     targets: List[Tuple[str, str]],
     port: int = 7421,
     state_dir: Optional[str] = None,
+    read_only: bool = False,
 ) -> Tuple[ThreadingHTTPServer, TargetHub, int]:
     """Bind server FIRST, wire actual port into Host validator, THEN start TargetHub."""
     hub = TargetHub(targets, state_dir=state_dir)
     server = ThreadingHTTPServer(("127.0.0.1", port), BaseHTTPRequestHandler)
     actual_port = int(server.server_address[1])
-    server.RequestHandlerClass = make_handler(hub, actual_port)
+    token = secrets.token_urlsafe(32)
+    server.RequestHandlerClass = make_handler(hub, actual_port, read_only=read_only, session_token=token)
     server.daemon_threads = True
     hub.start()
     return (server, hub, actual_port)
@@ -282,21 +439,25 @@ def run_ui_server(
     port: int = 7421,
     state_dir: Optional[str] = None,
     open_browser: bool = True,
+    read_only: bool = False,
 ) -> int:
     try:
-        server, hub, actual_port = create_ui_server(targets=targets, port=port, state_dir=state_dir)
+        server, hub, actual_port = create_ui_server(
+            targets=targets, port=port, state_dir=state_dir, read_only=read_only
+        )
     except OSError as exc:
         sys.stderr.write(
             f"[caprun] could not bind 127.0.0.1:{port} ({exc}). "
-            f"Is another `caprun ui` already running at http://127.0.0.1:{port}? "
+            f"Is another `caprun` board already running at http://127.0.0.1:{port}? "
             f"Use `--port <other>` to run a second instance.\n"
         )
         return 1
 
     url = f"http://127.0.0.1:{actual_port}"
     target_desc = ", ".join(f"{a} ({u})" for a, u in targets)
-    print(f"[caprun] Live visibility board running at {url}")
-    print(f"[caprun] Monitoring targets: {target_desc} (read-only, Ctrl+C to stop)", flush=True)
+    mode_tag = "read-only" if read_only else "local control enabled"
+    print(f"[caprun] Live Agent Board running at {url}")
+    print(f"[caprun] Monitoring: {target_desc} ({mode_tag}, Ctrl+C to stop)", flush=True)
     if open_browser:
         try:
             webbrowser.open(url)
@@ -305,8 +466,9 @@ def run_ui_server(
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[caprun] UI stopped.")
+        print("\n[caprun] Stopping live board.")
     finally:
         hub.stop()
+        server.shutdown()
         server.server_close()
     return 0

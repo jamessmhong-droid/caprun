@@ -27,6 +27,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -1214,6 +1215,432 @@ def pgid_is_alive(pgid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+# ---------------------------------------------------------------------------
+# Live Coding Agent Auto-Detection (Zero-Config Visibility across macOS/Linux/Win)
+# ---------------------------------------------------------------------------
+
+_DETECTED_CWD_CACHE: Dict[int, Tuple[float, str]] = {}
+_SENSITIVE_ARG_RE = re.compile(
+    r"((?:--?(?:api[-_]?key|token|secret|password|passwd|auth|bearer)[=\s]+)\S+|[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH)\s*=\S+)",
+    re.IGNORECASE,
+)
+_DETECT_AGENT_META: Dict[str, Tuple[str, str]] = {
+    "claude": ("claude", "Claude Code"),
+    "claude-desktop": ("claude-desktop", "Claude Desktop"),
+    "codex": ("codex", "Codex"),
+    "gemini": ("gemini", "Gemini CLI"),
+    "antigravity": ("antigravity", "Antigravity"),
+    "cursor": ("cursor", "Cursor"),
+    "opencode": ("opencode", "OpenCode"),
+    "aider": ("aider", "Aider"),
+    "hermes": ("hermes", "Hermes"),
+}
+_SHELL_EXES = frozenset({"sh", "bash", "zsh", "fish", "dash", "csh", "tcsh", "cmd", "powershell", "pwsh", "login"})
+_HEAVY_TASK_EXES = frozenset(
+    {
+        "pytest",
+        "python",
+        "python3",
+        "uv",
+        "cargo",
+        "rustc",
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "vitest",
+        "jest",
+        "tsc",
+        "make",
+        "cmake",
+        "ninja",
+        "go",
+        "gcc",
+        "clang",
+        "clang++",
+        "g++",
+        "gradle",
+        "mvn",
+        "dotnet",
+        "docker",
+    }
+)
+
+
+def _strip_exe_name(raw: str) -> str:
+    b = raw.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for ext in (".exe", ".cmd", ".bat", ".com"):
+        if b.endswith(ext):
+            return b[: -len(ext)]
+    return b
+
+
+def _sanitize_cmd_preview(args_str: str, max_len: int = 64) -> str:
+    s = " ".join(args_str.strip().split())
+    if not s:
+        return ""
+    s = _SENSITIVE_ARG_RE.sub("[REDACTED]", s)
+    parts = s.split()
+    if parts:
+        # Shorten absolute executable path to basename for readability
+        exe = parts[0].replace("\\", "/").rsplit("/", 1)[-1]
+        parts[0] = exe
+        s = " ".join(parts)
+    if len(s) > max_len:
+        return s[: max_len - 1] + "…"
+    return s
+
+
+def _classify_agent_proc(comm: str, args: str) -> Optional[Tuple[str, str, str]]:
+    """Return (agent_key, display_name, kind='cli'|'desktop') or None if not a known AI agent."""
+    c_norm = comm.strip().replace("\\", "/")
+    if not c_norm:
+        return None
+    # Skip OS system services & Electron sub-helpers/crash handlers
+    c_low = c_norm.lower()
+    if (
+        c_low.startswith("/system/library/")
+        or c_low.startswith("/usr/libexec/")
+        or " helper" in c_low
+        or "crashpad" in c_low
+        or "shipit" in c_low
+        or "/helpers/" in c_low
+        or "caprun" in c_low
+    ):
+        return None
+
+    raw_base = c_norm.rsplit("/", 1)[-1]
+    base = _strip_exe_name(raw_base)
+
+    # Desktop app roots (macOS .app or Windows Electron apps)
+    if base == "claude" and ("claude.app/contents/macos/claude" in c_low and "claude-code" not in c_low):
+        return ("claude-desktop", "Claude Desktop", "desktop")
+    if base == "antigravity" and (".app/contents/macos/" in c_low or IS_WINDOWS):
+        return ("antigravity", "Antigravity", "desktop")
+    if base == "cursor" and (".app/contents/macos/" in c_low or IS_WINDOWS):
+        return ("cursor", "Cursor", "desktop")
+    if base == "hermes" and ".app/contents/macos/" in c_low:
+        return ("hermes", "Hermes App", "desktop")
+
+    # Direct CLI agent binaries
+    for key in ("claude", "codex", "gemini", "opencode", "aider", "hermes", "antigravity", "cursor"):
+        if base == key or base.startswith(f"{key}-"):
+            _, label = _DETECT_AGENT_META[key]
+            return (key, label, "cli")
+
+    # JS/TS CLI launchers (`node /path/to/gemini ...`, `node .../codex ...`, `node .../claude ...`)
+    if base in ("node", "nodejs", "bun", "deno"):
+        rest = args.strip()
+        if rest.startswith(comm.strip()):
+            rest = rest[len(comm.strip()) :].strip()
+        else:
+            sp = rest.split(None, 1)
+            rest = sp[1] if len(sp) > 1 else ""
+        for tok in rest.split()[:3]:
+            if tok.startswith("-"):
+                continue
+            tb = _strip_exe_name(tok.strip("\"'"))
+            for key in ("claude", "codex", "gemini", "opencode", "aider"):
+                if tb == key or tb.startswith(f"{key}-") or tb.startswith(f"{key}."):
+                    _, label = _DETECT_AGENT_META[key]
+                    return (key, label, "cli")
+            break
+
+    # Python module launchers (e.g. `python3 -m hermes_cli.main ...`, `python -m aider ...`)
+    if base in ("python", "python3") or re.fullmatch(r"python3\.\d+", base):
+        toks = args.split()
+        for i, tok in enumerate(toks[1:6], start=1):
+            if tok == "-m" and i + 1 < len(toks):
+                mod = toks[i + 1].lower()
+                if mod.startswith("hermes_cli"):
+                    return ("hermes", "Hermes", "cli")
+                if mod == "aider" or mod.startswith("aider."):
+                    return ("aider", "Aider", "cli")
+                break
+    return None
+
+
+def _decode_lsof_name(raw: str) -> str:
+    """Decode macOS lsof \\xHH escaped UTF-8 paths and normalize NFD Hangul to NFC."""
+    if "\\x" not in raw:
+        return unicodedata.normalize("NFC", raw)
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == "\\" and i + 3 < n and raw[i + 1] == "x":
+            hx = raw[i + 2 : i + 4]
+            try:
+                out.append(int(hx, 16))
+                i += 4
+                continue
+            except ValueError:
+                pass
+        out.extend(raw[i].encode("utf-8"))
+        i += 1
+    return unicodedata.normalize("NFC", out.decode("utf-8", errors="replace"))
+def _read_agent_cwds(pids: Sequence[int]) -> Dict[int, str]:
+    """Return {pid: folder_basename} quickly (cached 5s on macOS, direct /proc on Linux)."""
+    out: Dict[int, str] = {}
+    if not pids or IS_WINDOWS:
+        return out
+    now = time.monotonic()
+    if sys.platform == "linux":
+        for p in pids:
+            try:
+                target = unicodedata.normalize("NFC", os.readlink(f"/proc/{p}/cwd"))
+                name = os.path.basename(target.rstrip("/")) or target
+                out[p] = name
+            except OSError:
+                pass
+        return out
+    # macOS: cache per-PID cwd for 5s and query only uncached agent PIDs in one lsof call
+    missing: List[int] = []
+    for p in pids:
+        hit = _DETECTED_CWD_CACHE.get(p)
+        if hit and (now - hit[0]) < 5.0:
+            if hit[1]:
+                out[p] = hit[1]
+        else:
+            missing.append(p)
+    if missing:
+        pid_arg = ",".join(str(p) for p in missing[:24])
+        rc, lout, _ = _run_cmd(["lsof", "-a", "-d", "cwd", "-Fn", "-p", pid_arg], env=_c_locale_env(), timeout=2.0)
+        cur_p = 0
+        found: Dict[int, str] = {}
+        if rc == 0:
+            for line in lout.splitlines():
+                if line.startswith("p") and line[1:].isdigit():
+                    cur_p = int(line[1:])
+                elif line.startswith("n") and cur_p:
+                    path_s = _decode_lsof_name(line[1:].strip())
+                    if path_s and path_s != "/":
+                        home_s = unicodedata.normalize("NFC", str(Path.home()))
+                        if path_s == home_s:
+                            found[cur_p] = "~"
+                        else:
+                            found[cur_p] = os.path.basename(path_s.rstrip("/")) or path_s
+        for p in missing:
+            val = found.get(p, "")
+            _DETECTED_CWD_CACHE[p] = (now, val)
+            if val:
+                out[p] = val
+        # Bound cache size
+        if len(_DETECTED_CWD_CACHE) > 256:
+            cutoff = now - 30.0
+            for k in [k for k, (ts, _) in _DETECTED_CWD_CACHE.items() if ts < cutoff]:
+                _DETECTED_CWD_CACHE.pop(k, None)
+    return out
+
+
+def detect_live_agents(managed_pids: Optional[set] = None) -> List[Dict[str, Any]]:
+    """Discover running AI coding agents on this host with subtree RSS/CPU rollup (zero config)."""
+    skip_pids = set(managed_pids or ())
+    skip_pids.add(os.getpid())
+
+    procs: Dict[int, Dict[str, Any]] = {}
+    children: Dict[int, List[int]] = {}
+
+    if IS_WINDOWS:
+        try:
+            class PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_void_p),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k32.Process32FirstW.restype = wintypes.BOOL
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+            k32.Process32NextW.restype = wintypes.BOOL
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+            snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+            if snap and snap != wintypes.HANDLE(-1).value:
+                try:
+                    pe = PROCESSENTRY32W()
+                    pe.dwSize = ctypes.sizeof(pe)
+                    if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                        while True:
+                            pid_i = int(pe.th32ProcessID)
+                            ppid_i = int(pe.th32ParentProcessID)
+                            exe = str(pe.szExeFile)
+                            procs[pid_i] = {"pid": pid_i, "ppid": ppid_i, "rss": 0, "cpu": 0.0, "comm": exe, "args": exe}
+                            if ppid_i != pid_i:
+                                children.setdefault(ppid_i, []).append(pid_i)
+                            if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                                break
+                finally:
+                    k32.CloseHandle(snap)
+        except Exception:
+            return []
+    else:
+        ps_env = _c_locale_env()
+        ps_env.pop("LC_ALL", None)
+        ps_env["LC_NUMERIC"] = "C"
+        ps_env["LC_CTYPE"] = "UTF-8"
+        rc1, out1, _ = _run_cmd(
+            ["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "rss=", "-o", "%cpu=", "-o", "comm="],
+            env=ps_env,
+            timeout=3.0,
+        )
+        if rc1 != 0:
+            return []
+        for line in out1.splitlines():
+            parts = line.split(None, 4)
+            if len(parts) < 5:
+                continue
+            try:
+                pid_i = int(parts[0])
+                ppid_i = int(parts[1])
+                rss_b = int(parts[2]) * 1024
+                cpu_p = float(parts[3])
+                comm_s = parts[4].strip()
+            except ValueError:
+                continue
+            procs[pid_i] = {"pid": pid_i, "ppid": ppid_i, "rss": rss_b, "cpu": cpu_p, "comm": comm_s, "args": comm_s}
+            if ppid_i != pid_i:
+                children.setdefault(ppid_i, []).append(pid_i)
+
+        # Fetch full args ONLY for potential JS/Python wrappers or active children of detected roots
+        rc2, out2, _ = _run_cmd(
+            ["ps", "-ax", "-o", "pid=", "-o", "args="],
+            env=ps_env,
+            timeout=3.0,
+        )
+        if rc2 == 0:
+            for line in out2.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) == 2 and parts[0].isdigit():
+                    p_i = int(parts[0])
+                    if p_i in procs:
+                        procs[p_i]["args"] = unicodedata.normalize("NFC", parts[1].strip())
+
+    # 1. Identify all agent root PIDs (excluding managed caprun job trees)
+    roots: Dict[int, Tuple[str, str, str]] = {}
+    for pid_i, pinfo in procs.items():
+        if pid_i in skip_pids:
+            continue
+        cls = _classify_agent_proc(pinfo["comm"], pinfo["args"])
+        if cls is not None:
+            roots[pid_i] = cls
+
+    # Remove roots whose parent chain includes a managed caprun PID or same-kind desktop parent
+    final_roots: Dict[int, Tuple[str, str, str]] = {}
+    for rpid, cls in roots.items():
+        cur = procs[rpid]["ppid"]
+        skip = False
+        hops = 0
+        while cur > 1 and cur in procs and hops < 24:
+            if cur in skip_pids:
+                skip = True
+                break
+            # Deduplicate identical kind under same agent (e.g. Electron sub-binary matching same name)
+            if cur in roots and roots[cur][0] == cls[0]:
+                skip = True
+                break
+            nxt = procs[cur]["ppid"]
+            if nxt == cur:
+                break
+            cur = nxt
+            hops += 1
+        if not skip:
+            final_roots[rpid] = cls
+
+    if not final_roots:
+        return []
+
+    # 2. Fetch working directory basenames for CLI agents (fast cached lsof on macOS, /proc on Linux)
+    cli_pids = [p for p, (_, _, kind) in final_roots.items() if kind == "cli"]
+    cwd_map = _read_agent_cwds(cli_pids)
+
+    # 3. Roll up descendant RSS/CPU without crossing into nested agent roots or caprun-managed trees
+    results: List[Dict[str, Any]] = []
+    for rpid, (agent_key, display_name, kind) in final_roots.items():
+        tree: List[int] = []
+        stack = [rpid]
+        seen = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen or cur not in procs:
+                continue
+            if cur != rpid and (cur in final_roots or cur in skip_pids):
+                continue
+            seen.add(cur)
+            tree.append(cur)
+            for ch in children.get(cur, ()):
+                if ch not in seen:
+                    stack.append(ch)
+
+        total_rss = 0
+        total_cpu = 0.0
+        best_child_score = -1.0
+        best_child_cmd = ""
+        has_heavy_child = False
+        for tp in tree:
+            pi = procs[tp]
+            rss_v = _win_pid_rss_bytes(tp) if IS_WINDOWS else int(pi["rss"])
+            total_rss += rss_v
+            total_cpu += float(pi["cpu"])
+            if tp == rpid:
+                continue
+            cbase = _strip_exe_name(pi["comm"])
+            clow = pi["comm"].lower()
+            if (
+                cbase in _SHELL_EXES
+                or "helper" in clow
+                or "crashpad" in clow
+                or "caprun" in pi["args"].lower()
+                or "mcp" in pi["args"].lower()
+                or "process_supervisor" in pi["args"].lower()
+            ):
+                continue
+            if cbase in _HEAVY_TASK_EXES:
+                has_heavy_child = True
+                score = float(pi["cpu"]) * 10.0 + (rss_v / (1024.0 * 1024.0))
+                if score > best_child_score:
+                    best_child_score = score
+                    best_child_cmd = _sanitize_cmd_preview(pi["args"])
+
+        activity = "working" if (has_heavy_child or total_cpu >= 8.0) else "idle"
+        results.append(
+            {
+                "pid": rpid,
+                "agent_name": agent_key,
+                "display_name": display_name,
+                "kind": kind,
+                "project_name": cwd_map.get(rpid, ""),
+                "proc_count": len(tree),
+                "rss_bytes": total_rss,
+                "cpu_pct": round(total_cpu, 1),
+                "active_child": best_child_cmd,
+                "activity": activity,
+                "protected": False,
+            }
+        )
+
+    # Sort: CLI working first, then CLI idle, then desktop apps by RSS descending
+    results.sort(
+        key=lambda x: (
+            0 if x["kind"] == "cli" else 1,
+            0 if x["activity"] == "working" else 1,
+            -int(x["rss_bytes"]),
+        )
+    )
+    return results[:16]
 
 
 # ---------------------------------------------------------------------------
@@ -3794,6 +4221,12 @@ def build_status_snapshot(
         ext_v = max(0, int(g["used_bytes"]) - managed_v)
         gpu_views.append({**g, "by_agent_bytes": by_agent, "external_bytes": ext_v})
 
+    managed_pids: set = set()
+    for r in active_rows:
+        if r["state"] in LIVE_STATES and r["pid"]:
+            managed_pids.add(int(r["pid"]))
+    detected_agents = detect_live_agents(managed_pids=managed_pids)
+
     events = [
         {
             "id": int(e["id"]),
@@ -3830,6 +4263,7 @@ def build_status_snapshot(
             "ram_external_bytes": external_ram,
             "gpus": gpu_views,
         },
+        "detected_agents": detected_agents,
         "running": running_jobs,
         "queued": queued_jobs,
         "recent": recent_jobs,

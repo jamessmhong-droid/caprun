@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,8 +13,9 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from caprun import cli, config, hooks, identity
+from caprun import cli, config, hooks, identity, setup_cmd, worker
 from caprun.mcp_server import TOOLS_SPEC, dispatch_jsonrpc
 from caprun.ui_server import create_ui_server
 
@@ -97,12 +99,35 @@ class TestMCPAndUI(unittest.TestCase):
                         break
                     time.sleep(0.1)
                 self.assertIn("host", snap["targets"]["local"])
+                self.assertIn("detected_agents", snap["targets"]["local"])
 
-                # Mutation blocked (405)
-                conn.request("POST", "/api/snapshot", headers={"Host": f"127.0.0.1:{port}"})
+                # Extract CSRF session token from GET / HTML (and confirm /api/snapshot NEVER leaks it!)
+                m_tok = re.search(r'SESSION_TOKEN = "([^"]+)"', html)
+                self.assertIsNotNone(m_tok)
+                token = m_tok.group(1)
+                self.assertGreater(len(token), 20)
+                self.assertNotIn(token, json.dumps(snap))
+
+                # POST without token MUST be rejected (403)
+                conn.request("POST", "/api/action/demo", body="{}", headers={"Host": f"127.0.0.1:{port}"})
                 r3 = conn.getresponse()
                 r3.read()
-                self.assertEqual(r3.status, 405)
+                self.assertEqual(r3.status, 403)
+
+                # POST with valid token but foreign Origin MUST be rejected (403)
+                conn.request(
+                    "POST",
+                    "/api/action/demo",
+                    body="{}",
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "Origin": "http://evil.attacker.com",
+                        "X-Caprun-Token": token,
+                    },
+                )
+                r3b = conn.getresponse()
+                r3b.read()
+                self.assertEqual(r3b.status, 403)
 
                 # DNS rebinding Host rejected (403)
                 conn.request("GET", "/api/snapshot", headers={"Host": "evil.attacker.com"})
@@ -124,6 +149,24 @@ class TestMCPAndUI(unittest.TestCase):
                 hub.stop()
                 srv.shutdown()
                 srv.server_close()
+
+            # Read-only mode MUST return 405 on POST
+            srv_ro, hub_ro, port_ro = create_ui_server(
+                targets=[("local", "local")], port=0, state_dir=state_dir, read_only=True
+            )
+            t_ro = threading.Thread(target=srv_ro.serve_forever, daemon=True)
+            t_ro.start()
+            try:
+                conn_ro = http.client.HTTPConnection("127.0.0.1", port_ro, timeout=5)
+                conn_ro.request("POST", "/api/action/demo", body="{}", headers={"Host": f"127.0.0.1:{port_ro}"})
+                r_ro = conn_ro.getresponse()
+                r_ro.read()
+                self.assertEqual(r_ro.status, 405)
+                conn_ro.close()
+            finally:
+                hub_ro.stop()
+                srv_ro.shutdown()
+                srv_ro.server_close()
 
     def test_pretool_hook_precision_recall_and_file_sync(self) -> None:
         hook_path = Path(__file__).resolve().parents[1] / "examples" / "hooks" / "claude_pretool.py"
@@ -290,6 +333,85 @@ class TestMCPAndUI(unittest.TestCase):
                     os.environ["XDG_STATE_HOME"] = old_xdg
                 if old_cap is not None:
                     os.environ["CAPRUN_STATE_DIR"] = old_cap
+
+    def test_setup_wizard_and_live_agent_classifier(self) -> None:
+        # 1. Live agent classifier precision (no OS service or Helper false positives)
+        self.assertIsNone(
+            worker._classify_agent_proc(
+                "/System/Library/PrivateFrameworks/TextInput.framework/CursorUIViewService",
+                "CursorUIViewService",
+            )
+        )
+        self.assertIsNone(
+            worker._classify_agent_proc(
+                "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper",
+                "Claude Helper",
+            )
+        )
+        self.assertEqual(
+            worker._classify_agent_proc("/Applications/Claude.app/Contents/MacOS/Claude", "Claude"),
+            ("claude-desktop", "Claude Desktop", "desktop"),
+        )
+        self.assertEqual(
+            worker._classify_agent_proc("/opt/bin/claude", "/opt/bin/claude"),
+            ("claude", "Claude Code", "cli"),
+        )
+        self.assertEqual(
+            worker._classify_agent_proc("/usr/bin/python3", "/usr/bin/python3 -m hermes_cli.main gateway run"),
+            ("hermes", "Hermes", "cli"),
+        )
+        # macOS lsof NFD Korean escape decoding -> NFC
+        self.assertEqual(worker._decode_lsof_name(r"\xe1\x84\x86\xe1\x85\xa9\xe1\x84\x83\xe1\x85\xa6\xe1\x86\xaf"), "모델")
+
+        # 2. Setup wizard preserves existing Claude settings, is idempotent, and removes cleanly
+        with tempfile.TemporaryDirectory(prefix="caprun-setup-", ignore_cleanup_errors=True) as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / ".claude").mkdir(parents=True)
+            settings_p = fake_home / ".claude" / "settings.json"
+            settings_p.write_text(
+                json.dumps(
+                    {
+                        "theme": "dark",
+                        "hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "echo keep"}]}]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_xdg = str(Path(tmp) / "xdg_cfg")
+            old_xdg = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = fake_xdg
+            try:
+                with mock.patch.object(Path, "home", return_value=fake_home):
+                    ok1, _ = setup_cmd.install_claude_hook(dry_run=False)
+                    self.assertTrue(ok1)
+                    self.assertTrue((fake_home / ".claude" / "hooks" / "caprun_pretool.py").is_file())
+                    self.assertTrue((fake_home / ".claude" / "settings.json.caprun.bak").is_file())
+
+                    # Idempotent second install does not duplicate hook entry
+                    ok2, _ = setup_cmd.install_claude_hook(dry_run=False)
+                    self.assertTrue(ok2)
+                    cur = json.loads(settings_p.read_text(encoding="utf-8"))
+                    self.assertEqual(cur["theme"], "dark")
+                    self.assertEqual(len(cur["hooks"]["PreToolUse"]), 2)
+
+                    # Save target writes valid TOML
+                    ok_t, _ = setup_cmd.save_target_to_user_config("mybox", "ssh://my-linux-box")
+                    self.assertTrue(ok_t)
+                    ucfg = config.load_user_config()
+                    self.assertEqual(ucfg["targets"]["mybox"]["ssh"], "ssh://my-linux-box")
+
+                    # Clean remove leaves user's existing hook untouched
+                    ok_rm, _ = setup_cmd.remove_claude_hook(dry_run=False)
+                    self.assertTrue(ok_rm)
+                    after = json.loads(settings_p.read_text(encoding="utf-8"))
+                    self.assertEqual(len(after["hooks"]["PreToolUse"]), 1)
+                    self.assertEqual(after["hooks"]["PreToolUse"][0]["matcher"], "Edit")
+                    self.assertFalse((fake_home / ".claude" / "hooks" / "caprun_pretool.py").exists())
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_xdg
 
 
 if __name__ == "__main__":
