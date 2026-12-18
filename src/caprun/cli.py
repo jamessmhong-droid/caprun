@@ -721,12 +721,14 @@ def cmd_ui(args: argparse.Namespace) -> int:
         for t in raw_targets:
             resolved.append(resolve_target(t, cfg))
 
+    explicit_port = args.port is not None
     return run_ui_server(
         targets=resolved,
-        port=args.port,
+        port=int(args.port) if explicit_port else 7421,
         state_dir=args.state_dir,
         open_browser=(not args.no_open),
         read_only=bool(getattr(args, "read_only", False)),
+        auto_port=(not explicit_port),
     )
 
 
@@ -971,7 +973,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ui
     pu = sub.add_parser("ui", parents=[common], help="Open live AI Agent Task Manager web board (127.0.0.1)")
     pu.add_argument("-t", "--target", action="append", default=None, help="Target(s) to monitor (repeatable)")
-    pu.add_argument("--port", type=int, default=7421)
+    pu.add_argument("--port", type=int, default=None, help="Port to bind (default 7421; auto-picks next free port if busy)")
     pu.add_argument("--no-open", action="store_true")
     pu.add_argument("--read-only", action="store_true", help="Strict read-only mode (disable Stop and Demo buttons)")
     pu.set_defaults(func=cmd_ui)
@@ -1002,7 +1004,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args = argparse.Namespace(
             state_dir=args.state_dir,
             target=None,
-            port=7421,
+            port=None,
             no_open=False,
             read_only=False,
         )

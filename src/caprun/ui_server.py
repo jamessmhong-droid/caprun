@@ -421,10 +421,25 @@ def create_ui_server(
     port: int = 7421,
     state_dir: Optional[str] = None,
     read_only: bool = False,
+    auto_port: bool = False,
 ) -> Tuple[ThreadingHTTPServer, TargetHub, int]:
     """Bind server FIRST, wire actual port into Host validator, THEN start TargetHub."""
     hub = TargetHub(targets, state_dir=state_dir)
-    server = ThreadingHTTPServer(("127.0.0.1", port), BaseHTTPRequestHandler)
+    candidates = [port]
+    if auto_port and port > 0:
+        candidates.extend(range(port + 1, min(65535, port + 20)))
+        candidates.append(0)
+    server: Optional[ThreadingHTTPServer] = None
+    last_exc: Optional[OSError] = None
+    for cand in candidates:
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", cand), BaseHTTPRequestHandler)
+            break
+        except OSError as exc:
+            last_exc = exc
+    if server is None:
+        assert last_exc is not None
+        raise last_exc
     actual_port = int(server.server_address[1])
     token = secrets.token_urlsafe(32)
     server.RequestHandlerClass = make_handler(hub, actual_port, read_only=read_only, session_token=token)
@@ -440,10 +455,11 @@ def run_ui_server(
     state_dir: Optional[str] = None,
     open_browser: bool = True,
     read_only: bool = False,
+    auto_port: bool = False,
 ) -> int:
     try:
         server, hub, actual_port = create_ui_server(
-            targets=targets, port=port, state_dir=state_dir, read_only=read_only
+            targets=targets, port=port, state_dir=state_dir, read_only=read_only, auto_port=auto_port
         )
     except OSError as exc:
         sys.stderr.write(
@@ -456,6 +472,8 @@ def run_ui_server(
     url = f"http://127.0.0.1:{actual_port}"
     target_desc = ", ".join(f"{a} ({u})" for a, u in targets)
     mode_tag = "read-only" if read_only else "local control enabled"
+    if auto_port and port > 0 and actual_port != port:
+        print(f"[caprun] Port {port} is already in use — opened on {url} instead")
     print(f"[caprun] Live Agent Board running at {url}")
     print(f"[caprun] Monitoring: {target_desc} ({mode_tag}, Ctrl+C to stop)", flush=True)
     if open_browser:
