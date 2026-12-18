@@ -10,6 +10,7 @@ Security & reliability invariants:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -140,6 +141,54 @@ class TargetTransport:
         else:
             raise TransportError(f"Unknown target URI scheme: {target_uri!r} (expected 'local' or 'ssh://...')")
         self._bootstrapped_rel_path: Optional[str] = None
+        self._remote_is_windows: bool = False
+
+    @property
+    def remote_python(self) -> str:
+        return "python" if self._remote_is_windows else "python3"
+
+    def _win_check_cmd(self, sha: str, expected_len: int) -> str:
+        # Works identically whether Windows OpenSSH default shell is cmd.exe or PowerShell
+        code = (
+            "import pathlib,sys; "
+            "assert sys.platform=='win32' and sys.version_info>=(3,9); "
+            f"p=pathlib.Path.home()/'.local'/'share'/'caprun'/'worker-{sha}.py'; "
+            f"assert p.is_file() and p.stat().st_size=={expected_len}; "
+            f"print({SENTINEL_OK!r})"
+        )
+        return f'python -c "{code}"'
+
+    def _win_upload_cmd(self, sha: str, expected_len: int) -> str:
+        code = (
+            "import os,pathlib,sys; "
+            "assert sys.platform=='win32' and sys.version_info>=(3,9); "
+            "d=pathlib.Path.home()/'.local'/'share'/'caprun'; "
+            "d.mkdir(parents=True,exist_ok=True); "
+            "raw=sys.stdin.buffer.read(); "
+            f"assert len(raw)=={expected_len}, f'TRUNC:{{len(raw)}}!={expected_len}'; "
+            f"tmp=d/'.worker-{sha}.tmp'; "
+            "tmp.write_bytes(raw); "
+            f"os.replace(tmp, d/'worker-{sha}.py'); "
+            f"print({SENTINEL_OK!r})"
+        )
+        return f'python -c "{code}"'
+
+    def _win_exec_cmd(self, rel_worker: str, action: str) -> str:
+        argv_list: List[str] = ["caprun-worker"]
+        if self.state_dir:
+            argv_list.extend(["--state-dir", self.state_dir])
+        argv_list.append(action)
+        args_b64 = base64.b64encode(json.dumps(argv_list).encode("utf-8")).decode("ascii")
+        rel_b64 = base64.b64encode(rel_worker.encode("utf-8")).decode("ascii")
+        code = (
+            "import base64,json,pathlib,runpy,sys; "
+            f"rel=base64.b64decode('{rel_b64}').decode('utf-8'); "
+            "p=pathlib.Path.home().joinpath(*rel.split('/')); "
+            f"sys.argv=json.loads(base64.b64decode('{args_b64}').decode('utf-8')); "
+            "sys.argv[0]=str(p); "
+            "runpy.run_path(str(p), run_name='__main__')"
+        )
+        return f'python -c "{code}"'
 
     def _ensure_remote_worker(self, *, force: bool = False) -> str:
         if self._bootstrapped_rel_path and not force:
@@ -149,7 +198,11 @@ class TargetTransport:
         rel_dir = ".local/share/caprun"
         rel_path = f"{rel_dir}/worker-{sha}.py"
 
-        # Fast check: Python >=3.9 AND exact file size match (ignores .bashrc login banners via sentinel)
+        # 1. If already known to be Windows, check/upload directly via Windows path
+        if self._remote_is_windows:
+            return self._ensure_remote_worker_windows(raw, sha, expected_len, rel_path, force=force)
+
+        # 2. Fast POSIX check: Python >=3.9 AND exact file size match (ignores .bashrc login banners)
         check_script = (
             f'p="$HOME"/{shlex.quote(rel_path)}; '
             f'python3 -c "import os,sys; '
@@ -160,6 +213,7 @@ class TargetTransport:
         try:
             proc = subprocess.run(
                 _ssh_base_args(self.ssh_host, self.ssh_port) + [_sh_wrap(check_script)],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=15.0,
@@ -172,7 +226,19 @@ class TargetTransport:
             self._bootstrapped_rel_path = rel_path
             return rel_path
 
-        # Atomic upload with byte-count integrity verification BEFORE mv (prevents truncated install!)
+        # 3. Auto-detect Windows OpenSSH remote (when `sh` is missing or Windows shell error appears)
+        chk_err = proc.stderr.decode("utf-8", errors="replace")
+        if proc.returncode != 0 and (
+            "'sh' is not recognized" in chk_err
+            or "The term 'sh' is not recognized" in chk_err
+            or "not recognized as an internal or external command" in chk_err
+            or "CommandNotFoundException" in chk_err
+            or proc.returncode == 9009
+        ):
+            self._remote_is_windows = True
+            return self._ensure_remote_worker_windows(raw, sha, expected_len, rel_path, force=force)
+
+        # 4. Atomic POSIX upload with byte-count integrity verification BEFORE mv (prevents truncated install!)
         upload_script = (
             f'd="$HOME"/{shlex.quote(rel_dir)}; '
             f'p="$HOME"/{shlex.quote(rel_path)}; '
@@ -197,6 +263,19 @@ class TargetTransport:
             raise TransportError(f"SSH worker upload to {self.ssh_host} failed: {exc}") from exc
 
         if up.returncode != 0 or SENTINEL_OK not in up.stdout.decode("utf-8", errors="replace").splitlines():
+            # Last-chance check for Windows OpenSSH running a localized cmd.exe error message
+            probe = subprocess.run(
+                _ssh_base_args(self.ssh_host, self.ssh_port)
+                + ['python -c "import sys; print(\'CAPRUN_WIN32\' if sys.platform==\'win32\' else \'OTHER\')"'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10.0,
+                check=False,
+            )
+            if probe.returncode == 0 and "CAPRUN_WIN32" in probe.stdout.decode("utf-8", errors="replace"):
+                self._remote_is_windows = True
+                return self._ensure_remote_worker_windows(raw, sha, expected_len, rel_path, force=force)
             err = up.stderr.decode("utf-8", errors="replace").strip()
             raise TransportError(
                 f"Failed to bootstrap remote worker on {self.ssh_host} (requires python3 >= 3.9): {err}"
@@ -204,7 +283,53 @@ class TargetTransport:
         self._bootstrapped_rel_path = rel_path
         return rel_path
 
+    def _ensure_remote_worker_windows(
+        self,
+        raw: bytes,
+        sha: str,
+        expected_len: int,
+        rel_path: str,
+        *,
+        force: bool = False,
+    ) -> str:
+        if not force:
+            try:
+                chk = subprocess.run(
+                    _ssh_base_args(self.ssh_host, self.ssh_port) + [self._win_check_cmd(sha, expected_len)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=15.0,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                raise TransportError(f"SSH connection to Windows host {self.ssh_host} failed: {exc}") from exc
+            if chk.returncode == 0 and SENTINEL_OK in chk.stdout.decode("utf-8", errors="replace").splitlines():
+                self._bootstrapped_rel_path = rel_path
+                return rel_path
+
+        try:
+            up = subprocess.run(
+                _ssh_base_args(self.ssh_host, self.ssh_port) + [self._win_upload_cmd(sha, expected_len)],
+                input=raw,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=45.0,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise TransportError(f"SSH worker upload to Windows host {self.ssh_host} failed: {exc}") from exc
+        if up.returncode != 0 or SENTINEL_OK not in up.stdout.decode("utf-8", errors="replace").splitlines():
+            err = up.stderr.decode("utf-8", errors="replace").strip()
+            raise TransportError(
+                f"Failed to bootstrap remote Windows worker on {self.ssh_host} (requires python >= 3.9): {err}"
+            )
+        self._bootstrapped_rel_path = rel_path
+        return rel_path
+
     def _remote_exec_script(self, rel_worker: str, action: str) -> str:
+        if self._remote_is_windows:
+            return self._win_exec_cmd(rel_worker, action)
         # User-provided --state-dir is ALWAYS strictly shlex.quoted; only internal $HOME/rel_worker uses "$HOME"/
         parts = ["python3", f'"$HOME"/{shlex.quote(rel_worker)}']
         if self.state_dir:

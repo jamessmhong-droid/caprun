@@ -435,7 +435,9 @@ class TargetHub:
             tr = self.transports.get(alias)
         if not tr:
             return {"ok": False, "error": f"Unknown target: {alias}"}
-        py_cmd = "python3" if tr.is_remote else sys.executable
+        if tr.is_remote:
+            tr._ensure_remote_worker()
+        py_cmd = tr.remote_python if tr.is_remote else sys.executable
         try:
             good = tr.call(
                 "submit",

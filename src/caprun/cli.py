@@ -761,7 +761,9 @@ def cmd_demo(args: argparse.Namespace) -> int:
     _, cfg = load_effective_config(Path.cwd())
     target_alias, target_uri = resolve_target(args.target, cfg)
     tr = TargetTransport(target_uri, state_dir=args.state_dir)
-    py_cmd = "python3" if tr.is_remote else sys.executable
+    if tr.is_remote:
+        tr._ensure_remote_worker()
+    py_cmd = tr.remote_python if tr.is_remote else sys.executable
 
     print(f"[caprun demo] Target: {target_alias} ({target_uri})")
     print("  1. Launching `claude` (128M RAM cap) -> healthy 5s work")
@@ -848,11 +850,11 @@ def cmd_install_app(args: argparse.Namespace) -> int:
         print(f"[caprun] {msg}")
         return 0 if ok else 1
 
-    ok, msg = install_app_launcher(also_desktop=bool(args.desktop))
+    ok, msg = install_app_launcher(also_desktop=bool(args.desktop), pin_dock=bool(args.dock))
     print(f"[caprun] {msg}")
     if ok:
-        if IS_MAC:
-            print("  Tip: Open ~/Applications in Finder and drag `caprun.app` onto your Dock (or launch via Spotlight).")
+        if IS_MAC and not args.dock:
+            print("  Tip: Pass `--dock` to pin automatically, or drag ~/Applications/caprun.app onto your Dock.")
         elif IS_WINDOWS:
             print("  Tip: Search `caprun` in the Start Menu and right-click -> Pin to taskbar.")
         elif IS_LINUX:
@@ -940,6 +942,7 @@ def build_parser() -> argparse.ArgumentParser:
     # install-app
     pia = sub.add_parser("install-app", parents=[common], help="Install native desktop app launcher (macOS Dock / Win Start / Linux)")
     pia.add_argument("--remove", action="store_true", help="Uninstall the desktop app launcher cleanly")
+    pia.add_argument("--dock", action="store_true", help="(macOS) Automatically pin caprun.app to the Dock")
     pia.add_argument("--desktop", action="store_true", help="(Windows) Also place a shortcut on the Desktop")
     pia.set_defaults(func=cmd_install_app)
 

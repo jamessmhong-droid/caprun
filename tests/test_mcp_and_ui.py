@@ -819,6 +819,22 @@ class TestMCPAndUI(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+        # 3. Remote Windows OpenSSH transport command builders (cmd.exe & PowerShell safe)
+        from caprun.transport import TargetTransport
+
+        tr_w = TargetTransport("ssh://winbox.example", state_dir=r"C:\caprun state\s1")
+        tr_w._remote_is_windows = True
+        self.assertEqual(tr_w.remote_python, "python")
+        chk = tr_w._win_check_cmd("abc123", 42)
+        self.assertIn("sys.platform=='win32'", chk)
+        self.assertIn("worker-abc123.py", chk)
+        up = tr_w._win_upload_cmd("abc123", 42)
+        self.assertIn("os.replace", up)
+        ex = tr_w._remote_exec_script(".local/share/caprun/worker-abc123.py", "status")
+        self.assertIn("runpy.run_path", ex)
+        # state_dir with spaces is base64-encoded inside argv so shell never splits it
+        self.assertNotIn("caprun state", ex)
+
 
 if __name__ == "__main__":
     unittest.main()

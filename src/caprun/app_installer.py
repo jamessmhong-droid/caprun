@@ -18,12 +18,14 @@ import http.client
 import json
 import math
 import os
+import plistlib
 import shlex
 import shutil
 import struct
 import subprocess
 import sys
 import time
+import urllib.parse
 import webbrowser
 import zlib
 from pathlib import Path
@@ -494,11 +496,71 @@ def _install_linux_app(desktop_path: Path) -> Tuple[bool, str]:
     return (True, f"Installed Linux desktop launcher at {desktop_path}")
 
 
-def install_app_launcher(*, also_desktop: bool = False) -> Tuple[bool, str]:
+def pin_macos_dock(app_dir: Path) -> Tuple[bool, str]:
+    """Idempotently add app_dir to the macOS Dock and reload Dock via launchd (no killall)."""
+    if not IS_MAC:
+        return (False, "Dock pinning is macOS-only.")
+    resolved = app_dir.resolve()
+    if not resolved.is_dir():
+        return (False, f"{resolved} does not exist.")
+    file_url = "file://" + urllib.parse.quote(str(resolved).rstrip("/") + "/")
+    try:
+        exp = subprocess.run(
+            ["defaults", "export", "com.apple.dock", "-"],
+            capture_output=True,
+            timeout=5.0,
+            check=True,
+        )
+        dock_plist = plistlib.loads(exp.stdout)
+        apps = dock_plist.get("persistent-apps") or []
+        for entry in apps:
+            if not isinstance(entry, dict):
+                continue
+            fdata = (entry.get("tile-data") or {}).get("file-data") or {}
+            cur_url = str(fdata.get("_CFURLString") or "")
+            if cur_url.rstrip("/") == file_url.rstrip("/"):
+                return (True, f"{resolved.name} is already pinned to your Dock.")
+
+        tile_xml = (
+            "<dict>"
+            "<key>tile-data</key><dict>"
+            "<key>file-data</key><dict>"
+            f"<key>_CFURLString</key><string>{file_url}</string>"
+            "<key>_CFURLStringType</key><integer>15</integer>"
+            "</dict></dict>"
+            "<key>tile-type</key><string>file-tile</string>"
+            "</dict>"
+        )
+        subprocess.run(
+            ["defaults", "write", "com.apple.dock", "persistent-apps", "-array-add", tile_xml],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=True,
+        )
+        # Reload Dock officially via launchd (avoids killall)
+        subprocess.run(
+            ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.apple.Dock.agent"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        return (True, f"Pinned {resolved.name} to your macOS Dock.")
+    except Exception as exc:
+        return (False, f"Could not pin to Dock automatically: {exc}")
+
+
+def install_app_launcher(*, also_desktop: bool = False, pin_dock: bool = False) -> Tuple[bool, str]:
     path = default_app_path()
     try:
         if IS_MAC:
-            return _install_macos_app(path)
+            ok, msg = _install_macos_app(path)
+            if ok and pin_dock:
+                dok, dmsg = pin_macos_dock(path)
+                msg = f"{msg} ({dmsg})"
+                return (dok, msg)
+            return (ok, msg)
         if IS_WINDOWS:
             return _install_windows_app(path, also_desktop=also_desktop)
         if IS_LINUX:
