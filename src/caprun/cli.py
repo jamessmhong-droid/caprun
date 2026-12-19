@@ -29,6 +29,7 @@ from .config import (
     ConfigError,
     get_custom_agents,
     get_presets,
+    get_shield_policy,
     load_effective_config,
     resolve_env_passthrough,
     resolve_shared_links,
@@ -66,6 +67,10 @@ CAPRUN_RUN_FLAGS = frozenset(
         "--wait",
         "--clean",
         "--no-snapshot",
+        "--shield",
+        "--no-shield",
+        "--net",
+        "--allow-host",
         "--json",
     }
 )
@@ -419,6 +424,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     wait_s = 0.0 if args.detach else float(args.wait)
     client_job_id = uuid.uuid4().hex[:12]
 
+    shield_pol = get_shield_policy(cfg)
+    if getattr(args, "no_shield", False):
+        shield_enabled: Optional[bool] = False
+    elif getattr(args, "shield", False):
+        shield_enabled = True
+    else:
+        shield_enabled = shield_pol["enabled"]
+    net_policy = getattr(args, "net", None) or shield_pol["net"]
+    allow_hosts = list(shield_pol["allow_hosts"]) + [str(h).strip().lower() for h in (getattr(args, "allow_host", None) or []) if str(h).strip()]
+
     payload: Dict[str, Any] = {
         "job_id": client_job_id,
         "command": command,
@@ -446,6 +461,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         "gpu_indices": [int(x) for x in (args.gpu_index or [])],
         "timeout": timeout,
         "preset": args.preset or "",
+        "shield_enabled": shield_enabled,
+        "net_policy": net_policy or "",
+        "net_allow_hosts": allow_hosts,
+        "extra_deny_paths": list(shield_pol["extra_deny_paths"]),
         "is_local": (target_uri == "local"),
         "clamp_cpu": bool(args.preset and args.cpu is None),
         "clamp_mem": bool(args.preset and args.mem is None),
@@ -669,6 +688,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"  host:        {res.get('hostname')} ({res.get('platform')})")
     print(f"  python:      {res.get('python')}")
     print(f"  launcher:    {res.get('launcher')} [{res.get('enforcement')}]")
+    sh_info = res.get("shield") or {}
+    sh_cfg = res.get("shield_config") or {}
+    if sh_info:
+        print(
+            f"  shield:      {sh_info.get('label')} "
+            f"(vault={'on' if sh_cfg.get('enabled', True) else 'off'}, default_net={sh_cfg.get('net_policy', 'monitor')})"
+        )
     sd = res.get("systemd") or {}
     if res.get("os") == "linux":
         print(f"  systemd:     available={sd.get('available')} controllers={sd.get('controllers')} linger={sd.get('linger')}")
@@ -931,6 +957,137 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_scan(args: argparse.Namespace) -> int:
+    from .scanner import scan_directory
+
+    target_dir = args.path or str(Path.cwd())
+    res = scan_directory(target_dir)
+    if args.json:
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        sys.stderr.write(f"[caprun scan] error: {res.get('error')}\n")
+        return 1
+    counts = res.get("counts") or {}
+    print(
+        f"[caprun scan] {res['path']} — risk={res['risk_level'].upper()} "
+        f"(high={counts.get('high', 0)}, medium={counts.get('medium', 0)}, low={counts.get('low', 0)}, "
+        f"files={res.get('scanned_files', 0)})"
+    )
+    findings = res.get("findings") or []
+    if not findings:
+        print("  ✓ No supply-chain, credential-theft, or hidden prompt-injection patterns detected.")
+        return 0
+    for f in findings[:40]:
+        print(f"  [{f['severity'].upper():6s}] {f['file']}:{f['line']} ({f['rule']}) — {f['detail']}")
+        if f.get("excerpt"):
+            print(f"           > {f['excerpt']}")
+    return 1 if counts.get("high", 0) > 0 else 0
+
+
+def cmd_shield(args: argparse.Namespace) -> int:
+    _, cfg = load_effective_config(Path.cwd())
+    target_alias, target_uri = resolve_target(args.target, cfg)
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    action = args.shield_action or "status"
+
+    if action == "policy":
+        req: Dict[str, Any] = {}
+        if args.net:
+            req["net_policy"] = args.net
+        if args.enable:
+            req["enabled"] = True
+        elif args.disable:
+            req["enabled"] = False
+        if args.allow_host is not None:
+            req["allow_hosts"] = list(args.allow_host)
+        res = tr.call("set_shield_config", req, timeout=15.0)
+        if args.json:
+            _print_json(res)
+        elif res.get("ok"):
+            c = res.get("config") or {}
+            print(
+                f"[caprun shield] target={target_alias} updated: "
+                f"vault={'on' if c.get('enabled') else 'off'}, net={c.get('net_policy')}, "
+                f"allow_hosts={c.get('allow_hosts')}"
+            )
+        else:
+            sys.stderr.write(f"[caprun shield] error: {res.get('error')}\n")
+        return 0 if res.get("ok") else 1
+
+    if action == "clear":
+        res = tr.call("clear_security_events", {}, timeout=15.0)
+        if args.json:
+            _print_json(res)
+        else:
+            print(f"[caprun shield] cleared {res.get('removed', 0)} security event(s) on {target_alias}")
+        return 0 if res.get("ok") else 1
+
+    if action == "demo":
+        from .ui_server import DEMO_SHIELD_CODE
+
+        if tr.is_remote:
+            tr._ensure_remote_worker()
+        py_cmd = tr.remote_python if tr.is_remote else sys.executable
+        print(f"[caprun shield demo] Running 3 simulated exfiltration attacks inside Shield on {target_alias}...")
+        sub = tr.call(
+            "submit",
+            {
+                "job_id": uuid.uuid4().hex[:12],
+                "command": [py_cmd, "-c", DEMO_SHIELD_CODE],
+                "cwd": "",
+                "project_name": "caprun-shield-demo",
+                "use_slot": False,
+                "cpu": 1,
+                "mem": "128M",
+                "timeout": "20s",
+                "preset": "shield-demo",
+                "shield_enabled": True,
+                "net_policy": "allowlist",
+                "is_local": (target_uri == "local"),
+                "wait_s": 12.0,
+                "agent_name": "rogue-pkg",
+                "agent_id": "rogue-pkg-demo",
+                "owner_key": "cli:shield-demo",
+            },
+            timeout=25.0,
+        )
+        if args.json:
+            _print_json(sub)
+        else:
+            _print_job_summary(sub, target_alias)
+        return 0 if sub.get("ok") else 1
+
+    # status / events
+    res = tr.call("security_events", {"limit": int(args.limit)}, timeout=15.0)
+    if args.json:
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        sys.stderr.write(f"[caprun shield] error: {res.get('error')}\n")
+        return 1
+    enf = res.get("enforcement") or {}
+    sc = res.get("config") or {}
+    print(f"caprun shield — target={target_alias} [{enf.get('label', '?')}]")
+    print(
+        f"  default_vault={'on' if sc.get('enabled', True) else 'off'}  "
+        f"default_net={sc.get('net_policy', 'monitor')}  allow_hosts={sc.get('allow_hosts') or []}"
+    )
+    evs = res.get("events") or []
+    if not evs:
+        print("  (no blocked or detected security events yet)")
+        return 0
+    print(f"\nSECURITY AUDIT LOG ({len(evs)}):")
+    for e in evs[:20]:
+        ts_s = time.strftime("%H:%M:%S", time.localtime(float(e.get("ts") or 0)))
+        who = f"{e.get('agent_name') or '?'} / {e.get('process_name') or 'proc'}" + (
+            f" (PID {e['pid']})" if e.get("pid") else ""
+        )
+        print(f"  [{ts_s}] {str(e.get('action', '')).upper():8s} {who} -> {e.get('target')}")
+        print(f"             {e.get('detail')}")
+    return 0
+
+
 def cmd_hook(args: argparse.Namespace) -> int:
     from .hooks import AGENTS_SNIPPET, HOOK_SCRIPT
 
@@ -1011,6 +1168,15 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--detach", action="store_true", help="Return immediately (exit 0) with job_id")
     pr.add_argument("--clean", action="store_true", help="Run git clean -ffdx in slot (clears warm caches)")
     pr.add_argument("--no-snapshot", action="store_true", help="Run in-place without git snapshot/slot")
+    pr.add_argument("--shield", action="store_true", help="Force-enable Credential Vault Shield (default ON)")
+    pr.add_argument("--no-shield", action="store_true", help="Disable Credential Vault Shield for this job")
+    pr.add_argument(
+        "--net",
+        choices=["monitor", "allowlist", "off", "open"],
+        default=None,
+        help="Outbound network policy: monitor (default DLP+exfil block), allowlist (strict), off (air-gap), open",
+    )
+    pr.add_argument("--allow-host", action="append", default=None, help="Extra allowed host for --net allowlist")
     pr.add_argument("--json", action="store_true", help="Output structured JSON")
     pr.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (put after --)")
     pr.set_defaults(func=cmd_run)
@@ -1103,6 +1269,24 @@ def build_parser() -> argparse.ArgumentParser:
     pi = sub.add_parser("init", parents=[common], help="Create starter caprun.toml in current directory")
     pi.add_argument("--force", action="store_true")
     pi.set_defaults(func=cmd_init)
+
+    # scan (pre-flight repo supply-chain & prompt-injection scanner)
+    psc = sub.add_parser("scan", parents=[common], help="Scan a folder/repo for secret theft, install hooks, & prompt injection")
+    psc.add_argument("path", nargs="?", default=None, help="Directory to scan (default: current directory)")
+    psc.add_argument("--json", action="store_true")
+    psc.set_defaults(func=cmd_scan)
+
+    # shield (security shield policy, forensic audit log, and 5s demo)
+    psh = sub.add_parser("shield", parents=[common], help="Inspect or configure Security Shield & exfiltration audit log")
+    psh.add_argument("shield_action", nargs="?", choices=["status", "events", "policy", "demo", "clear"], default="status")
+    psh.add_argument("-t", "--target", default=None)
+    psh.add_argument("--net", choices=["monitor", "allowlist", "off", "open"], default=None)
+    psh.add_argument("--enable", action="store_true")
+    psh.add_argument("--disable", action="store_true")
+    psh.add_argument("--allow-host", action="append", default=None)
+    psh.add_argument("--limit", type=int, default=30)
+    psh.add_argument("--json", action="store_true")
+    psh.set_defaults(func=cmd_shield)
 
     # hook
     ph = sub.add_parser("hook", parents=[common], help="Print PreToolUse hook script or AGENTS.md/CLAUDE.md snippet")

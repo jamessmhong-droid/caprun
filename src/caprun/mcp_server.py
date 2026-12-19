@@ -21,6 +21,7 @@ from .cli import find_indexed_job_target, record_job_target
 from .config import (
     ConfigError,
     get_presets,
+    get_shield_policy,
     load_effective_config,
     resolve_env_passthrough,
     resolve_shared_links,
@@ -82,6 +83,11 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 },
                 "no_snapshot": {"type": "boolean", "description": "Run in-place without warm slot snapshot"},
                 "clean": {"type": "boolean", "description": "Clear warm slot ignored caches before running"},
+                "net": {
+                    "type": "string",
+                    "enum": ["monitor", "allowlist", "off"],
+                    "description": "Optional outbound network policy (monitor, strict allowlist, or offline air-gap)",
+                },
             },
             "required": ["command", "cwd"],
         },
@@ -378,6 +384,14 @@ def handle_tool_call(
         arg_gpu = arguments.get("gpu")
         arg_gmem = arguments.get("gpu_mem")
         arg_to = arguments.get("timeout")
+        shield_pol = get_shield_policy(cfg)
+        req_net = str(arguments.get("net") or "").strip().lower()
+        if req_net not in ("monitor", "allowlist", "off"):
+            req_net = ""
+        # Agents via MCP may only keep or tighten user policy (never disable Shield or widen allowlist -> open!)
+        eff_net = req_net or shield_pol["net"] or ""
+        if shield_pol["net"] == "off" or (shield_pol["net"] == "allowlist" and eff_net == "monitor"):
+            eff_net = shield_pol["net"]
         payload = {
             "job_id": client_job_id,
             "command": cmd_val,
@@ -404,6 +418,10 @@ def handle_tool_call(
             "gpu_mem": arg_gmem if arg_gmem is not None else preset_cfg.get("gpu_mem", 0),
             "timeout": arg_to if arg_to is not None else preset_cfg.get("timeout", "1h"),
             "preset": preset_name,
+            "shield_enabled": shield_pol["enabled"],
+            "net_policy": eff_net,
+            "net_allow_hosts": list(shield_pol["allow_hosts"]),
+            "extra_deny_paths": list(shield_pol["extra_deny_paths"]),
             "is_local": (target_uri == "local"),
             "clamp_cpu": bool(preset_name and arg_cpu is None),
             "clamp_mem": bool(preset_name and arg_mem is None),

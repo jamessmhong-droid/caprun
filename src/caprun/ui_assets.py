@@ -880,6 +880,81 @@ UI_HTML = r"""<!DOCTYPE html>
     font-weight: 600;
     min-width: 78px;
   }
+  /* Security Shield & Pre-Flight Repo Scanner */
+  .shield-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+    padding-bottom: 9px;
+    border-bottom: 1px solid rgba(36, 50, 74, 0.7);
+  }
+  .sec-item {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--ok);
+    border-radius: 9px;
+    padding: 9px 12px;
+    margin-bottom: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12.5px;
+  }
+  .sec-item:last-child { margin-bottom: 0; }
+  .sec-item.blocked { border-left-color: #22c55e; }
+  .sec-item.alert { border-left-color: #ef4444; background: rgba(239, 68, 68, 0.08); border-color: rgba(239, 68, 68, 0.35); }
+  .sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .sec-who { font-weight: 700; color: var(--text); }
+  .sec-target {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: #fca5a5;
+    background: #070b12;
+    border: 1px solid rgba(239, 68, 68, 0.25);
+    border-radius: 6px;
+    padding: 3px 7px;
+    word-break: break-all;
+  }
+  .sec-cmd {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .scan-box {
+    background: #0b1120;
+    border: 1px solid var(--border-hi);
+    border-radius: 10px;
+    padding: 11px 13px;
+    margin-bottom: 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .scan-finding {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .scan-finding.high { border-left: 3px solid var(--err); }
+  .scan-finding.medium { border-left: 3px solid var(--warn); }
+  .scan-finding.low { border-left: 3px solid var(--accent); }
 </style>
 </head>
 <body>
@@ -950,6 +1025,21 @@ UI_HTML = r"""<!DOCTYPE html>
           <span id="setupHintText"></span>
           <button id="copySetupBtn" class="btn btn-ghost" type="button"></button>
         </div>
+      </section>
+
+      <section class="card" id="shieldSection">
+        <div class="section-head">
+          <div class="section-title">
+            <span id="shieldTitle">Data &amp; API Exfiltration Shield</span>
+            <span id="shieldBlockedBadge" class="pill pill-cap">0</span>
+            <span id="shieldAlertBadge" class="pill pill-err hidden">0</span>
+          </div>
+          <span id="shieldSub" class="section-sub">Credential Vault · Secret DLP · Live Watchdog</span>
+        </div>
+        <div id="shieldToolbar" class="shield-toolbar"></div>
+        <div id="repoScanPanel" class="hidden"></div>
+        <div id="shieldLiveAlerts"></div>
+        <div id="shieldFeed"></div>
       </section>
 
       <section class="card">
@@ -1127,6 +1217,22 @@ UI_HTML = r"""<!DOCTYPE html>
       presetGpu: "gpu (8 cores / 32G RAM / 1 GPU)",
       presetCustom: "Custom CPU / RAM",
       gcDone: (t, n) => n > 0 ? (t + ": cleaned " + n + " job record(s) older than 7d.") : (t + ": no finished job records older than 7d."),
+      shieldTitle: "Data & API Exfiltration Shield",
+      shieldSub: "Blocks ~/.ssh · ~/.aws · API key leaks & traces who tried",
+      shieldDemoBtn: "🛡️ Try Shield Demo",
+      shieldScanBtn: "🔍 Scan Repo",
+      shieldClearBtn: "Clear log",
+      shieldNetMonitor: "Net: Monitor (Default · DLP + Exfil Block)",
+      shieldNetAllowlist: "Net: Strict Allowlist (Trusted Hosts Only)",
+      shieldNetOff: "Net: Air-Gap (Offline Only)",
+      shieldEmpty: "No blocked theft or exfiltration attempts recorded. Click '🛡️ Try Shield Demo' to test live blocking & attribution.",
+      shieldBlockedTag: "🛡️ BLOCKED",
+      shieldAlertTag: "🚨 ATTEMPT DETECTED",
+      shieldDemoToast: (t) => "Shield Demo started on " + t + ": simulating ~/.ssh read, evil-exfil.invalid POST, API key DLP leak, and raw TCP bypass!",
+      scanRunBtn: "Run Scan",
+      scanPickBtn: "+ Pick Folder",
+      scanClean: "✓ Clean — no install hooks, secret theft, or hidden prompt-injection patterns found.",
+      builderNetLbl: "Network Shield",
       recentTitle: "Recent Protected Runs",
       recentSub: "Click any card to view output logs",
       recentEmpty: "No completed protected jobs yet.",
@@ -1286,6 +1392,22 @@ UI_HTML = r"""<!DOCTYPE html>
       presetGpu: "GPU 작업 (8코어 / RAM 32G / GPU 1)",
       presetCustom: "직접 CPU / RAM 지정",
       gcDone: (t, n) => n > 0 ? (t + ": 7일 지난 완료 작업 기록 " + n + "건을 정리했습니다.") : (t + ": 정리할 7일 이상 지난 완료 기록이 없습니다."),
+      shieldTitle: "데이터·API 탈취 방어 & 추적 (Shield)",
+      shieldSub: "~/.ssh·~/.aws·키 유출 차단 및 시도 주체 실시간 기록 (정상 클라우드 AI API 허용)",
+      shieldDemoBtn: "🛡️ 5초 보안 방어 체험",
+      shieldScanBtn: "🔍 오픈소스 사전 스캔",
+      shieldClearBtn: "로그 비우기",
+      shieldNetMonitor: "네트워크: 기본 감시 (키 유출·악성 도메인 차단)",
+      shieldNetAllowlist: "네트워크: 엄격 화이트리스트 (허용 도메인만)",
+      shieldNetOff: "네트워크: 완전 오프라인 (에어갭)",
+      shieldEmpty: "감지되거나 차단된 데이터·API 탈취 시도가 없습니다. 위 '🛡️ 5초 보안 방어 체험'으로 실제 차단과 주체 추적을 확인해 보세요.",
+      shieldBlockedTag: "🛡️ 차단됨",
+      shieldAlertTag: "🚨 시도 감지",
+      shieldDemoToast: (t) => t + "에서 보안 방어 체험 시작: ~/.ssh 읽기, 악성 호스트 전송, 허용 도메인 API 키 유출(DLP), raw TCP 우회 4단계를 실제 차단합니다!",
+      scanRunBtn: "스캔 시작",
+      scanPickBtn: "+ 폴더 선택",
+      scanClean: "✓ 안전 — 자동 실행 훅, 키 탈취 코드, 숨김 유니코드 프롬프트 인젝션이 발견되지 않았습니다.",
+      builderNetLbl: "네트워크 방패",
       recentTitle: "최근 완료 · 차단 기록",
       recentSub: "카드를 클릭하면 출력 로그가 열립니다",
       recentEmpty: "아직 완료된 보호 작업이 없습니다.",
@@ -1496,6 +1618,9 @@ UI_HTML = r"""<!DOCTYPE html>
     const cmd = String(job.command_display || "");
     const low = cmd.toLowerCase();
     const isKo = lang === "ko";
+    if (job.preset === "shield-demo") {
+      return isKo ? "🛡️ 보안 방어 체험 (키·파일·우회 소켓 차단 테스트)" : "🛡️ Security Shield Demo (credential & exfil containment)";
+    }
     if (job.preset === "demo") {
       const capS = fmtBytes(job.req_mem_bytes);
       if (low.includes("150")) return isKo ? "🛡️ 데모: 메모리 폭주 테스트 (" + capS + " 제한 → 150M 시도)" : "🛡️ Demo: Runaway memory test (150M in " + capS + " cap)";
@@ -1548,6 +1673,11 @@ UI_HTML = r"""<!DOCTYPE html>
   let isPointerDown = false;
   let pendingRenderWhileDown = false;
   let agentToolbarEls = null;
+  let shieldToolbarEls = null;
+  let scanPanelOpen = false;
+  let scanPath = "";
+  let scanResult = null;
+  let scanLoading = false;
   const agentIdleSince = new Map();
 
   document.addEventListener("pointerdown", () => { isPointerDown = true; }, true);
@@ -1585,7 +1715,7 @@ UI_HTML = r"""<!DOCTYPE html>
     favFolders[target] = list.filter(x => x !== fp);
     saveFavFolders();
   }
-  let builderState = { target: "local", preset: "test", cpu: "4", mem: "8G", cmd: "pytest -q" };
+  let builderState = { target: "local", preset: "test", net: "monitor", cpu: "4", mem: "8G", cmd: "pytest -q" };
   let notifyEnabled = (() => {
     try { return localStorage.getItem("caprun_notify") === "1"; } catch (_) { return false; }
   })();
@@ -1785,6 +1915,8 @@ UI_HTML = r"""<!DOCTYPE html>
     document.getElementById("detectedSub").textContent = t("detectedSub");
     document.getElementById("setupHintText").textContent = t("setupHint");
     document.getElementById("copySetupBtn").textContent = t("copySetup");
+    document.getElementById("shieldTitle").textContent = t("shieldTitle");
+    document.getElementById("shieldSub").textContent = t("shieldSub");
     document.getElementById("recentTitle").textContent = t("recentTitle");
     document.getElementById("recentSub").textContent = t("recentSub");
     document.getElementById("machinesTitle").textContent = t("machinesTitle");
@@ -2181,6 +2313,9 @@ UI_HTML = r"""<!DOCTYPE html>
     } else if (builderState.preset) {
       parts.push("--preset", builderState.preset);
     }
+    if (builderState.net && builderState.net !== "monitor") {
+      parts.push("--net", builderState.net);
+    }
     parts.push("--", (builderState.cmd || "pytest -q").trim() || "pytest -q");
     return parts.join(" ");
   }
@@ -2467,6 +2602,20 @@ UI_HTML = r"""<!DOCTYPE html>
       rCust.classList.toggle("hidden", builderState.preset !== "custom");
       refreshPreview();
     });
+
+    const rNet = el("div", "form-row");
+    rNet.appendChild(el("span", "field-label", t("builderNetLbl")));
+    const nSel = document.createElement("select");
+    nSel.className = "select-input";
+    for (const [nv, nl] of [["monitor", t("shieldNetMonitor")], ["allowlist", t("shieldNetAllowlist")], ["off", t("shieldNetOff")]]) {
+      const opt = document.createElement("option");
+      opt.value = nv; opt.textContent = nl;
+      if (nv === builderState.net) opt.selected = true;
+      nSel.appendChild(opt);
+    }
+    nSel.addEventListener("change", () => { builderState.net = nSel.value; refreshPreview(); });
+    rNet.appendChild(nSel);
+    bCard.appendChild(rNet);
 
     const rCmd = el("div", "form-row");
     rCmd.appendChild(el("span", "field-label", t("builderCmdLbl")));
@@ -3051,6 +3200,317 @@ UI_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  function activeShieldTarget(targetMap) {
+    const names = Object.keys(targetMap || {});
+    if (selectedTargetFilter !== "ALL" && names.includes(selectedTargetFilter)) return selectedTargetFilter;
+    return names.includes("local") ? "local" : (names[0] || "local");
+  }
+
+  function ensureShieldToolbar() {
+    if (shieldToolbarEls) return shieldToolbarEls;
+    const bar = document.getElementById("shieldToolbar");
+    const left = el("div", "toolbar-group");
+    const right = el("div", "toolbar-group");
+
+    const enfPill = el("span", "pill pill-cap", "");
+    left.appendChild(enfPill);
+
+    const netSel = document.createElement("select");
+    netSel.className = "sort-select";
+    const netOpts = {};
+    for (const v of ["monitor", "allowlist", "off"]) {
+      const o = document.createElement("option");
+      o.value = v;
+      netSel.appendChild(o);
+      netOpts[v] = o;
+    }
+    netSel.addEventListener("change", async () => {
+      if (READ_ONLY || !SESSION_TOKEN) return;
+      const tgt = activeShieldTarget((latestPayload && latestPayload.targets) || {});
+      netSel.disabled = true;
+      try {
+        const res = await postAction("/api/action/shield_policy", { target: tgt, net_policy: netSel.value });
+        if (!res.ok) showToast(res.error || "Policy update failed", true);
+        else showToast(tgt + " Shield -> " + netSel.value, false);
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        netSel.disabled = false;
+      }
+    });
+    left.appendChild(netSel);
+
+    const sDemoB = el("button", "btn btn-xs btn-ok", "");
+    sDemoB.type = "button";
+    sDemoB.addEventListener("click", async () => {
+      if (READ_ONLY || !SESSION_TOKEN) return;
+      const tgt = activeShieldTarget((latestPayload && latestPayload.targets) || {});
+      sDemoB.disabled = true;
+      try {
+        const res = await postAction("/api/action/shield_demo", { target: tgt });
+        if (!res.ok) showToast(res.error || "Shield demo failed", true);
+        else showToast(t("shieldDemoToast")(tgt), false);
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        setTimeout(() => { sDemoB.disabled = false; }, 1600);
+      }
+    });
+
+    const scanB = el("button", "btn btn-xs btn-ghost", "");
+    scanB.type = "button";
+    scanB.addEventListener("click", () => {
+      scanPanelOpen = !scanPanelOpen;
+      renderRepoScanPanel();
+    });
+
+    const clrB = el("button", "btn btn-xs btn-ghost", "");
+    clrB.type = "button";
+    clrB.addEventListener("click", async () => {
+      if (READ_ONLY || !SESSION_TOKEN) return;
+      const tgt = activeShieldTarget((latestPayload && latestPayload.targets) || {});
+      clrB.disabled = true;
+      try {
+        const res = await postAction("/api/action/shield_clear", { target: tgt });
+        if (!res.ok) showToast(res.error || "Clear failed", true);
+        else showToast((lang === "ko" ? "보안 로그 정리됨: " : "Cleared security log on ") + tgt, false);
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        clrB.disabled = false;
+      }
+    });
+
+    right.appendChild(sDemoB);
+    right.appendChild(scanB);
+    right.appendChild(clrB);
+    bar.replaceChildren(left, right);
+    shieldToolbarEls = { bar, enfPill, netSel, netOpts, sDemoB, scanB, clrB };
+    return shieldToolbarEls;
+  }
+
+  async function runRepoScan(folderPath) {
+    const clean = String(folderPath || "").trim();
+    if (!clean || READ_ONLY || !SESSION_TOKEN) return;
+    scanPath = clean;
+    scanLoading = true;
+    renderRepoScanPanel();
+    try {
+      scanResult = await postAction("/api/action/scan_repo", { path: clean });
+    } catch (e) {
+      scanResult = { ok: false, error: String(e) };
+    } finally {
+      scanLoading = false;
+      renderRepoScanPanel();
+    }
+  }
+
+  function renderRepoScanPanel() {
+    const panel = document.getElementById("repoScanPanel");
+    if (!scanPanelOpen || READ_ONLY || !SESSION_TOKEN) {
+      panel.classList.add("hidden");
+      panel.replaceChildren();
+      return;
+    }
+    panel.classList.remove("hidden");
+    panel.replaceChildren();
+    const box = el("div", "scan-box");
+    const row = el("div", "form-row");
+    const pIn = document.createElement("input");
+    pIn.type = "text";
+    pIn.className = "text-input";
+    pIn.value = scanPath;
+    pIn.placeholder = lang === "ko" ? "검사할 로컬 프로젝트/오픈소스 폴더 경로" : "/path/to/untrusted-github-repo";
+    pIn.addEventListener("input", () => { scanPath = pIn.value; });
+    row.appendChild(pIn);
+
+    const pickB = el("button", "btn btn-xs btn-ok", t("scanPickBtn"));
+    pickB.type = "button";
+    pickB.addEventListener("click", async () => {
+      pickB.disabled = true;
+      try {
+        const res = await postAction("/api/action/pick_folder", { initial_dir: pIn.value.trim() });
+        if (res.ok && !res.cancelled && res.path) {
+          scanPath = res.path;
+          await runRepoScan(res.path);
+        }
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        pickB.disabled = false;
+      }
+    });
+    row.appendChild(pickB);
+
+    const goB = el("button", "btn btn-xs btn-primary", t("scanRunBtn"));
+    goB.type = "button";
+    goB.disabled = scanLoading;
+    goB.addEventListener("click", () => runRepoScan(pIn.value));
+    row.appendChild(goB);
+
+    const clB = el("button", "btn btn-xs btn-ghost", t("closeBtn"));
+    clB.type = "button";
+    clB.addEventListener("click", () => { scanPanelOpen = false; renderRepoScanPanel(); });
+    row.appendChild(clB);
+    box.appendChild(row);
+
+    // Quick chips from currently active local agent project folders
+    const locAgents = (latestPayload && latestPayload.targets && latestPayload.targets.local && latestPayload.targets.local.detected_agents) || [];
+    const quickDirs = [];
+    for (const a of locAgents) {
+      const fp = String(a.cwd_path || "").trim();
+      if (fp && !quickDirs.includes(fp)) quickDirs.push(fp);
+      if (quickDirs.length >= 6) break;
+    }
+    if (quickDirs.length) {
+      const qRow = el("div", "toolbar-group");
+      for (const qd of quickDirs) {
+        const shortN = qd.split(/[\\/]/).filter(Boolean).pop() || qd;
+        const qb = el("button", "chip chip-sm", "📁 " + shortN);
+        qb.type = "button";
+        qb.title = qd;
+        qb.addEventListener("click", () => runRepoScan(qd));
+        qRow.appendChild(qb);
+      }
+      box.appendChild(qRow);
+    }
+
+    if (scanLoading) {
+      box.appendChild(el("div", "section-sub", t("loadingLogs")));
+    } else if (scanResult) {
+      if (!scanResult.ok) {
+        box.appendChild(el("div", "err-box", scanResult.error || "Scan failed"));
+      } else {
+        const c = scanResult.counts || {};
+        const sumTxt = scanResult.path + " (" + scanResult.scanned_files + " files) — HIGH " + (c.high || 0) + " · MED " + (c.medium || 0) + " · LOW " + (c.low || 0);
+        box.appendChild(el("div", "section-sub", sumTxt));
+        const flist = scanResult.findings || [];
+        if (!flist.length) {
+          box.appendChild(el("div", "shield-box", t("scanClean")));
+        } else {
+          for (const f of flist.slice(0, 15)) {
+            const card = el("div", "scan-finding " + (f.severity || "low"));
+            card.appendChild(el("strong", "", "[" + String(f.severity || "").toUpperCase() + "] " + f.file + ":" + f.line + " · " + f.rule));
+            card.appendChild(el("div", "", f.detail));
+            if (f.excerpt) card.appendChild(el("div", "sec-cmd", f.excerpt));
+            box.appendChild(card);
+          }
+        }
+      }
+    }
+    panel.appendChild(box);
+  }
+
+  function renderSecurityShield(targetMap) {
+    const tb = ensureShieldToolbar();
+    const tgt = activeShieldTarget(targetMap);
+    const activeSec = (targetMap[tgt] && targetMap[tgt].security) || {};
+    const enf = activeSec.enforcement || {};
+    const isHard = enf.level === "hard";
+    tb.enfPill.className = "pill " + (isHard ? "pill-cap" : "pill-muted");
+    tb.enfPill.textContent = (isHard ? "🔒 " : "⚡ ") + tgt + ": " + (enf.label || "proxy+watchdog");
+
+    tb.netOpts.monitor.textContent = t("shieldNetMonitor");
+    tb.netOpts.allowlist.textContent = t("shieldNetAllowlist");
+    tb.netOpts.off.textContent = t("shieldNetOff");
+    const curPol = activeSec.default_net_policy || "monitor";
+    if (document.activeElement !== tb.netSel && ["monitor", "allowlist", "off"].includes(curPol)) {
+      tb.netSel.value = curPol;
+    }
+    tb.sDemoB.textContent = t("shieldDemoBtn");
+    tb.scanB.textContent = t("shieldScanBtn");
+    tb.clrB.textContent = t("shieldClearBtn");
+
+    const hideMut = READ_ONLY || !SESSION_TOKEN;
+    tb.netSel.classList.toggle("hidden", hideMut);
+    tb.sDemoB.classList.toggle("hidden", hideMut);
+    tb.scanB.classList.toggle("hidden", hideMut);
+    tb.clrB.classList.toggle("hidden", hideMut);
+
+    const allLive = [];
+    const allEvs = [];
+    let totalBlocked = 0;
+    let totalAlerts = 0;
+    for (const [alias, snap] of Object.entries(targetMap)) {
+      if (selectedTargetFilter !== "ALL" && selectedTargetFilter !== alias) continue;
+      const sec = snap.security || {};
+      totalBlocked += Number(sec.blocked_count || 0);
+      totalAlerts += Number(sec.alert_count || 0);
+      for (const a of (sec.live_alerts || [])) allLive.push({ target: alias, item: a });
+      for (const e of (sec.events || [])) allEvs.push({ target: alias, item: e });
+    }
+
+    document.getElementById("shieldBlockedBadge").textContent = "🛡️ " + totalBlocked;
+    const alBadge = document.getElementById("shieldAlertBadge");
+    if (allLive.length > 0 || totalAlerts > 0) {
+      alBadge.classList.remove("hidden");
+      alBadge.textContent = "🚨 " + (allLive.length || totalAlerts);
+    } else {
+      alBadge.classList.add("hidden");
+    }
+
+    const liveBox = document.getElementById("shieldLiveAlerts");
+    liveBox.replaceChildren();
+    for (const entry of allLive.slice(0, 6)) {
+      const a = entry.item;
+      const card = el("div", "sec-item alert");
+      const head = el("div", "sec-head");
+      head.appendChild(el("span", "sec-who", t("shieldAlertTag") + " · " + (a.agent_display || a.agent_name) + " → " + (a.process_name || "child") + " (PID " + a.pid + ")"));
+      const rGrp = el("div", "job-head-right");
+      rGrp.appendChild(el("span", "pill pill-muted", entry.target));
+      if (!hideMut && a.parent_pid && a.pid) {
+        const stopB = el("button", "btn btn-xs btn-danger", t("stopChildBtn"));
+        stopB.type = "button";
+        stopB.addEventListener("click", () => controlAgent(entry.target, {
+          pid: a.parent_pid,
+          proc_start_time: a.parent_start_time || "",
+          active_child_pid: a.pid,
+          display_name: a.agent_display || a.agent_name,
+          agent_name: a.agent_name
+        }, "stop_child", stopB));
+        rGrp.appendChild(stopB);
+      }
+      head.appendChild(rGrp);
+      card.appendChild(head);
+      card.appendChild(el("div", "sec-target", a.target + " — " + a.detail));
+      if (a.cmdline) card.appendChild(el("div", "sec-cmd", a.cmdline));
+      liveBox.appendChild(card);
+    }
+
+    allEvs.sort((a, b) => (b.item.ts || 0) - (a.item.ts || 0));
+    const feedBox = document.getElementById("shieldFeed");
+    feedBox.replaceChildren();
+    if (!allEvs.length && !allLive.length) {
+      feedBox.appendChild(el("div", "empty", t("shieldEmpty")));
+      return;
+    }
+    const srcLabelMap = {
+      egress_proxy: "Egress Proxy/DLP",
+      kernel_shield: "Kernel Shield",
+      claude_hook: "PreToolUse Hook",
+      live_watchdog: "Live Watchdog"
+    };
+    for (const entry of allEvs.slice(0, 12)) {
+      const e = entry.item;
+      const isBlocked = e.action === "blocked";
+      const card = el("div", "sec-item " + (isBlocked ? "blocked" : "alert"));
+      const head = el("div", "sec-head");
+      const whoBits = [e.agent_name || "agent"];
+      if (e.process_name) whoBits.push(e.process_name);
+      if (e.pid) whoBits.push("PID " + e.pid);
+      if (e.job_id) whoBits.push("job " + String(e.job_id).slice(0, 8));
+      head.appendChild(el("span", "sec-who", whoBits.join(" · ")));
+      const pills = el("div", "job-head-right");
+      pills.appendChild(el("span", "pill " + (isBlocked ? "pill-cap" : "pill-err"), isBlocked ? t("shieldBlockedTag") : t("shieldAlertTag")));
+      pills.appendChild(el("span", "pill pill-muted", (srcLabelMap[e.source] || e.source) + " · " + entry.target + " · " + fmtTime(e.ts)));
+      head.appendChild(pills);
+      card.appendChild(head);
+      card.appendChild(el("div", "sec-target", (e.target || "-") + " — " + (e.detail || e.category || "")));
+      if (e.cmdline) card.appendChild(el("div", "sec-cmd", e.cmdline));
+      feedBox.appendChild(card);
+    }
+  }
+
   function renderLocalLlms(llmEntries) {
     const box = document.getElementById("llmContainer");
     box.replaceChildren();
@@ -3495,6 +3955,9 @@ UI_HTML = r"""<!DOCTYPE html>
 
     // 2. Detected live AI agents
     renderDetectedAgents(detectedEntries, nowTs);
+
+    // 2b. Data & API Exfiltration Shield + Audit Feed
+    renderSecurityShield(targetMap);
 
     // 3. Recent protected jobs
     recentJobs.sort((a, b) => (b.job.finished_at || 0) - (a.job.finished_at || 0));

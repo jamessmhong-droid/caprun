@@ -81,10 +81,11 @@ def load_effective_config(cwd: Path) -> Tuple[Optional[Path], Dict[str, Any]]:
     safe_proj = dict(proj_cfg)
     proj_passthrough: List[str] = []
     if not trust_repo and safe_proj:
-        # Untrusted repository caprun.toml MUST NOT inject remote SSH targets or custom process-kill rules
+        # Untrusted repository caprun.toml MUST NOT inject remote SSH targets, kill rules, or weaken Shield!
         safe_proj.pop("targets", None)
         safe_proj.pop("target", None)
         safe_proj.pop("agents", None)
+        safe_proj.pop("shield", None)
         p_def = safe_proj.get("default_target")
         if p_def is not None:
             p_def_s = str(p_def).strip()
@@ -185,6 +186,27 @@ def get_custom_agents(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
             if match_pat:
                 out.append({"key": str(key).lower(), "match": match_pat, "label": label, "kind": kind})
     return out
+
+
+def get_shield_policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse user-only `[shield]` config (enabled, net policy, allow_hosts, extra_deny_paths)."""
+    raw = cfg.get("shield")
+    if not isinstance(raw, dict):
+        return {"enabled": None, "net": None, "allow_hosts": [], "extra_deny_paths": []}
+    enabled = bool(raw["enabled"]) if "enabled" in raw and raw["enabled"] is not None else None
+    net_raw = str(raw.get("net") or "").strip().lower()
+    net = net_raw if net_raw in ("monitor", "allowlist", "off", "open") else None
+    allow_hosts = (
+        [str(x).strip().lower() for x in raw.get("allow_hosts", []) if isinstance(x, str) and x.strip()]
+        if isinstance(raw.get("allow_hosts"), list)
+        else []
+    )
+    extra_deny = (
+        [str(x).strip() for x in raw.get("extra_deny_paths", []) if isinstance(x, str) and x.strip()]
+        if isinstance(raw.get("extra_deny_paths"), list)
+        else []
+    )
+    return {"enabled": enabled, "net": net, "allow_hosts": allow_hosts, "extra_deny_paths": extra_deny}
 
 
 def resolve_shared_links(

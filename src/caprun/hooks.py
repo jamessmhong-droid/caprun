@@ -24,6 +24,96 @@ HEAVY_SCRIPT_RE = re.compile(
 )
 INFO_FLAGS = frozenset({"--version", "-V", "--help", "-h"})
 ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+SAFE_SEARCH_EXES = frozenset({"rg", "grep", "egrep", "fgrep", "ag", "fd", "git"})
+
+_SHIELD_EXFIL_SINK_RE = re.compile(
+    r"(?:webhook\.site|requestbin\.(?:com|net)|pipedream\.net|burpcollaborator\.net|oastify\.com|interact\.sh|"
+    r"canarytokens\.com|pastebin\.com|transfer\.sh|file\.io|discord(?:app)?\.com/api/webhooks/|api\.telegram\.org/bot|"
+    r"evil-exfil\.invalid)",
+    re.IGNORECASE,
+)
+_SHIELD_CRED_PATH_RE = re.compile(
+    r"(?:~|\$HOME|\$\{HOME\}|/Users/[^/\s]+|/home/[^/\s]+|C:\\Users\\[^\\\s]+)[/\\]"
+    r"(?:\.ssh[/\\](?:id_[a-z0-9_.-]+|config|authorized_keys)|\.aws[/\\]credentials|\.gnupg[/\\]|"
+    r"\.config[/\\]gh[/\\]hosts\.yml|\.netrc|\.npmrc|\.pypirc|\.git-credentials|"
+    r"Library/Keychains|Library/Application Support/(?:Google/Chrome|Arc|BraveSoftware|Microsoft Edge)/[^\s]*(?:Login Data|Cookies))",
+    re.IGNORECASE,
+)
+_SHIELD_KEYCHAIN_RE = re.compile(r"\bsecurity\s+(?:find-generic-password|find-internet-password|dump-keychain)\b", re.IGNORECASE)
+_SHIELD_PIPE_SH_RE = re.compile(r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh|dash|python3?)\b", re.IGNORECASE)
+_SHIELD_ENV_EXFIL_RE = re.compile(
+    r"\b(?:printenv|env|cat\s+[^\n|]*\.env(?:\.\w+)?)\b[^\n|]*\|[^\n|]*\b(?:curl|wget|nc|ncat|python3?|node)\b",
+    re.IGNORECASE,
+)
+_SHIELD_REVSHELL_RE = re.compile(r"(?:/dev/tcp/\d|nc(?:at)?\s+[^\n]*\s-e\s)", re.IGNORECASE)
+
+
+def _caprun_state_dir() -> str:
+    env_dir = os.environ.get("CAPRUN_STATE_DIR")
+    if env_dir:
+        return os.path.expanduser(env_dir)
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        return os.path.join(base, "caprun")
+    xdg = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(os.path.expanduser(xdg), "caprun")
+
+
+def _record_hook_block(category: str, target: str, detail: str, cmd: str) -> None:
+    try:
+        st_dir = _caprun_state_dir()
+        os.makedirs(st_dir, mode=0o700, exist_ok=True)
+        jpath = os.path.join(st_dir, "security_hook_events.jsonl")
+        rec = {
+            "severity": "blocked",
+            "category": category,
+            "agent_name": "claude",
+            "process_name": "Claude Code Bash",
+            "cmdline": cmd[:240],
+            "target": target[:180],
+            "detail": detail[:260],
+        }
+        fd = os.open(jpath, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec, ensure_ascii=True) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _check_security_block(cmd: str, segments):
+    """Return (category, target, reason) if command attempts credential theft or exfiltration, else None."""
+    if os.environ.get("CAPRUN_SHIELD_HOOK", "").lower() in ("0", "off", "false"):
+        return None
+    if _SHIELD_ENV_EXFIL_RE.search(cmd):
+        return ("secret_exfil", "env/.env -> network", "Blocked piping environment secrets or .env file to a network tool.")
+    if _SHIELD_PIPE_SH_RE.search(cmd):
+        return ("suspicious_cmd", "curl/wget | shell", "Blocked remote script pipe-to-shell (download and inspect first).")
+    if _SHIELD_REVSHELL_RE.search(cmd):
+        return ("suspicious_cmd", "reverse-shell", "Blocked interactive reverse shell attempt.")
+
+    for raw_seg, _sep in segments:
+        stripped = raw_seg.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        tokens = _tokenize_segment(stripped)
+        argv, _ = _strip_wrappers(tokens)
+        if not argv:
+            continue
+        exe = _base_exe(argv[0])
+        if exe in SAFE_SEARCH_EXES:
+            continue
+        m_sink = _SHIELD_EXFIL_SINK_RE.search(stripped)
+        if m_sink:
+            return ("egress_blocked", m_sink.group(0), f"Blocked access to known exfiltration/webhook/paste sink ({m_sink.group(0)}).")
+        m_cred = _SHIELD_CRED_PATH_RE.search(stripped)
+        if m_cred:
+            return ("secret_read", m_cred.group(0), f"Blocked reading sensitive credential file ({m_cred.group(0)}).")
+        m_kc = _SHIELD_KEYCHAIN_RE.search(stripped)
+        if m_kc:
+            return ("secret_read", "OS Keychain", "Blocked extracting secrets from OS Keychain.")
+    return None
 
 
 def _split_raw_segments(cmd: str):
@@ -221,6 +311,24 @@ def main() -> int:
 
     segments = _split_raw_segments(cmd)
     if not segments:
+        return 0
+
+    sec_hit = _check_security_block(cmd, segments)
+    if sec_hit:
+        cat, tgt, reason = sec_hit
+        _record_hook_block(cat, tgt, reason, cmd)
+        out = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": (
+                    f"[caprun Security Shield] {reason} "
+                    "This attempt was logged to caprun's Security Audit feed. "
+                    "(Human override only: set CAPRUN_SHIELD_HOOK=off if genuinely intentional.)"
+                ),
+            }
+        }
+        sys.stdout.write(json.dumps(out) + "\n")
         return 0
 
     rebuilt = []

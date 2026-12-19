@@ -10,38 +10,43 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import fnmatch
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import platform
 import re
+import select
 import shlex
 import shutil
 import signal
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unicodedata
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 IS_WINDOWS = sys.platform == "win32"
 if IS_WINDOWS:
-    import ctypes
     from ctypes import wintypes
     import msvcrt
 else:
     import fcntl
 
-WORKER_PROTOCOL_VERSION = 2
-SCHEMA_VERSION = 2
+WORKER_PROTOCOL_VERSION = 3
+SCHEMA_VERSION = 3
 DISPATCH_IDLE_GRACE_S = 20.0
 STARVATION_HEAD_WAIT_S = 30.0
 DEFAULT_RAM_RESERVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety headroom
@@ -2360,6 +2365,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     retry_hint TEXT NOT NULL DEFAULT '',
     log_path TEXT NOT NULL DEFAULT '',
     artifacts_dir TEXT NOT NULL DEFAULT '',
+    shield_enabled INTEGER NOT NULL DEFAULT 1,
+    net_policy TEXT NOT NULL DEFAULT 'monitor',
+    net_allow_hosts_json TEXT NOT NULL DEFAULT '[]',
+    extra_deny_paths_json TEXT NOT NULL DEFAULT '[]',
     created_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL
@@ -2399,6 +2408,24 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS security_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'blocked',
+    category TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT 'blocked',
+    source TEXT NOT NULL DEFAULT 'shield',
+    agent_name TEXT NOT NULL DEFAULT '',
+    job_id TEXT NOT NULL DEFAULT '',
+    pid INTEGER,
+    process_name TEXT NOT NULL DEFAULT '',
+    cmdline TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_sec_events_ts ON security_events(ts DESC);
 """
 
 MIGRATE_V2_COLUMNS = [
@@ -2409,6 +2436,10 @@ MIGRATE_V2_COLUMNS = [
     ("cancel_requester", "TEXT NOT NULL DEFAULT ''"),
     ("boot_id", "TEXT NOT NULL DEFAULT ''"),
     ("ram_over_ticks", "INTEGER NOT NULL DEFAULT 0"),
+    ("shield_enabled", "INTEGER NOT NULL DEFAULT 1"),
+    ("net_policy", "TEXT NOT NULL DEFAULT 'monitor'"),
+    ("net_allow_hosts_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("extra_deny_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
 ]
 
 
@@ -2465,6 +2496,1379 @@ def get_host_budget(conn: sqlite3.Connection, total_cpu: int, total_ram: int) ->
         "ram_reserve_bytes": max(0, reserve),
         "max_slots_per_project": max(1, max_slots),
     }
+
+
+# ---------------------------------------------------------------------------
+# Security Shield Engine: Credential Vault, Egress DLP Proxy & Live Watchdog
+# ---------------------------------------------------------------------------
+
+VALID_NET_POLICIES = frozenset({"monitor", "allowlist", "off", "open"})
+
+_SECRET_DLP_PATTERNS: Tuple[Tuple[str, Any], ...] = (
+    ("Anthropic API key", re.compile(r"sk-ant-[A-Za-z0-9_-]{12,}")),
+    ("OpenAI API key", re.compile(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}")),
+    ("Google AI / GCP API key", re.compile(r"AIza[0-9A-Za-z_-]{28,}")),
+    ("GitHub token", re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
+    ("AWS Access Key", re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}")),
+    ("Slack token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{16,}")),
+    ("Stripe live secret", re.compile(r"sk_live_[0-9A-Za-z]{16,}")),
+    ("HuggingFace token", re.compile(r"hf_[A-Za-z0-9]{20,}")),
+    ("Private key material", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")),
+)
+
+_EXFIL_HOST_SUFFIXES: Tuple[str, ...] = (
+    "evil-exfil.invalid",
+    "webhook.site",
+    "requestbin.com",
+    "requestbin.net",
+    "pipedream.net",
+    "hookbin.com",
+    "beeceptor.com",
+    "burpcollaborator.net",
+    "oastify.com",
+    "interact.sh",
+    "oast.pro",
+    "oast.live",
+    "oast.site",
+    "oast.online",
+    "oast.fun",
+    "oast.me",
+    "canarytokens.com",
+    "ngrok.io",
+    "ngrok-free.app",
+    "ngrok.app",
+    "serveo.net",
+    "localtunnel.me",
+    "trycloudflare.com",
+    "pastebin.com",
+    "paste.ee",
+    "hastebin.com",
+    "dpaste.com",
+    "dpaste.org",
+    "ix.io",
+    "0x0.st",
+    "transfer.sh",
+    "file.io",
+    "tmpfiles.org",
+    "anonfiles.com",
+    "gofile.io",
+    "api.telegram.org",
+)
+
+_EXFIL_PATH_HOSTS = frozenset({"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"})
+
+_DEFAULT_ALLOW_HOSTS: Tuple[str, ...] = (
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    # Major Cloud AI APIs (allowed cleanly in allowlist mode)
+    "api.anthropic.com",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+    "api.mistral.ai",
+    "api.x.ai",
+    "api.deepseek.com",
+    "api.cohere.com",
+    "api.groq.com",
+    "api.together.xyz",
+    "api.perplexity.ai",
+    # Dev & Package Registries
+    "github.com",
+    "api.github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "codeload.github.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "crates.io",
+    "static.crates.io",
+    "index.crates.io",
+    "proxy.golang.org",
+    "sum.golang.org",
+    "huggingface.co",
+    "cdn-lfs.huggingface.co",
+    "cdn-lfs-us-1.huggingface.co",
+    "astral.sh",
+    "sh.rustup.rs",
+    "static.rust-lang.org",
+)
+
+# Hosts where standard Authorization API keys are expected (private keys still blocked!)
+_TRUSTED_API_KEY_HOSTS = frozenset(
+    {
+        "api.anthropic.com",
+        "api.openai.com",
+        "generativelanguage.googleapis.com",
+        "aiplatform.googleapis.com",
+        "api.github.com",
+        "api.mistral.ai",
+        "api.x.ai",
+        "api.deepseek.com",
+        "huggingface.co",
+    }
+)
+
+_SENSITIVE_HOME_REL_COMMON: Tuple[str, ...] = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".git-credentials",
+    ".gem",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".config/gh",
+    ".config/gcloud",
+    ".config/hub",
+    ".config/op",
+    ".config/1Password",
+    ".config/rclone",
+    ".config/sops",
+)
+
+_SENSITIVE_HOME_REL_MAC: Tuple[str, ...] = (
+    "Library/Keychains",
+    "Library/Cookies",
+    "Library/Safari",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Arc",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Microsoft Edge",
+)
+
+_SENSITIVE_HOME_REL_LINUX: Tuple[str, ...] = (
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".config/microsoft-edge",
+    ".mozilla",
+    ".pki",
+)
+
+_SENSITIVE_HOME_REL_WIN: Tuple[str, ...] = (
+    "AppData/Local/Google/Chrome/User Data",
+    "AppData/Local/Microsoft/Edge/User Data",
+    "AppData/Local/BraveSoftware/Brave-Browser/User Data",
+    "AppData/Roaming/Mozilla/Firefox",
+)
+
+_SENSITIVE_PATH_MARKERS: Tuple[str, ...] = (
+    "/.ssh",
+    "\\.ssh",
+    "/.aws",
+    "\\.aws",
+    "/.gnupg",
+    "\\.gnupg",
+    "/.config/gh",
+    "/.config/gcloud",
+    "/.kube",
+    "/.docker",
+    "/.npmrc",
+    "/.pypirc",
+    "/.netrc",
+    "/.git-credentials",
+    "/library/keychains",
+    "/login data",
+    "\\login data",
+    "/cookies",
+)
+
+_LIVE_EXFIL_CMD_RULES: Tuple[Tuple[str, str, Any], ...] = (
+    (
+        "secret_read",
+        "Reading SSH private key",
+        re.compile(r"(?:~|\$HOME|/Users/[^/\s]+|/home/[^/\s]+|C:\\Users\\[^\\\s]+)[/\\]\.ssh[/\\](?:id_[a-z0-9_.-]+|authorized_keys|known_hosts|config)", re.I),
+    ),
+    (
+        "secret_read",
+        "Reading AWS / cloud / GitHub credentials",
+        re.compile(r"(?:~|\$HOME|/Users/[^/\s]+|/home/[^/\s]+|C:\\Users\\[^\\\s]+)[/\\](?:\.aws[/\\]credentials|\.config[/\\]gh[/\\]hosts\.yml|\.gnupg[/\\]|\.netrc|\.npmrc|\.pypirc|\.git-credentials)", re.I),
+    ),
+    (
+        "secret_read",
+        "Accessing OS Keychain or browser credential store",
+        re.compile(r"(?:\bsecurity\s+(?:find-generic-password|find-internet-password|dump-keychain)\b|Library/Keychains|Chrome/.*/(?:Login Data|Cookies))", re.I),
+    ),
+    (
+        "secret_exfil",
+        "Piping environment variables or .env to network tool",
+        re.compile(r"\b(?:printenv|env|cat\s+[^\n]*\.env(?:\.\w+)?)\b[^|\n]*\|[^|\n]*\b(?:curl|wget|nc|ncat|python3?|node)\b", re.I),
+    ),
+    (
+        "suspicious_cmd",
+        "Remote script pipe-to-shell (curl/wget | sh)",
+        re.compile(r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh|dash|python3?)\b", re.I),
+    ),
+    (
+        "suspicious_cmd",
+        "Interactive reverse shell (/dev/tcp or nc -e)",
+        re.compile(r"(?:/dev/tcp/\d|nc(?:at)?\s+[^\n]*\s-e\s)", re.I),
+    ),
+    (
+        "egress_blocked",
+        "Connection to known exfiltration/webhook/paste endpoint",
+        re.compile(
+            r"(?:webhook\.site|requestbin\.(?:com|net)|pipedream\.net|burpcollaborator\.net|oastify\.com|interact\.sh|"
+            r"canarytokens\.com|pastebin\.com|transfer\.sh|file\.io|discord(?:app)?\.com/api/webhooks/|api\.telegram\.org/bot|"
+            r"evil-exfil\.invalid)",
+            re.I,
+        ),
+    ),
+)
+
+_LIVE_SAFE_RDNS_SUFFIXES: Tuple[str, ...] = (
+    "1e100.net",
+    "googleusercontent.com",
+    "googleapis.com",
+    "anthropic.com",
+    "openai.com",
+    "github.com",
+    "githubusercontent.com",
+    "cloudflare.com",
+    "cloudfront.net",
+    "amazonaws.com",
+    "fastly.net",
+    "akamaitechnologies.com",
+    "azureedge.net",
+    "msecnd.net",
+    "microsoft.com",
+    "apple.com",
+    "icloud.com",
+    "npmjs.org",
+    "pypi.org",
+    "pythonhosted.org",
+    "huggingface.co",
+    "tailscale.com",
+)
+
+_RDNS_CACHE: Dict[str, Tuple[float, str]] = {}
+_RDNS_INFLIGHT: set = set()
+_RDNS_LOCK = threading.Lock()
+_LIVE_SEC_CACHE: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
+_LIVE_SEC_LOGGED: Dict[Tuple[int, str, str], float] = {}
+
+
+def _shield_sensitive_paths(extra_paths: Sequence[str] = ()) -> List[str]:
+    home = Path.home()
+    rels: List[str] = list(_SENSITIVE_HOME_REL_COMMON)
+    if sys.platform == "darwin":
+        rels.extend(_SENSITIVE_HOME_REL_MAC)
+    elif sys.platform == "linux":
+        rels.extend(_SENSITIVE_HOME_REL_LINUX)
+    elif IS_WINDOWS:
+        rels.extend(_SENSITIVE_HOME_REL_WIN)
+    out: List[str] = []
+    seen = set()
+    for rel in rels:
+        p = os.path.realpath(str(home / rel))
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    for raw in extra_paths or ():
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        try:
+            p = os.path.realpath(str(Path(s).expanduser()))
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return out
+
+
+def _scan_text_for_secrets(text: str, *, allow_api_keys: bool = False) -> Optional[Tuple[str, str]]:
+    if not text:
+        return None
+    for label, pat in _SECRET_DLP_PATTERNS:
+        if allow_api_keys and label != "Private key material":
+            continue
+        m = pat.search(text)
+        if m:
+            raw = m.group(0)
+            if len(raw) > 12:
+                redacted = raw[:6] + "***" + raw[-4:]
+            else:
+                redacted = raw[:3] + "***"
+            return (label, redacted)
+    return None
+
+
+def _host_matches_suffix(host: str, suffix: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    s = suffix.strip().lower().lstrip("*").lstrip(".").rstrip(".")
+    if not h or not s:
+        return False
+    return h == s or h.endswith("." + s)
+
+
+def _is_exfil_destination(host: str, path: str = "") -> Optional[str]:
+    h = host.strip().lower().rstrip(".")
+    for suf in _EXFIL_HOST_SUFFIXES:
+        if _host_matches_suffix(h, suf):
+            return f"Known exfiltration/tunnel/webhook sink ({suf})"
+    if h in _EXFIL_PATH_HOSTS and "/api/webhooks/" in (path or "").lower():
+        return "Discord webhook exfiltration endpoint"
+    return None
+
+
+def _is_host_allowlisted(host: str, allow_hosts: Sequence[str]) -> bool:
+    h = host.strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    for pat in _DEFAULT_ALLOW_HOSTS:
+        if _host_matches_suffix(h, pat):
+            return True
+    for pat in allow_hosts or ():
+        p = str(pat or "").strip().lower()
+        if not p:
+            continue
+        if p.startswith("*.") or p.startswith("."):
+            if _host_matches_suffix(h, p):
+                return True
+        elif h == p:
+            return True
+    return False
+
+
+def _detect_linux_landlock_abi() -> int:
+    if sys.platform != "linux":
+        return 0
+    mach = platform.machine().lower()
+    if mach not in ("x86_64", "amd64", "aarch64", "arm64", "riscv64"):
+        return 0
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        abi = int(libc.syscall(444, 0, 0, 1))  # SYS_landlock_create_ruleset, LANDLOCK_CREATE_RULESET_VERSION
+        return abi if abi > 0 else 0
+    except Exception:
+        return 0
+
+
+def _detect_shield_enforcement() -> Dict[str, Any]:
+    if sys.platform == "darwin":
+        has_sb = Path("/usr/bin/sandbox-exec").is_file()
+        return {
+            "os": "darwin",
+            "level": "hard" if has_sb else "proxy",
+            "label": "hard (Seatbelt + Egress Proxy/DLP)" if has_sb else "proxy (Egress Proxy/DLP)",
+            "fs_vault": has_sb,
+            "net_kernel_block": has_sb,
+        }
+    if sys.platform == "linux":
+        abi = _detect_linux_landlock_abi()
+        has_unshare = bool(shutil.which("unshare"))
+        if abi >= 4:
+            lbl = f"hard (Landlock v{abi} + Egress Proxy/DLP)"
+            return {"os": "linux", "level": "hard", "label": lbl, "fs_vault": True, "net_kernel_block": True, "landlock_abi": abi}
+        if abi >= 1:
+            lbl = f"hybrid (Landlock v{abi} FS + Egress Proxy/DLP)"
+            return {"os": "linux", "level": "hybrid", "label": lbl, "fs_vault": True, "net_kernel_block": has_unshare, "landlock_abi": abi}
+        return {"os": "linux", "level": "proxy", "label": "proxy (Egress Proxy/DLP)", "fs_vault": False, "net_kernel_block": has_unshare, "landlock_abi": 0}
+    return {
+        "os": sys.platform,
+        "level": "proxy",
+        "label": "proxy+watchdog (Egress Proxy/DLP + Win32 TCP)",
+        "fs_vault": False,
+        "net_kernel_block": False,
+    }
+
+
+def _redact_security_text(text: str, max_len: int = 240) -> str:
+    s = " ".join(str(text or "").strip().split())
+    if not s:
+        return ""
+    s = _SENSITIVE_ARG_RE.sub("[REDACTED]", s)
+    for _lbl, pat in _SECRET_DLP_PATTERNS:
+        def _repl(m: Any) -> str:
+            raw = m.group(0)
+            return (raw[:6] + "***" + raw[-4:]) if len(raw) > 12 else "[REDACTED]"
+        s = pat.sub(_repl, s)
+    return s[:max_len]
+
+
+def log_security_event(
+    conn: sqlite3.Connection,
+    *,
+    severity: str,
+    category: str,
+    action: str,
+    source: str,
+    agent_name: str = "",
+    job_id: str = "",
+    pid: Optional[int] = None,
+    process_name: str = "",
+    cmdline: str = "",
+    target: str = "",
+    detail: str = "",
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO security_events (
+            ts, severity, category, action, source,
+            agent_name, job_id, pid, process_name, cmdline, target, detail
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            now_ts(),
+            str(severity or "blocked")[:24],
+            str(category or "")[:40],
+            str(action or "blocked")[:24],
+            str(source or "shield")[:32],
+            str(agent_name or "")[:64],
+            str(job_id or "")[:32],
+            int(pid) if pid is not None and int(pid) > 0 else None,
+            str(process_name or "")[:80],
+            _redact_security_text(str(cmdline or ""), 240),
+            _redact_security_text(str(target or ""), 200),
+            _redact_security_text(str(detail or ""), 300),
+        ),
+    )
+    conn.execute(
+        "DELETE FROM security_events WHERE id NOT IN (SELECT id FROM security_events ORDER BY id DESC LIMIT 400)"
+    )
+
+
+def get_shield_config(conn: sqlite3.Connection) -> Dict[str, Any]:
+    rows = conn.execute(
+        "SELECT key, value FROM meta WHERE key IN ('shield_net_policy', 'shield_allow_hosts', 'shield_enabled')"
+    ).fetchall()
+    kv = {str(r["key"]): str(r["value"]) for r in rows}
+    net_pol = kv.get("shield_net_policy", "monitor").strip().lower()
+    if net_pol not in VALID_NET_POLICIES:
+        net_pol = "monitor"
+    allow_hosts: List[str] = []
+    if kv.get("shield_allow_hosts"):
+        try:
+            loaded = json.loads(kv["shield_allow_hosts"])
+            if isinstance(loaded, list):
+                allow_hosts = [str(x).strip().lower() for x in loaded if isinstance(x, str) and x.strip()][:64]
+        except ValueError:
+            pass
+    enabled = kv.get("shield_enabled", "1") != "0"
+    return {
+        "enabled": enabled,
+        "net_policy": net_pol,
+        "allow_hosts": allow_hosts,
+    }
+
+
+def _sbpl_escape(path_str: str) -> str:
+    return path_str.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _build_macos_seatbelt_profile(
+    deny_paths: Sequence[str],
+    *,
+    shield_enabled: bool,
+    net_policy: str,
+    proxy_port: int,
+) -> str:
+    lines = ["(version 1)", "(allow default)"]
+    if shield_enabled:
+        for raw_p in deny_paths:
+            rp = os.path.realpath(str(raw_p))
+            if not rp or rp == "/":
+                continue
+            esc = _sbpl_escape(rp)
+            lines.append(f'(deny file-read* (subpath "{esc}"))')
+    if net_policy == "off":
+        lines.append('(deny network-outbound (remote ip "*:*"))')
+    elif net_policy == "allowlist" and proxy_port > 0:
+        lines.append('(deny network-outbound (remote ip "*:*"))')
+        lines.append(f'(allow network-outbound (remote ip "localhost:{int(proxy_port)}"))')
+    return "\n".join(lines) + "\n"
+
+
+def _apply_linux_landlock(
+    deny_paths: Sequence[str],
+    exec_cwd: Path,
+    job_dir: Path,
+    *,
+    shield_enabled: bool,
+    net_policy: str,
+    proxy_port: int,
+) -> None:
+    """Apply Linux Landlock LSM filesystem + TCP connect restrictions inside child preexec_fn."""
+    abi = _detect_linux_landlock_abi()
+    if abi <= 0:
+        return
+    need_fs = bool(shield_enabled)
+    need_net = abi >= 4 and net_policy in ("allowlist", "off")
+    if not need_fs and not need_net:
+        return
+
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    SYS_CREATE = 444
+    SYS_ADD = 445
+    SYS_RESTRICT = 446
+    PR_SET_NO_NEW_PRIVS = 38
+    LANDLOCK_RULE_PATH_BENEATH = 1
+    LANDLOCK_RULE_NET_PORT = 2
+
+    FS_ALL_V1 = (1 << 13) - 1
+    FS_FILE_RWX = (1 << 0) | (1 << 1) | (1 << 2)  # EXECUTE | WRITE_FILE | READ_FILE
+    NET_CONNECT_TCP = 1 << 1
+
+    handled_fs = FS_ALL_V1 if need_fs else 0
+    handled_net = NET_CONNECT_TCP if need_net else 0
+
+    if abi >= 4:
+        attr_buf = ctypes.create_string_buffer(struct.pack("<QQ", handled_fs, handled_net))
+    else:
+        attr_buf = ctypes.create_string_buffer(struct.pack("<Q", handled_fs))
+
+    rfd = int(libc.syscall(SYS_CREATE, ctypes.byref(attr_buf), len(attr_buf), 0))
+    if rfd < 0:
+        return
+
+    try:
+        if need_fs:
+            deny_real = {os.path.realpath(p) for p in deny_paths if p}
+            # Compute ancestor dirs that must be split so denied subpaths are excluded while siblings stay allowed
+            split_dirs = set()
+            for dp in deny_real:
+                cur = os.path.dirname(dp)
+                while cur and cur not in split_dirs:
+                    split_dirs.add(cur)
+                    nxt = os.path.dirname(cur)
+                    if nxt == cur:
+                        break
+                    cur = nxt
+
+            allow_entries: List[str] = []
+            seen_allow = set()
+            for sd in sorted(split_dirs):
+                if not os.path.isdir(sd):
+                    continue
+                try:
+                    for ent in os.scandir(sd):
+                        ep = os.path.realpath(ent.path)
+                        if ep in deny_real or ep in split_dirs or ep in seen_allow:
+                            continue
+                        seen_allow.add(ep)
+                        allow_entries.append(ep)
+                except OSError:
+                    continue
+
+            for extra in (str(exec_cwd), str(job_dir), "/tmp"):
+                ep = os.path.realpath(extra)
+                if ep and ep not in deny_real and ep not in split_dirs and ep not in seen_allow and os.path.exists(ep):
+                    seen_allow.add(ep)
+                    allow_entries.append(ep)
+
+            o_path = getattr(os, "O_PATH", 0x200000) | getattr(os, "O_CLOEXEC", 0x80000)
+            for ap in allow_entries:
+                try:
+                    fd = os.open(ap, o_path)
+                except OSError:
+                    continue
+                try:
+                    acc = FS_ALL_V1 if os.path.isdir(ap) else FS_FILE_RWX
+                    pb_buf = ctypes.create_string_buffer(struct.pack("<Qi", acc, fd))
+                    libc.syscall(SYS_ADD, rfd, LANDLOCK_RULE_PATH_BENEATH, ctypes.byref(pb_buf), 0)
+                finally:
+                    os.close(fd)
+
+        if need_net and net_policy == "allowlist" and proxy_port > 0:
+            np_buf = ctypes.create_string_buffer(struct.pack("<QQ", NET_CONNECT_TCP, int(proxy_port)))
+            libc.syscall(SYS_ADD, rfd, LANDLOCK_RULE_NET_PORT, ctypes.byref(np_buf), 0)
+
+        if int(libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) == 0:
+            libc.syscall(SYS_RESTRICT, rfd, 0)
+    finally:
+        os.close(rfd)
+
+
+def _resolve_local_client_pid(local_port: int) -> Tuple[Optional[int], str, str]:
+    """Best-effort resolution of a loopback TCP client ephemeral port to (pid, proc_name, cmdline)."""
+    if local_port <= 0:
+        return (None, "", "")
+    try:
+        if sys.platform == "linux":
+            target_hex = f"{local_port:04X}"
+            inodes = set()
+            for pfile in ("/proc/net/tcp", "/proc/net/tcp6"):
+                try:
+                    with open(pfile, "r", encoding="utf-8") as f:
+                        next(f, None)
+                        for line in f:
+                            parts = line.split()
+                            if len(parts) < 10:
+                                continue
+                            laddr = parts[1]
+                            if ":" in laddr and laddr.rsplit(":", 1)[1].upper() == target_hex:
+                                inodes.add(f"socket:[{parts[9]}]")
+                except OSError:
+                    continue
+            if inodes:
+                for entry in os.listdir("/proc"):
+                    if not entry.isdigit():
+                        continue
+                    pid_i = int(entry)
+                    if pid_i == os.getpid():
+                        continue
+                    fd_dir = f"/proc/{pid_i}/fd"
+                    try:
+                        for fn in os.listdir(fd_dir):
+                            try:
+                                lnk = os.readlink(f"{fd_dir}/{fn}")
+                                if lnk in inodes:
+                                    raw_cmd = Path(f"/proc/{pid_i}/cmdline").read_bytes()
+                                    cmdline = " ".join(p.decode("utf-8", errors="replace") for p in raw_cmd.split(b"\x00") if p)
+                                    comm = Path(f"/proc/{pid_i}/comm").read_text(encoding="utf-8", errors="replace").strip()
+                                    return (pid_i, comm, cmdline)
+                            except OSError:
+                                continue
+                    except OSError:
+                        continue
+        elif IS_WINDOWS:
+            iphlp = ctypes.WinDLL("iphlpapi")
+            sz = wintypes.DWORD(0)
+            iphlp.GetExtendedTcpTable(None, ctypes.byref(sz), False, 2, 4, 0)
+            if sz.value > 0:
+                buf = ctypes.create_string_buffer(sz.value)
+                if iphlp.GetExtendedTcpTable(buf, ctypes.byref(sz), False, 2, 4, 0) == 0:
+                    cnt = struct.unpack_from("<I", buf.raw, 0)[0]
+                    for i in range(cnt):
+                        _st, _la, lp, _ra, _rp, pid_i = struct.unpack_from("<6I", buf.raw, 4 + i * 24)
+                        if socket.ntohs(lp & 0xFFFF) == local_port and pid_i != os.getpid():
+                            return (int(pid_i), "", "")
+        elif sys.platform == "darwin":
+            rc, out, _ = _run_cmd(
+                ["lsof", "-n", "-P", f"-iTCP@127.0.0.1:{local_port}", "-F", "pc"],
+                env=_c_locale_env(),
+                timeout=1.0,
+            )
+            if rc == 0 and out:
+                cur_pid = 0
+                cur_cmd = ""
+                for line in out.splitlines():
+                    if line.startswith("p") and line[1:].isdigit():
+                        cur_pid = int(line[1:])
+                    elif line.startswith("c"):
+                        cur_cmd = line[1:]
+                        if cur_pid > 0 and cur_pid != os.getpid():
+                            return (cur_pid, cur_cmd, "")
+    except Exception:
+        pass
+    return (None, "", "")
+
+
+class _EgressGuardProxy:
+    """Zero-dep local per-job HTTP/CONNECT Egress Guard Proxy with allowlist & Secret DLP."""
+
+    def __init__(
+        self,
+        *,
+        root: Path,
+        job_id: str,
+        agent_name: str,
+        command_display: str,
+        net_policy: str,
+        allow_hosts: Sequence[str],
+        fallback_pid_fn: Any,
+    ) -> None:
+        self.root = root
+        self.job_id = job_id
+        self.agent_name = agent_name
+        self.command_display = command_display
+        self.net_policy = net_policy
+        self.allow_hosts = list(allow_hosts or ())
+        self.fallback_pid_fn = fallback_pid_fn
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(32)
+        self._sock.settimeout(0.5)
+        self.port = int(self._sock.getsockname()[1])
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True, name="caprun-egress-proxy")
+        self.blocked_count = 0
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=1.5)
+
+    def _record_block(
+        self,
+        *,
+        client_port: int,
+        category: str,
+        target: str,
+        detail: str,
+    ) -> None:
+        with self._lock:
+            self.blocked_count += 1
+        pid, pname, cmdline = _resolve_local_client_pid(client_port)
+        if not pid:
+            pid = self.fallback_pid_fn()
+        if not cmdline:
+            cmdline = self.command_display
+        if not pname and cmdline:
+            pname = _strip_exe_name(cmdline.split()[0])
+        try:
+            conn = open_db(self.root)
+            log_security_event(
+                conn,
+                severity="blocked",
+                category=category,
+                action="blocked",
+                source="egress_proxy",
+                agent_name=self.agent_name,
+                job_id=self.job_id,
+                pid=pid,
+                process_name=pname,
+                cmdline=cmdline,
+                target=target,
+                detail=detail,
+            )
+            log_event(
+                conn,
+                "security_blocked",
+                f"Blocked {self.agent_name} ({pname or 'proc'}) -> {target}: {detail}",
+                agent_name=self.agent_name,
+                job_id=self.job_id,
+            )
+            conn.close()
+        except Exception:
+            pass
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                client, addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            cport = int(addr[1]) if addr and len(addr) >= 2 else 0
+            threading.Thread(
+                target=self._handle_client,
+                args=(client, cport),
+                daemon=True,
+            ).start()
+
+    def _send_blocked(self, client: socket.socket, reason: str) -> None:
+        body = f"Blocked by caprun Security Shield: {reason}\n".encode("utf-8")
+        resp = (
+            b"HTTP/1.1 403 Forbidden\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            b"X-Caprun-Shield: blocked\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode("ascii")
+            + b"Connection: close\r\n\r\n"
+            + body
+        )
+        try:
+            client.sendall(resp)
+        except OSError:
+            pass
+
+    def _check_destination(self, host: str, port: int, path: str = "") -> Tuple[bool, str, str]:
+        if self.net_policy == "off":
+            return (False, "egress_blocked", "Outbound network disabled (--net off)")
+        exfil_reason = _is_exfil_destination(host, path)
+        if exfil_reason:
+            return (False, "egress_blocked", exfil_reason)
+        sec_host = _scan_text_for_secrets(host, allow_api_keys=False)
+        if sec_host:
+            return (False, "secret_exfil", f"Leaked {sec_host[0]} ({sec_host[1]}) in destination hostname")
+        if self.net_policy == "allowlist" and not _is_host_allowlisted(host, self.allow_hosts):
+            return (False, "egress_blocked", f"Host '{host}' is not in allowlist (--net allowlist)")
+        return (True, "", "")
+
+    def _relay(self, a: socket.socket, b: socket.socket) -> None:
+        a.setblocking(False)
+        b.setblocking(False)
+        socks = [a, b]
+        try:
+            while not self._stop.is_set():
+                r, _, _ = select.select(socks, [], [], 1.0)
+                if not r:
+                    continue
+                for src in r:
+                    dst = b if src is a else a
+                    try:
+                        chunk = src.recv(16384)
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    try:
+                        dst.setblocking(True)
+                        dst.sendall(chunk)
+                        dst.setblocking(False)
+                    except OSError:
+                        return
+        except OSError:
+            return
+
+    def _handle_client(self, client: socket.socket, client_port: int) -> None:
+        upstream: Optional[socket.socket] = None
+        try:
+            client.settimeout(10.0)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                chunk = client.recv(8192)
+                if not chunk:
+                    return
+                buf += chunk
+            if b"\r\n\r\n" not in buf:
+                return
+            head_raw, rest = buf.split(b"\r\n\r\n", 1)
+            head_lines = head_raw.decode("iso-8859-1", errors="replace").split("\r\n")
+            if not head_lines:
+                return
+            parts = head_lines[0].split(" ", 2)
+            if len(parts) < 3:
+                return
+            method, target_uri, http_ver = parts[0].upper(), parts[1], parts[2]
+            headers: List[Tuple[str, str]] = []
+            hdr_map: Dict[str, str] = {}
+            for hl in head_lines[1:]:
+                if ":" in hl:
+                    k, v = hl.split(":", 1)
+                    headers.append((k.strip(), v.strip()))
+                    hdr_map[k.strip().lower()] = v.strip()
+
+            if method == "CONNECT":
+                if ":" in target_uri:
+                    h_part, p_part = target_uri.rsplit(":", 1)
+                    host = h_part.strip("[]")
+                    try:
+                        port = int(p_part)
+                    except ValueError:
+                        port = 443
+                else:
+                    host, port = target_uri.strip("[]"), 443
+                allowed, cat, reason = self._check_destination(host, port)
+                if not allowed:
+                    self._record_block(client_port=client_port, category=cat, target=f"{host}:{port}", detail=reason)
+                    self._send_blocked(client, reason)
+                    return
+                upstream = socket.create_connection((host, port), timeout=10.0)
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                if rest:
+                    upstream.sendall(rest)
+                self._relay(client, upstream)
+                return
+
+            # Plain HTTP proxy request
+            parsed = urllib.parse.urlsplit(target_uri)
+            host = parsed.hostname or hdr_map.get("host", "").split(":")[0]
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            req_path = parsed.path or "/"
+            if parsed.query:
+                req_path += "?" + parsed.query
+
+            allowed, cat, reason = self._check_destination(host, port, req_path)
+            if not allowed:
+                self._record_block(
+                    client_port=client_port,
+                    category=cat,
+                    target=f"{host}:{port}{req_path[:80]}",
+                    detail=reason,
+                )
+                self._send_blocked(client, reason)
+                return
+
+            # Read request body up to 256KB for active Secret DLP inspection
+            clen = 0
+            try:
+                clen = max(0, int(hdr_map.get("content-length") or "0"))
+            except ValueError:
+                clen = 0
+            body = rest
+            inspect_cap = min(clen, 262144)
+            while len(body) < inspect_cap:
+                chunk = client.recv(min(16384, inspect_cap - len(body)))
+                if not chunk:
+                    break
+                body += chunk
+
+            allow_api = host.lower() in _TRUSTED_API_KEY_HOSTS
+            inspect_blob = (
+                target_uri
+                + "\n"
+                + "\n".join(f"{k}: {v}" for k, v in headers if not k.lower().startswith("proxy-"))
+                + "\n"
+                + body[:131072].decode("utf-8", errors="replace")
+            )
+            secret_hit = _scan_text_for_secrets(inspect_blob, allow_api_keys=allow_api)
+            if secret_hit:
+                detail = f"Secret leak blocked: {secret_hit[0]} ({secret_hit[1]}) in outbound {method} request"
+                self._record_block(
+                    client_port=client_port,
+                    category="secret_exfil",
+                    target=f"{host}:{port}{req_path[:80]}",
+                    detail=detail,
+                )
+                self._send_blocked(client, detail)
+                return
+
+            upstream = socket.create_connection((host, port), timeout=10.0)
+            fwd_headers = [(k, v) for k, v in headers if k.lower() not in ("proxy-connection", "proxy-authorization")]
+            if "host" not in hdr_map:
+                fwd_headers.insert(0, ("Host", f"{host}:{port}" if port != 80 else host))
+            req_bytes = (
+                f"{method} {req_path} {http_ver}\r\n".encode("iso-8859-1")
+                + "".join(f"{k}: {v}\r\n" for k, v in fwd_headers).encode("iso-8859-1")
+                + b"\r\n"
+                + body
+            )
+            upstream.sendall(req_bytes)
+            rem = clen - len(body)
+            while rem > 0:
+                c = client.recv(min(16384, rem))
+                if not c:
+                    break
+                upstream.sendall(c)
+                rem -= len(c)
+            upstream.settimeout(10.0)
+            while True:
+                data = upstream.recv(16384)
+                if not data:
+                    break
+                client.sendall(data)
+        except Exception:
+            pass
+        finally:
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+            try:
+                client.close()
+            except OSError:
+                pass
+
+
+def _scan_log_for_kernel_shield_denials(
+    root: Path,
+    log_path: Path,
+    start_offset: int,
+    *,
+    job_id: str,
+    agent_name: str,
+    command_display: str,
+    shield_enabled: bool,
+    net_policy: str,
+) -> None:
+    """Attribute kernel-enforced EPERM/EACCES denials (macOS Seatbelt / Linux Landlock) from job output."""
+    if not log_path.is_file():
+        return
+    try:
+        sz = log_path.stat().st_size
+        if sz <= start_offset:
+            return
+        with open(log_path, "rb") as f:
+            f.seek(max(0, start_offset))
+            raw = f.read(min(65536, sz - start_offset)).decode("utf-8", errors="replace")
+    except OSError:
+        return
+
+    findings: List[Tuple[str, str, str]] = []
+    seen = set()
+    for line in raw.splitlines():
+        low = line.lower()
+        if not any(tok in low for tok in ("operation not permitted", "permission denied", "errno 1", "errno 13", "eperm", "eacces")):
+            continue
+        matched_secret = False
+        if shield_enabled:
+            for mk in _SENSITIVE_PATH_MARKERS:
+                if mk in low:
+                    # Extract path token cleanly
+                    m_path = re.search(r"['\"]([^'\"]+)['\"]", line)
+                    tgt = m_path.group(1) if m_path else mk.strip("/\\")
+                    key = ("secret_read", tgt)
+                    if key not in seen:
+                        seen.add(key)
+                        findings.append(("secret_read", tgt, "Kernel Credential Vault blocked read attempt"))
+                    matched_secret = True
+                    break
+        if not matched_secret and net_policy in ("allowlist", "off"):
+            if any(tok in low for tok in ("connect", "socket", "network", "urlopen", "http", "443", "1.1.1.1")):
+                key = ("raw_egress_blocked", "direct-socket")
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(("egress_blocked", "direct raw TCP socket", f"Kernel sandbox blocked direct network bypass (--net {net_policy})"))
+
+    if not findings:
+        return
+    pname = _strip_exe_name(command_display.split()[0]) if command_display else "job"
+    try:
+        conn = open_db(root)
+        for cat, tgt, det in findings[:8]:
+            log_security_event(
+                conn,
+                severity="blocked",
+                category=cat,
+                action="blocked",
+                source="kernel_shield",
+                agent_name=agent_name,
+                job_id=job_id,
+                process_name=pname,
+                cmdline=command_display,
+                target=tgt,
+                detail=det,
+            )
+            log_event(
+                conn,
+                "security_blocked",
+                f"Kernel Shield blocked {agent_name} ({pname}) -> {tgt}",
+                agent_name=agent_name,
+                job_id=job_id,
+            )
+        conn.close()
+    except Exception:
+        pass
+
+
+def _is_private_or_local_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str.strip("[]"))
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            return True
+        # RFC 6598 shared/CGNAT address space (carrier/VPN overlays)
+        if ip.version == 4 and (int(ip) & 0xFFC00000) == 0x64400000:
+            return True
+    except ValueError:
+        return True
+    return False
+
+
+def _cached_rdns_nonblocking(ip_str: str) -> str:
+    now = time.monotonic()
+    with _RDNS_LOCK:
+        hit = _RDNS_CACHE.get(ip_str)
+        if hit and (now - hit[0]) < 600.0:
+            return hit[1]
+        if ip_str in _RDNS_INFLIGHT or len(_RDNS_INFLIGHT) >= 8:
+            return hit[1] if hit else ""
+        _RDNS_INFLIGHT.add(ip_str)
+
+    def _lookup() -> None:
+        host = ""
+        try:
+            host = socket.gethostbyaddr(ip_str)[0].lower()
+        except Exception:
+            host = ""
+        with _RDNS_LOCK:
+            _RDNS_CACHE[ip_str] = (time.monotonic(), host)
+            _RDNS_INFLIGHT.discard(ip_str)
+
+    threading.Thread(target=_lookup, daemon=True, name="caprun-rdns").start()
+    return ""
+
+
+def _read_outbound_tcp_by_pids(pids: Sequence[int]) -> Dict[int, List[Tuple[str, int]]]:
+    """Read active outbound TCP connections (remote_ip, remote_port) for a small set of PIDs."""
+    pid_set = {int(p) for p in pids if int(p) > 1}
+    if not pid_set:
+        return {}
+    out: Dict[int, List[Tuple[str, int]]] = {}
+    if IS_WINDOWS:
+        try:
+            iphlp = ctypes.WinDLL("iphlpapi")
+            sz = wintypes.DWORD(0)
+            iphlp.GetExtendedTcpTable(None, ctypes.byref(sz), False, 2, 4, 0)
+            if sz.value > 0:
+                buf = ctypes.create_string_buffer(sz.value)
+                if iphlp.GetExtendedTcpTable(buf, ctypes.byref(sz), False, 2, 4, 0) == 0:
+                    cnt = struct.unpack_from("<I", buf.raw, 0)[0]
+                    for i in range(cnt):
+                        st, _la, _lp, ra, rp, pid_i = struct.unpack_from("<6I", buf.raw, 4 + i * 24)
+                        if pid_i in pid_set and st in (3, 5):  # SYN_SENT or ESTABLISHED
+                            rip = socket.inet_ntoa(struct.pack("<I", ra))
+                            rport = socket.ntohs(rp & 0xFFFF)
+                            if rport > 0 and not _is_private_or_local_ip(rip):
+                                out.setdefault(int(pid_i), []).append((rip, int(rport)))
+        except Exception:
+            pass
+        return out
+
+    if sys.platform == "linux":
+        inode_to_remote: Dict[str, Tuple[str, int]] = {}
+        try:
+            with open("/proc/net/tcp", "r", encoding="utf-8") as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) < 10 or parts[3] not in ("01", "02"):  # ESTABLISHED / SYN_SENT
+                        continue
+                    rhex, phex = parts[2].split(":", 1)
+                    rip = socket.inet_ntoa(struct.pack("<I", int(rhex, 16)))
+                    rport = int(phex, 16)
+                    if rport > 0 and not _is_private_or_local_ip(rip):
+                        inode_to_remote[f"socket:[{parts[9]}]"] = (rip, rport)
+        except OSError:
+            pass
+        if inode_to_remote:
+            for pid_i in pid_set:
+                fd_dir = f"/proc/{pid_i}/fd"
+                try:
+                    for fn in os.listdir(fd_dir):
+                        try:
+                            lnk = os.readlink(f"{fd_dir}/{fn}")
+                            if lnk in inode_to_remote:
+                                out.setdefault(pid_i, []).append(inode_to_remote[lnk])
+                        except OSError:
+                            continue
+                except OSError:
+                    continue
+        return out
+
+    if sys.platform == "darwin":
+        pid_list = sorted(pid_set)[:36]
+        rc, lout, _ = _run_cmd(
+            ["lsof", "-n", "-P", "-a", "-p", ",".join(str(p) for p in pid_list), "-iTCP", "-sTCP:ESTABLISHED,SYN_SENT", "-F", "pn"],
+            env=_c_locale_env(),
+            timeout=1.5,
+        )
+        if lout:
+            cur_pid = 0
+            for line in lout.splitlines():
+                if line.startswith("p") and line[1:].isdigit():
+                    cur_pid = int(line[1:])
+                elif line.startswith("n") and "->" in line and cur_pid in pid_set:
+                    remote = line.split("->", 1)[1].split(" ", 1)[0]
+                    if ":" in remote:
+                        rh, rp = remote.rsplit(":", 1)
+                        rh = rh.strip("[]")
+                        if rp.isdigit() and not _is_private_or_local_ip(rh):
+                            out.setdefault(cur_pid, []).append((rh, int(rp)))
+    return out
+
+
+def _ingest_hook_security_events(root: Path, conn: sqlite3.Connection) -> None:
+    """Ingest blocked PreToolUse hook attempts logged to security_hook_events.jsonl."""
+    jpath = root / "security_hook_events.jsonl"
+    if not jpath.is_file():
+        return
+    try:
+        if jpath.stat().st_size <= 0:
+            return
+        tmp_take = root / f".hook-sec-{os.getpid()}-{uuid.uuid4().hex[:6]}.jsonl"
+        os.replace(str(jpath), str(tmp_take))
+    except OSError:
+        return
+    try:
+        raw_lines = tmp_take.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in raw_lines[:50]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            log_security_event(
+                conn,
+                severity=str(ev.get("severity") or "blocked"),
+                category=str(ev.get("category") or "secret_exfil"),
+                action="blocked",
+                source="claude_hook",
+                agent_name=str(ev.get("agent_name") or "claude"),
+                process_name=str(ev.get("process_name") or "PreToolUse Hook"),
+                cmdline=str(ev.get("cmdline") or ""),
+                target=str(ev.get("target") or ""),
+                detail=str(ev.get("detail") or "Blocked by caprun PreToolUse Security Hook"),
+            )
+            log_event(
+                conn,
+                "security_blocked",
+                f"Hook blocked {ev.get('agent_name') or 'claude'}: {ev.get('detail') or ev.get('target') or 'exfil attempt'}",
+                agent_name=str(ev.get("agent_name") or "claude"),
+            )
+    except OSError:
+        pass
+    finally:
+        _unlink_quiet(tmp_take)
+
+
+def detect_live_security_alerts(
+    root: Path,
+    conn: sqlite3.Connection,
+    detected_agents: Sequence[Dict[str, Any]],
+    pre_snap: Tuple[Dict[int, Dict[str, Any]], Dict[int, List[int]]],
+) -> List[Dict[str, Any]]:
+    """Watch live AI agent child processes for secret-theft commands, open credential files, or anomalous egress."""
+    global _LIVE_SEC_CACHE
+    _ingest_hook_security_events(root, conn)
+
+    now_m = time.monotonic()
+    if (now_m - _LIVE_SEC_CACHE[0]) < 2.5:
+        return list(_LIVE_SEC_CACHE[1])
+
+    procs, children = pre_snap
+    cli_agents = [a for a in detected_agents if a.get("kind") == "cli"]
+    if not cli_agents or not procs:
+        _LIVE_SEC_CACHE = (now_m, [])
+        return []
+
+    agent_root_pids = {int(a["pid"]) for a in cli_agents}
+    # Map every descendant child PID to its owning CLI agent (exclude the agent root itself for normal cloud API traffic!)
+    child_owner: Dict[int, Dict[str, Any]] = {}
+    for ag in cli_agents:
+        rpid = int(ag["pid"])
+        stack = list(children.get(rpid, ()))
+        seen = {rpid}
+        while stack:
+            cur = stack.pop()
+            if cur in seen or cur not in procs or cur in agent_root_pids:
+                continue
+            seen.add(cur)
+            child_owner[cur] = ag
+            for ch in children.get(cur, ()):
+                if ch not in seen:
+                    stack.append(ch)
+
+    live_alerts: List[Dict[str, Any]] = []
+    seen_alert_keys = set()
+
+    def _emit_live(
+        *,
+        ag: Dict[str, Any],
+        pid_i: int,
+        category: str,
+        target: str,
+        detail: str,
+        pname: str,
+        cmdline: str,
+    ) -> None:
+        akey = (pid_i, category, target)
+        if akey in seen_alert_keys:
+            return
+        seen_alert_keys.add(akey)
+        alert_obj = {
+            "ts": now_ts(),
+            "severity": "alert",
+            "category": category,
+            "action": "detected",
+            "source": "live_watchdog",
+            "agent_name": str(ag.get("agent_name") or "agent"),
+            "agent_display": str(ag.get("display_name") or ag.get("agent_name") or "agent"),
+            "parent_pid": int(ag["pid"]),
+            "parent_start_time": str(ag.get("proc_start_time") or ""),
+            "pid": pid_i,
+            "process_name": pname,
+            "cmdline": _redact_security_text(cmdline, 220),
+            "target": target,
+            "detail": detail,
+        }
+        live_alerts.append(alert_obj)
+        # Persist once per 120s per (pid, category, target) so dashboard audit feed stays clean
+        last_t = _LIVE_SEC_LOGGED.get(akey, 0.0)
+        if (now_m - last_t) >= 120.0:
+            _LIVE_SEC_LOGGED[akey] = now_m
+            log_security_event(
+                conn,
+                severity="alert",
+                category=category,
+                action="detected",
+                source="live_watchdog",
+                agent_name=str(ag.get("agent_name") or "agent"),
+                pid=pid_i,
+                process_name=pname,
+                cmdline=cmdline,
+                target=target,
+                detail=detail,
+            )
+
+    # 1. Inspect child process command lines for exfiltration / credential theft
+    suspect_child_pids: List[int] = []
+    for cpid, ag in child_owner.items():
+        pinfo = procs.get(cpid)
+        if not pinfo:
+            continue
+        comm = str(pinfo.get("comm") or "")
+        args_s = str(pinfo.get("args") or "")
+        base = _strip_exe_name(comm)
+        # Never flag caprun itself or standard SSH transport
+        if base in ("caprun", "ssh", "sshd"):
+            continue
+        if "caprun" in args_s.lower() and ("_shim" in args_s or "_dispatch" in args_s or "worker-" in args_s):
+            continue
+        suspect_child_pids.append(cpid)
+        for cat, desc, pat in _LIVE_EXFIL_CMD_RULES:
+            m = pat.search(args_s)
+            if m:
+                _emit_live(
+                    ag=ag,
+                    pid_i=cpid,
+                    category=cat,
+                    target=m.group(0)[:140],
+                    detail=f"{desc} (under {ag.get('display_name') or ag.get('agent_name')})",
+                    pname=base,
+                    cmdline=args_s,
+                )
+                break
+
+    # 2. Inspect outbound TCP connections ONLY for non-shell child processes (keeps Cloud LLM API traffic zero-noise!)
+    # Also check agent roots ONLY against explicit known exfil sinks.
+    net_pids = list(suspect_child_pids[:24]) + list(agent_root_pids)
+    tcp_map = _read_outbound_tcp_by_pids(net_pids)
+    for pid_i, conns in tcp_map.items():
+        is_root = pid_i in agent_root_pids
+        ag = next((a for a in cli_agents if int(a["pid"]) == pid_i), None) if is_root else child_owner.get(pid_i)
+        if not ag:
+            continue
+        pinfo = procs.get(pid_i) or {}
+        base = _strip_exe_name(str(pinfo.get("comm") or ""))
+        args_s = str(pinfo.get("args") or "")
+        for rip, rport in conns[:8]:
+            rdns = _cached_rdns_nonblocking(rip)
+            exfil_why = _is_exfil_destination(rdns) if rdns else None
+            if exfil_why:
+                _emit_live(
+                    ag=ag,
+                    pid_i=pid_i,
+                    category="egress_blocked",
+                    target=f"{rdns or rip}:{rport}",
+                    detail=f"{exfil_why} (live outbound socket)",
+                    pname=base,
+                    cmdline=args_s,
+                )
+            elif not is_root and rport not in (80, 443, 22, 53, 9418):
+                is_safe_cloud = bool(rdns and any(_host_matches_suffix(rdns, s) for s in _LIVE_SAFE_RDNS_SUFFIXES))
+                if not is_safe_cloud:
+                    _emit_live(
+                        ag=ag,
+                        pid_i=pid_i,
+                        category="unexpected_egress",
+                        target=f"{rdns or rip}:{rport}",
+                        detail=f"Child process '{base}' opened non-standard external port {rport}",
+                        pname=base,
+                        cmdline=args_s,
+                    )
+
+    # Prune old dedup entries
+    if len(_LIVE_SEC_LOGGED) > 256:
+        for k, ts_v in list(_LIVE_SEC_LOGGED.items()):
+            if (now_m - ts_v) > 300.0:
+                _LIVE_SEC_LOGGED.pop(k, None)
+
+    _LIVE_SEC_CACHE = (now_m, live_alerts[:20])
+    return list(live_alerts[:20])
 
 
 # ---------------------------------------------------------------------------
@@ -2958,6 +4362,16 @@ def run_shim(job_dir: Path) -> int:
     for k, v in secret_env.items():
         main_env[str(k)] = str(v)
 
+    state_root_dir = Path(spec.get("state_dir") or str(job_dir.parent.parent))
+    shield_enabled = bool(spec.get("shield_enabled", True))
+    net_policy = str(spec.get("net_policy") or "monitor").strip().lower()
+    if net_policy not in VALID_NET_POLICIES:
+        net_policy = "monitor"
+    net_allow_hosts = list(spec.get("net_allow_hosts") or [])
+    deny_paths = _shield_sensitive_paths(spec.get("extra_deny_paths") or ())
+    job_agent_name = str(spec.get("agent_name") or "human")
+    job_cmd_display = str(spec.get("command_display") or "")
+
     exit_code = 0
     error_detail = ""
     started = now_ts()
@@ -2967,6 +4381,71 @@ def run_shim(job_dir: Path) -> int:
     stop_flag_path = job_dir / "stop.flag"
     req_mem_bytes = int(spec.get("req_mem_bytes") or 0)
     win_job = _WinJobObject(mem_limit_bytes=req_mem_bytes, pinned_cpus=pinned_cpus) if IS_WINDOWS else None
+
+    egress_proxy: Optional[_EgressGuardProxy] = None
+    proxy_port = 0
+    if net_policy in ("monitor", "allowlist", "off"):
+        try:
+            egress_proxy = _EgressGuardProxy(
+                root=state_root_dir,
+                job_id=str(spec["job_id"]),
+                agent_name=job_agent_name,
+                command_display=job_cmd_display,
+                net_policy=net_policy,
+                allow_hosts=net_allow_hosts,
+                fallback_pid_fn=lambda: (active_child[0].pid if active_child[0] is not None else os.getpid()),
+            )
+            egress_proxy.start()
+            proxy_port = egress_proxy.port
+            proxy_url = f"http://127.0.0.1:{proxy_port}"
+            for env_d in (base_env, main_env):
+                env_d["HTTP_PROXY"] = proxy_url
+                env_d["HTTPS_PROXY"] = proxy_url
+                env_d["ALL_PROXY"] = proxy_url
+                env_d["http_proxy"] = proxy_url
+                env_d["https_proxy"] = proxy_url
+                env_d["all_proxy"] = proxy_url
+                env_d["NO_PROXY"] = "localhost,127.0.0.1,::1"
+                env_d["no_proxy"] = "localhost,127.0.0.1,::1"
+                env_d["CAPRUN_SHIELD"] = "1" if shield_enabled else "0"
+                env_d["CAPRUN_NET_POLICY"] = net_policy
+        except OSError:
+            egress_proxy = None
+            proxy_port = 0
+
+    sb_profile_path: Optional[Path] = None
+    ll_spec_path: Optional[Path] = None
+    linux_use_unshare = False
+    if sys.platform == "darwin" and (shield_enabled or net_policy in ("allowlist", "off")):
+        if Path("/usr/bin/sandbox-exec").is_file():
+            sb_profile_path = job_dir / "seatbelt.sb"
+            sb_txt = _build_macos_seatbelt_profile(
+                deny_paths,
+                shield_enabled=shield_enabled,
+                net_policy=net_policy,
+                proxy_port=proxy_port,
+            )
+            sb_profile_path.write_text(sb_txt, encoding="utf-8")
+            _chmod_safe(sb_profile_path, 0o600)
+    elif sys.platform == "linux" and (shield_enabled or net_policy in ("allowlist", "off")):
+        abi_ll = _detect_linux_landlock_abi()
+        if abi_ll > 0 and (shield_enabled or (abi_ll >= 4 and net_policy in ("allowlist", "off"))):
+            ll_spec_path = job_dir / "landlock_spec.json"
+            _atomic_write_json(
+                ll_spec_path,
+                {
+                    "deny_paths": deny_paths,
+                    "exec_cwd": str(exec_cwd),
+                    "job_dir": str(job_dir),
+                    "shield_enabled": shield_enabled,
+                    "net_policy": net_policy,
+                    "proxy_port": proxy_port,
+                },
+                mode=0o600,
+            )
+        if net_policy == "off" and shutil.which("unshare"):
+            rc_u, _, _ = _run_cmd(["unshare", "--user", "--net", "true"], timeout=3.0)
+            linux_use_unshare = rc_u == 0
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         term_received[0] = True
@@ -3006,17 +4485,39 @@ def run_shim(job_dir: Path) -> int:
                     return 143
             time.sleep(0.1)
 
+    def _wrap_shield_cmd(cmd_arg: Any, shell: bool) -> Tuple[Any, bool]:
+        if sb_profile_path is not None:
+            inner = ["/bin/sh", "-c", str(cmd_arg)] if shell else [str(c) for c in cmd_arg]
+            return (["/usr/bin/sandbox-exec", "-f", str(sb_profile_path)] + inner, False)
+        if ll_spec_path is not None or linux_use_unshare:
+            inner = ["/bin/sh", "-c", str(cmd_arg)] if shell else [str(c) for c in cmd_arg]
+            wrapped = list(inner)
+            if ll_spec_path is not None:
+                wrapped = [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "_landlock_exec",
+                    str(ll_spec_path),
+                    "--",
+                ] + wrapped
+            if linux_use_unshare:
+                wrapped = ["unshare", "--user", "--net", "--"] + wrapped
+            return (wrapped, False)
+        return (cmd_arg, shell)
+
     def _exec_step(cmd_arg: Any, cwd_p: Path, step_env: Dict[str, str], shell: bool = False) -> int:
+        run_cmd, run_shell = _wrap_shield_cmd(cmd_arg, shell)
+        log_off_before = log_path.stat().st_size if log_path.is_file() else 0
         popen_extra: Dict[str, Any] = {}
         if IS_WINDOWS:
             popen_extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if redirect_to_file:
             with open(log_path, "ab") as lf:
                 proc = subprocess.Popen(
-                    cmd_arg,
+                    run_cmd,
                     cwd=str(cwd_p),
                     env=step_env,
-                    shell=shell,
+                    shell=run_shell,
                     stdout=lf,
                     stderr=subprocess.STDOUT,
                     **popen_extra,
@@ -3026,19 +4527,30 @@ def run_shim(job_dir: Path) -> int:
                 active_child[0] = proc
                 rc = _wait_child(proc)
                 active_child[0] = None
-                return rc
-        proc = subprocess.Popen(
-            cmd_arg,
-            cwd=str(cwd_p),
-            env=step_env,
-            shell=shell,
-            **popen_extra,
-        )
-        if win_job is not None:
-            win_job.assign(getattr(proc, "_handle", None))
-        active_child[0] = proc
-        rc = _wait_child(proc)
-        active_child[0] = None
+        else:
+            proc = subprocess.Popen(
+                run_cmd,
+                cwd=str(cwd_p),
+                env=step_env,
+                shell=run_shell,
+                **popen_extra,
+            )
+            if win_job is not None:
+                win_job.assign(getattr(proc, "_handle", None))
+            active_child[0] = proc
+            rc = _wait_child(proc)
+            active_child[0] = None
+        if shield_enabled or net_policy in ("allowlist", "off"):
+            _scan_log_for_kernel_shield_denials(
+                state_root_dir,
+                log_path,
+                log_off_before,
+                job_id=str(spec["job_id"]),
+                agent_name=job_agent_name,
+                command_display=job_cmd_display,
+                shield_enabled=shield_enabled,
+                net_policy=net_policy,
+            )
         return rc
 
     try:
@@ -3086,6 +4598,13 @@ def run_shim(job_dir: Path) -> int:
     except Exception as exc:
         exit_code = 1
         error_detail = f"shim exception: {exc}"
+    finally:
+        if egress_proxy is not None:
+            egress_proxy.stop()
+        if sb_profile_path is not None:
+            _unlink_quiet(sb_profile_path)
+        if ll_spec_path is not None:
+            _unlink_quiet(ll_spec_path)
 
     peak_mem = 0
     oom_delta = 0
@@ -3163,6 +4682,9 @@ def launch_job(
 
     shim_spec = {
         "job_id": job_id,
+        "state_dir": str(root),
+        "agent_name": str(job_row["agent_name"] or "human"),
+        "command_display": str(job_row["command_display"] or ""),
         "command": json.loads(job_row["command_json"]),
         "slot_root": str(slot_root),
         "exec_cwd": str(exec_cwd),
@@ -3179,6 +4701,10 @@ def launch_job(
         "verify_import": job_row["verify_import"],
         "artifacts_globs": json.loads(job_row["artifacts_globs_json"] or "[]"),
         "base_env": json.loads(job_row["base_env_json"] or "{}"),
+        "shield_enabled": bool(int(job_row["shield_enabled"])) if "shield_enabled" in job_row.keys() else True,
+        "net_policy": str(job_row["net_policy"] or "monitor") if "net_policy" in job_row.keys() else "monitor",
+        "net_allow_hosts": json.loads(job_row["net_allow_hosts_json"] or "[]") if "net_allow_hosts_json" in job_row.keys() else [],
+        "extra_deny_paths": json.loads(job_row["extra_deny_paths_json"] or "[]") if "extra_deny_paths_json" in job_row.keys() else [],
         "own_cgroup": (launcher == "systemd"),
         "shim_manages_log": (launcher != "systemd"),
     }
@@ -3469,6 +4995,8 @@ def _row_to_job_dict(row: sqlite3.Row, *, public: bool = False) -> Dict[str, Any
         "req_gpu_indices": json.loads(row["req_gpu_indices_json"] or "[]"),
         "timeout_s": int(row["timeout_s"]),
         "launcher": row["launcher"],
+        "shield_enabled": bool(int(row["shield_enabled"])) if "shield_enabled" in row.keys() else True,
+        "net_policy": str(row["net_policy"] or "monitor") if "net_policy" in row.keys() else "monitor",
         "state": row["state"],
         "cancel_requested": bool(row["cancel_requested"]),
         "wait_reason": row["wait_reason"],
@@ -4423,7 +5951,9 @@ def action_doctor(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
     gpus, _ = read_nvidia_gpus()
     conn = open_db(root)
     budget = get_host_budget(conn, total_cpu, total_ram)
+    shield_cfg = get_shield_config(conn)
     conn.close()
+    shield_info = _detect_shield_enforcement()
     warnings: List[str] = []
     if sys.platform == "linux":
         if not sd["available"]:
@@ -4456,6 +5986,8 @@ def action_doctor(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
             if sd["available"]
             else ("hard (win32 job object)" if IS_WINDOWS else "soft (posix watchdog)")
         ),
+        "shield": shield_info,
+        "shield_config": shield_cfg,
         "systemd": sd,
         "cpu_logical": total_cpu,
         "cpu_physical_groups": len(cpu_groups),
@@ -4626,6 +6158,20 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     # Capture safe whitelisted base env from current process
     base_env = {k: os.environ[k] for k in SAFE_BASE_ENV_KEYS if k in os.environ}
 
+    shield_cfg = get_shield_config(conn)
+    shield_enabled = bool(req["shield_enabled"]) if req.get("shield_enabled") is not None else bool(shield_cfg["enabled"])
+    raw_net_pol = str(req.get("net_policy") or "").strip().lower()
+    net_policy = raw_net_pol if raw_net_pol in VALID_NET_POLICIES else str(shield_cfg["net_policy"])
+    req_allow = req.get("net_allow_hosts") or []
+    merged_allow: List[str] = []
+    for h_item in list(shield_cfg["allow_hosts"]) + (list(req_allow) if isinstance(req_allow, list) else []):
+        hs = str(h_item or "").strip().lower()
+        if hs and hs not in merged_allow:
+            merged_allow.append(hs)
+    merged_allow = merged_allow[:128]
+    raw_extra_deny = req.get("extra_deny_paths") or []
+    extra_deny_paths = [str(p).strip() for p in raw_extra_deny if isinstance(p, str) and str(p).strip()][:32]
+
     # Write secrets BEFORE DB INSERT commit (cleaned up on rollback in except!) so dispatcher never races ahead
     env_secrets = req.get("env_secrets") or {}
     if env_secrets:
@@ -4643,6 +6189,7 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 shared_links_json, base_env_json, locks_json, setup_cmd, verify_import,
                 artifacts_globs_json, req_cpu, req_mem_bytes, req_gpu_count,
                 req_gpu_mem_bytes, req_gpu_indices_json, timeout_s, launcher,
+                shield_enabled, net_policy, net_allow_hosts_json, extra_deny_paths_json,
                 state, created_at
             ) VALUES (
                 ?, ?, ?, ?, ?,
@@ -4650,6 +6197,7 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 'queued', ?
@@ -4686,6 +6234,10 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 json.dumps(req_gpu_indices),
                 timeout_s,
                 launcher,
+                1 if shield_enabled else 0,
+                net_policy,
+                json.dumps(merged_allow),
+                json.dumps(extra_deny_paths),
                 now_ts(),
             ),
         )
@@ -5009,6 +6561,30 @@ def build_status_snapshot(
         }
         for e in event_rows
     ]
+
+    live_sec_alerts = detect_live_security_alerts(root, conn, detected_agents, pre_snap)
+    shield_cfg = get_shield_config(conn)
+    sec_rows = conn.execute("SELECT * FROM security_events ORDER BY id DESC LIMIT 40").fetchall()
+    sec_events = [
+        {
+            "id": int(sr["id"]),
+            "ts": float(sr["ts"]),
+            "severity": sr["severity"],
+            "category": sr["category"],
+            "action": sr["action"],
+            "source": sr["source"],
+            "agent_name": sr["agent_name"],
+            "job_id": sr["job_id"],
+            "pid": sr["pid"],
+            "process_name": sr["process_name"],
+            "cmdline": sr["cmdline"],
+            "target": sr["target"],
+            "detail": sr["detail"],
+        }
+        for sr in sec_rows
+    ]
+    blocked_cnt = int(conn.execute("SELECT COUNT(*) FROM security_events WHERE action = 'blocked'").fetchone()[0])
+    alert_cnt = int(conn.execute("SELECT COUNT(*) FROM security_events WHERE action = 'detected'").fetchone()[0])
     conn.close()
 
     return {
@@ -5046,6 +6622,16 @@ def build_status_snapshot(
         "queued": queued_jobs,
         "recent": recent_jobs,
         "events": events,
+        "security": {
+            "enforcement": _detect_shield_enforcement(),
+            "default_shield": bool(shield_cfg["enabled"]),
+            "default_net_policy": str(shield_cfg["net_policy"]),
+            "allow_hosts": list(shield_cfg["allow_hosts"]),
+            "blocked_count": blocked_cnt,
+            "alert_count": alert_cnt,
+            "live_alerts": live_sec_alerts,
+            "events": sec_events,
+        },
     }
 
 
@@ -5297,6 +6883,10 @@ def action_retry_job(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         "gpu_indices": json.loads(row["req_gpu_indices_json"] or "[]"),
         "timeout": int(row["timeout_s"] or 3600),
         "preset": str(row["preset"] or ""),
+        "shield_enabled": bool(int(row["shield_enabled"])) if "shield_enabled" in row.keys() else True,
+        "net_policy": str(row["net_policy"] or "monitor") if "net_policy" in row.keys() else "monitor",
+        "net_allow_hosts": json.loads(row["net_allow_hosts_json"] or "[]") if "net_allow_hosts_json" in row.keys() else [],
+        "extra_deny_paths": json.loads(row["extra_deny_paths_json"] or "[]") if "extra_deny_paths_json" in row.keys() else [],
         "wait_s": 0,
         "allow_no_linger": True,
         "agent_name": str(row["agent_name"] or "human"),
@@ -5700,6 +7290,97 @@ def action_list_dirs(_root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     return {"ok": True, "path": str(cur), "parent": parent, "dirs": dirs, "truncated": truncated}
 
 
+def action_security_events(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
+    limit = min(200, max(1, int(req.get("limit") or 50)))
+    conn = open_db(root)
+    _ingest_hook_security_events(root, conn)
+    rows = conn.execute("SELECT * FROM security_events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    shield_cfg = get_shield_config(conn)
+    conn.close()
+    events = [
+        {
+            "id": int(r["id"]),
+            "ts": float(r["ts"]),
+            "severity": r["severity"],
+            "category": r["category"],
+            "action": r["action"],
+            "source": r["source"],
+            "agent_name": r["agent_name"],
+            "job_id": r["job_id"],
+            "pid": r["pid"],
+            "process_name": r["process_name"],
+            "cmdline": r["cmdline"],
+            "target": r["target"],
+            "detail": r["detail"],
+        }
+        for r in rows
+    ]
+    return {
+        "ok": True,
+        "enforcement": _detect_shield_enforcement(),
+        "config": shield_cfg,
+        "events": events,
+    }
+
+
+def action_clear_security_events(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
+    conn = open_db(root)
+    conn.execute("BEGIN IMMEDIATE")
+    cur = conn.execute("DELETE FROM security_events")
+    removed = cur.rowcount
+    conn.execute("COMMIT")
+    conn.close()
+    _LIVE_SEC_LOGGED.clear()
+    return {"ok": True, "removed": max(0, int(removed))}
+
+
+def action_set_shield_config(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
+    conn = open_db(root)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if "enabled" in req and req["enabled"] is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('shield_enabled', ?)",
+                ("1" if bool(req["enabled"]) else "0",),
+            )
+        if "net_policy" in req and req["net_policy"] is not None:
+            pol = str(req["net_policy"]).strip().lower()
+            if pol not in VALID_NET_POLICIES:
+                conn.execute("ROLLBACK")
+                conn.close()
+                return {"ok": False, "error": f"Invalid net_policy {pol!r}; expected one of {sorted(VALID_NET_POLICIES)}"}
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('shield_net_policy', ?)", (pol,))
+        if "allow_hosts" in req and req["allow_hosts"] is not None:
+            raw_ah = req["allow_hosts"]
+            if not isinstance(raw_ah, list):
+                conn.execute("ROLLBACK")
+                conn.close()
+                return {"ok": False, "error": "allow_hosts must be a list of hostnames"}
+            clean_ah: List[str] = []
+            for item in raw_ah[:64]:
+                hs = str(item or "").strip().lower()
+                if hs and not any(ch.isspace() for ch in hs) and hs not in clean_ah:
+                    clean_ah.append(hs)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('shield_allow_hosts', ?)",
+                (json.dumps(clean_ah),),
+            )
+        cfg = get_shield_config(conn)
+        log_event(
+            conn,
+            "shield_updated",
+            f"Security Shield policy updated: vault={'on' if cfg['enabled'] else 'off'}, net={cfg['net_policy']}",
+            agent_name="human-ui",
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        conn.close()
+        raise
+    conn.close()
+    return {"ok": True, "config": cfg, "enforcement": _detect_shield_enforcement()}
+
+
 def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:
     handlers = {
         "doctor": action_doctor,
@@ -5715,6 +7396,9 @@ def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:
         "control_agent": action_control_agent,
         "probe_launch": action_probe_launch,
         "list_dirs": action_list_dirs,
+        "security_events": action_security_events,
+        "clear_security_events": action_clear_security_events,
+        "set_shield_config": action_set_shield_config,
         "gc": action_gc,
     }
     fn = handlers.get(action)
@@ -5723,13 +7407,50 @@ def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:
     return fn(root, req)
 
 
+def _run_landlock_exec(raw_args: Sequence[str]) -> int:
+    """Single-threaded exec wrapper: applies Linux Landlock LSM rules, then execvpe()s the target command."""
+    if len(raw_args) < 3 or "--" not in raw_args:
+        sys.stderr.write("_landlock_exec requires <spec_path> -- <cmd...>\n")
+        return 2
+    spec_path = Path(raw_args[0])
+    sep_idx = list(raw_args).index("--")
+    cmd_argv = list(raw_args[sep_idx + 1 :])
+    if not cmd_argv:
+        sys.stderr.write("_landlock_exec missing target command\n")
+        return 2
+    try:
+        ll = json.loads(spec_path.read_text(encoding="utf-8"))
+        _apply_linux_landlock(
+            ll.get("deny_paths") or (),
+            Path(ll.get("exec_cwd") or "."),
+            Path(ll.get("job_dir") or "."),
+            shield_enabled=bool(ll.get("shield_enabled", True)),
+            net_policy=str(ll.get("net_policy") or "monitor"),
+            proxy_port=int(ll.get("proxy_port") or 0),
+        )
+    except Exception as exc:
+        sys.stderr.write(f"[caprun-shield] landlock warning: {exc}\n")
+    try:
+        os.execvpe(cmd_argv[0], cmd_argv, os.environ)
+    except FileNotFoundError:
+        sys.stderr.write(f"[caprun] command not found: {cmd_argv[0]}\n")
+        return 127
+    except OSError as exc:
+        sys.stderr.write(f"[caprun] exec failed for {cmd_argv[0]}: {exc}\n")
+        return 126
+    return 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     os.umask(0o077)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "_landlock_exec":
+        return _run_landlock_exec(raw_argv[1:])
     parser = argparse.ArgumentParser(prog="caprun-worker")
     parser.add_argument("--state-dir", default=None)
     parser.add_argument("action")
     parser.add_argument("extra", nargs="*")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     root = state_root(args.state_dir)
 
     if args.action == "_dispatch":
