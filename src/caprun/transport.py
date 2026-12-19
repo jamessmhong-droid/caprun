@@ -39,31 +39,52 @@ def _worker_source_and_hash() -> Tuple[bytes, str]:
     return (raw, sha)
 
 
+def _subproc_win_kw() -> Dict[str, Any]:
+    if IS_WINDOWS:
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 def parse_ssh_uri(target_uri: str) -> Tuple[str, Optional[int]]:
-    """Parse 'ssh://[user@]host[:port]' safely and reject option injection."""
+    """Parse 'ssh://[user@]host[:port]' safely (including IPv6 '[::1]:2222') and reject option injection."""
     if not target_uri.startswith("ssh://"):
         raise TransportError(f"Unsupported target URI scheme: {target_uri!r} (expected 'local' or 'ssh://...')")
     rest = target_uri[len("ssh://") :].strip()
     if not rest or "/" in rest:
         raise TransportError(f"Invalid SSH target URI: {target_uri!r}")
 
+    user_prefix = ""
+    host_port = rest
+    if "@" in rest:
+        user_part, host_port = rest.rsplit("@", 1)
+        if not user_part or user_part.startswith("-"):
+            raise TransportError(f"Invalid SSH username in {target_uri!r}")
+        user_prefix = user_part + "@"
+
     port: Optional[int] = None
-    host = rest
-    # Split optional :port (handling IPv6 brackets [::1]:2222)
-    if rest.startswith("["):
-        if "]:" in rest:
-            host_part, port_part = rest.rsplit("]:", 1)
-            host = host_part + "]"
+    host_only = host_port
+    if host_port.startswith("["):
+        if "]:" in host_port:
+            h_inner, port_part = host_port.rsplit("]:", 1)
+            host_only = h_inner[1:]
             if not port_part.isdigit():
                 raise TransportError(f"Invalid SSH port in {target_uri!r}")
             port = int(port_part)
-    elif ":" in rest:
-        host_part, port_part = rest.rsplit(":", 1)
+        elif host_port.endswith("]"):
+            host_only = host_port[1:-1]
+        else:
+            raise TransportError(f"Malformed bracketed IPv6 host in {target_uri!r}")
+    elif host_port.count(":") == 1:
+        h_part, port_part = host_port.rsplit(":", 1)
         if port_part.isdigit():
-            host = host_part
+            host_only = h_part
             port = int(port_part)
+    elif host_port.count(":") >= 2:
+        # Unbracketed IPv6 literal (e.g. ssh://::1 or ssh://fe80::1%en8) — keep as literal without port
+        host_only = host_port
 
-    if not host or host.startswith("-") or not HOST_RE.fullmatch(host):
+    host = user_prefix + host_only
+    if not host_only or host.startswith("-") or not HOST_RE.fullmatch(host):
         raise TransportError(f"Invalid or unsafe SSH host: {host!r}")
     if port is not None and not (1 <= port <= 65535):
         raise TransportError(f"SSH port out of range: {port}")
@@ -166,7 +187,7 @@ class TargetTransport:
             "d.mkdir(parents=True,exist_ok=True); "
             "raw=sys.stdin.buffer.read(); "
             f"assert len(raw)=={expected_len}, f'TRUNC:{{len(raw)}}!={expected_len}'; "
-            f"tmp=d/'.worker-{sha}.tmp'; "
+            f"tmp=d/f'.worker-{sha}-{{os.getpid()}}.tmp'; "
             "tmp.write_bytes(raw); "
             f"os.replace(tmp, d/'worker-{sha}.py'); "
             f"print({SENTINEL_OK!r})"
@@ -218,6 +239,7 @@ class TargetTransport:
                 stderr=subprocess.PIPE,
                 timeout=15.0,
                 check=False,
+                **_subproc_win_kw(),
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             raise TransportError(f"SSH connection to {self.ssh_host} failed: {exc}") from exc
@@ -258,6 +280,7 @@ class TargetTransport:
                 stderr=subprocess.PIPE,
                 timeout=45.0,
                 check=False,
+                **_subproc_win_kw(),
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             raise TransportError(f"SSH worker upload to {self.ssh_host} failed: {exc}") from exc
@@ -272,6 +295,7 @@ class TargetTransport:
                 stderr=subprocess.PIPE,
                 timeout=10.0,
                 check=False,
+                **_subproc_win_kw(),
             )
             if probe.returncode == 0 and "CAPRUN_WIN32" in probe.stdout.decode("utf-8", errors="replace"):
                 self._remote_is_windows = True
@@ -301,6 +325,7 @@ class TargetTransport:
                     stderr=subprocess.PIPE,
                     timeout=15.0,
                     check=False,
+                    **_subproc_win_kw(),
                 )
             except (subprocess.TimeoutExpired, OSError) as exc:
                 raise TransportError(f"SSH connection to Windows host {self.ssh_host} failed: {exc}") from exc
@@ -316,6 +341,7 @@ class TargetTransport:
                 stderr=subprocess.PIPE,
                 timeout=45.0,
                 check=False,
+                **_subproc_win_kw(),
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             raise TransportError(f"SSH worker upload to Windows host {self.ssh_host} failed: {exc}") from exc
@@ -354,6 +380,7 @@ class TargetTransport:
                     stderr=subprocess.PIPE,
                     timeout=timeout,
                     check=False,
+                    **_subproc_win_kw(),
                 )
             except subprocess.TimeoutExpired as exc:
                 raise TransportError(
@@ -436,6 +463,8 @@ class TargetTransport:
             if rc != 0:
                 err_file.seek(0)
                 err_tail = err_file.read(4096).decode("utf-8", errors="replace").strip()
+                if "No such file" in err_tail or "can't open file" in err_tail or "FileNotFoundError" in err_tail:
+                    self._bootstrapped_rel_path = None
                 raise TransportError(f"Status stream ended (rc={rc}): {err_tail or 'connection closed'}")
         finally:
             try:

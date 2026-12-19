@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import os
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -283,14 +284,21 @@ class TestPosixLocalIntegration(unittest.TestCase):
                 )
             )
             conn = worker.open_db(root)
-            row = conn.execute("SELECT pid, pgid FROM jobs WHERE job_id = ?", (jid,)).fetchone()
+            row = conn.execute("SELECT launcher, unit_name, pid, pgid FROM jobs WHERE job_id = ?", (jid,)).fetchone()
             conn.close()
-            self.assertIsNotNone(row["pid"])
-            if sys.platform == "win32":
-                (root / "jobs" / jid / "stop.flag").write_text("stop\n", encoding="utf-8")
+            if row["launcher"] == "systemd":
+                self.assertTrue(row["unit_name"])
+                subprocess.run(
+                    ["systemctl", "--user", "kill", "-s", "SIGTERM", "--kill-who=main", row["unit_name"]],
+                    check=True,
+                )
             else:
-                import signal as _sig
-                os.kill(int(row["pid"]), _sig.SIGTERM)
+                self.assertIsNotNone(row["pid"])
+                if sys.platform == "win32":
+                    (root / "jobs" / jid / "stop.flag").write_text("stop\n", encoding="utf-8")
+                else:
+                    import signal as _sig
+                    os.kill(int(row["pid"]), _sig.SIGTERM)
 
             w = worker.handle_rpc("wait", {"job_id": jid, "timeout_s": 10.0}, root)
             self.assertEqual(w["state"], "failed")

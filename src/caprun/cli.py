@@ -166,6 +166,25 @@ def _print_json(data: Any) -> None:
     sys.stdout.flush()
 
 
+def _normalize_job_exit_code(res: Dict[str, Any]) -> int:
+    """Map job state + raw exit_code to a safe 0..255 POSIX process exit code (never silently 0 on failure!)."""
+    state = str(res.get("state") or "")
+    ec = res.get("exit_code")
+    if state == "succeeded":
+        return 0
+    if isinstance(ec, int):
+        if 1 <= ec <= 255:
+            return ec
+        if ec < 0:
+            code = 128 + abs(ec)
+            return code if 1 <= code <= 255 else 1
+        if ec > 255:
+            # Windows 32-bit NTSTATUS (e.g. 0xC0000000) can wrap to 0 under modulo 256!
+            low = ec & 0xFF
+            return low if low != 0 else 1
+    return 1
+
+
 def _print_job_summary(res: Dict[str, Any], target_alias: str) -> None:
     jid = res.get("job_id", "?")
     state = res.get("state", "?")
@@ -351,7 +370,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     env_cfg = cfg.get("env") or {}
     setup_cmd = args.setup if args.setup is not None else str(env_cfg.get("setup") or "")
     verify_import = str(env_cfg.get("verify_import") or "")
-    env_secrets = resolve_env_passthrough(cfg, extra_names=args.env_pass)
+    env_secrets = resolve_env_passthrough(cfg, extra_names=args.env_pass, is_remote=(target_uri != "local"))
     shared_links = resolve_shared_links(cfg, target_alias, target_uri)
 
     snap_cfg = cfg.get("snapshot") or {}
@@ -367,7 +386,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     git_branch = ""
     git_commit = ""
     git_dirty = False
-    exec_cwd_fallback = str(cwd) if (use_slot or target_uri == "local") else ""
+    exec_cwd_fallback = str(cwd) if target_uri == "local" else ""
     if not use_slot and target_uri != "local":
         sys.stderr.write(
             "[caprun] note: --no-snapshot on remote target runs in an isolated remote scratch dir "
@@ -427,6 +446,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         "gpu_indices": [int(x) for x in (args.gpu_index or [])],
         "timeout": timeout,
         "preset": args.preset or "",
+        "is_local": (target_uri == "local"),
+        "clamp_cpu": bool(args.preset and args.cpu is None),
+        "clamp_mem": bool(args.preset and args.mem is None),
         "wait_s": wait_s,
         "agent_name": ident["agent_name"],
         "agent_id": ident["agent_id"],
@@ -436,7 +458,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Record job_id -> target BEFORE submit so SSH disconnect during inline wait never loses the target
     record_job_target(client_job_id, target_alias, target_uri)
     tr = TargetTransport(target_uri, state_dir=args.state_dir)
-    res = tr.call("submit", payload, timeout=max(60.0, wait_s + 30.0))
+    try:
+        res = tr.call("submit", payload, timeout=max(60.0, wait_s + 30.0))
+    except (TransportError, subprocess.TimeoutExpired):
+        tflag = f"-t {target_alias} " if target_alias != "local" else ""
+        sys.stderr.write(
+            f"[caprun] connection dropped while submitting/waiting; if accepted remotely, check with:\n"
+            f"  caprun wait {tflag}{client_job_id} | caprun logs {tflag}{client_job_id}\n"
+        )
+        raise
 
     if res.get("ok") and res.get("job_id") and res["job_id"] != client_job_id:
         record_job_target(res["job_id"], target_alias, target_uri)
@@ -447,6 +477,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         if not res.get("ok"):
             sys.stderr.write(f"[caprun] error: {res.get('error')}\n")
             return 1
+        if res.get("clamped_notice"):
+            sys.stderr.write(f"[caprun] note: preset '{args.preset}' clamped to target budget ({res['clamped_notice']}).\n")
         _print_job_summary(res, target_alias)
 
     if not res.get("ok"):
@@ -459,8 +491,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             f"(exiting {EX_TEMPFAIL}; run `caprun wait {res.get('job_id')[:8]}`).\n"
         )
         return EX_TEMPFAIL
-    ec = res.get("exit_code")
-    return int(ec) if isinstance(ec, int) else (0 if res.get("state") == "succeeded" else 1)
+    return _normalize_job_exit_code(res)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -488,6 +519,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     res = tr.call("status", req_s, timeout=20.0)
     if args.json:
         _print_json(res)
+    elif not res.get("ok"):
+        sys.stderr.write(f"[caprun] error: {res.get('error') or 'status failed'}\n")
+        return 1
     else:
         print(_render_status_table(res, target_alias))
     return 0 if res.get("ok") else 1
@@ -513,8 +547,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
     if not res.get("completed"):
         sys.stderr.write(f"[caprun] job {args.job_id} is still active after {args.timeout:.0f}s (exit {EX_TEMPFAIL}).\n")
         return EX_TEMPFAIL
-    ec = res.get("exit_code")
-    return int(ec) if isinstance(ec, int) else (0 if res.get("state") == "succeeded" else 1)
+    return _normalize_job_exit_code(res)
 
 
 def cmd_logs(args: argparse.Namespace) -> int:
@@ -525,8 +558,9 @@ def cmd_logs(args: argparse.Namespace) -> int:
     first = True
     try:
         while True:
+            used_tail = bool(first and args.tail is not None)
             payload: Dict[str, Any] = {"job_id": args.job_id, "offset": offset}
-            if first and args.tail is not None:
+            if used_tail:
                 payload["tail"] = args.tail
             res = tr.call("logs", payload, timeout=20.0)
             if not res.get("ok"):
@@ -541,7 +575,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
             offset = new_offset
             first = False
             # Drain all remaining bytes even on terminal jobs (>256KB logs!)
-            if res.get("truncated") and progressed and args.tail is None:
+            if res.get("truncated") and progressed and not used_tail:
                 continue
             if not args.follow or res.get("state") in TERMINAL_STATES:
                 break
@@ -608,7 +642,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
             dest = (out_dir / member.name).resolve()
             if not dest.is_relative_to(out_dir):
                 continue
-            if sys.version_info >= (3, 12):
+            if hasattr(tarfile, "data_filter"):
                 tf.extract(member, path=str(out_dir), filter="data")
             else:
                 tf.extract(member, path=str(out_dir))
@@ -628,6 +662,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(res)
         return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        sys.stderr.write(f"[caprun] error: {res.get('error') or 'doctor failed'}\n")
+        return 1
     print(f"caprun doctor — target={target_alias} ({target_uri})")
     print(f"  host:        {res.get('hostname')} ({res.get('platform')})")
     print(f"  python:      {res.get('python')}")
@@ -781,6 +818,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
             "mem": "128M",
             "timeout": "30s",
             "preset": "demo",
+            "is_local": (target_uri == "local"),
             "wait_s": 0,
             "agent_name": "claude",
             "agent_id": "claude-demo",
@@ -800,6 +838,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
             "mem": "64M",
             "timeout": "30s",
             "preset": "demo",
+            "is_local": (target_uri == "local"),
             "wait_s": 0,
             "agent_name": "codex",
             "agent_id": "codex-demo",

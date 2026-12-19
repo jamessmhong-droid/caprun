@@ -23,6 +23,7 @@ import urllib.parse
 import uuid
 import webbrowser
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -139,7 +140,8 @@ class TargetHub:
         with self._lock:
             snap = self._latest.get(target_alias) or {}
             agents = list(snap.get("detected_agents") or [])
-        is_local = target_alias == "local"
+            tr = self.transports.get(target_alias)
+        is_local = (not tr.is_remote) if tr is not None else (target_alias == "local")
         for a in agents:
             fp = str(a.get("cwd_path") or "").strip()
             if not fp or fp in seen:
@@ -160,12 +162,14 @@ class TargetHub:
             targets_meta = []
             for al, uri in self.targets:
                 h = (self._latest.get(al) or {}).get("host") or {}
+                t_tr = self.transports.get(al)
+                t_remote = bool(t_tr.is_remote) if t_tr is not None else (al != "local")
                 targets_meta.append(
                     {
                         "alias": al,
                         "uri": uri,
-                        "os": str(h.get("os") or ("local" if al == "local" else "")),
-                        "is_remote": al != "local",
+                        "os": str(h.get("os") or ("local" if not t_remote else "")),
+                        "is_remote": t_remote,
                         "ok": bool((self._latest.get(al) or {}).get("ok")),
                     }
                 )
@@ -285,6 +289,17 @@ class TargetHub:
         tr = TargetTransport(uri, state_dir=self.state_dir)
         stop_ev = threading.Event()
         with self._lock:
+            existing_tr2 = self.transports.get(alias_clean)
+            if existing_tr2 is not None:
+                if existing_tr2.target_uri == uri:
+                    return {
+                        "ok": True,
+                        "already": True,
+                        "alias": alias_clean,
+                        "uri": uri,
+                        "targets": [a for a, _ in self.targets],
+                    }
+                return {"ok": False, "error": f"Machine alias '{alias_clean}' already exists"}
             self.targets.append((alias_clean, uri))
             self.transports[alias_clean] = tr
             self._target_stops[alias_clean] = stop_ev
@@ -301,23 +316,27 @@ class TargetHub:
         return {"ok": True, "alias": alias_clean, "uri": uri, "targets": target_names}
 
     def remove_target(self, alias: str, *, persist: bool = True) -> Dict[str, Any]:
-        alias_clean = re.sub(r"[^A-Za-z0-9_-]", "", str(alias or "").strip())
-        if not alias_clean or alias_clean == "local":
+        raw_alias = str(alias or "").strip()
+        alias_clean = re.sub(r"[^A-Za-z0-9_-]", "", raw_alias)
+        if not raw_alias or raw_alias == "local" or alias_clean == "local":
             return {"ok": False, "error": "Cannot remove the local machine"}
         with self._lock:
-            ev = self._target_stops.pop(alias_clean, None)
+            key = raw_alias if raw_alias in self.transports else (alias_clean if alias_clean in self.transports else "")
+            if not key:
+                return {"ok": False, "error": f"Unknown machine: {raw_alias!r}"}
+            ev = self._target_stops.pop(key, None)
             if ev is not None:
                 ev.set()
-            self.transports.pop(alias_clean, None)
-            self._latest.pop(alias_clean, None)
-            self.targets = [(a, u) for a, u in self.targets if a != alias_clean]
+            self.transports.pop(key, None)
+            self._latest.pop(key, None)
+            self.targets = [(a, u) for a, u in self.targets if a != key]
             target_names = [a for a, _ in self.targets]
-        if persist:
+        if persist and re.fullmatch(r"[A-Za-z0-9_-]+", key):
             try:
-                remove_target_from_user_config(alias_clean)
+                remove_target_from_user_config(key)
             except ConfigError as exc:
                 return {"ok": False, "error": str(exc)}
-        return {"ok": True, "alias": alias_clean, "targets": target_names}
+        return {"ok": True, "alias": key, "targets": target_names}
 
     def _poll_loop(self, alias: str, uri: str, tr: TargetTransport, stop_ev: threading.Event) -> None:
         backoff = 1.5
@@ -362,6 +381,8 @@ class TargetHub:
                 copy_s = dict(snap)
                 rec = float(copy_s.get("received_at") or 0.0)
                 copy_s["age_s"] = round(max(0.0, now - rec), 1) if rec > 0 else 0.0
+                t_tr = self.transports.get(alias)
+                copy_s["is_remote"] = bool(t_tr.is_remote) if t_tr is not None else (alias != "local")
                 out_targets[alias] = copy_s
             return {"ts": now, "targets": out_targets}
 
@@ -519,10 +540,10 @@ class TargetHub:
             tr = self.transports.get(alias)
         if not tr:
             return {"ok": False, "error": f"Unknown target: {alias}"}
-        if tr.is_remote:
-            tr._ensure_remote_worker()
-        py_cmd = tr.remote_python if tr.is_remote else sys.executable
         try:
+            if tr.is_remote:
+                tr._ensure_remote_worker()
+            py_cmd = tr.remote_python if tr.is_remote else sys.executable
             good = tr.call(
                 "submit",
                 {
@@ -535,6 +556,7 @@ class TargetHub:
                     "mem": "128M",
                     "timeout": "30s",
                     "preset": "demo",
+                    "is_local": (not tr.is_remote),
                     "wait_s": 0,
                     "agent_name": "claude",
                     "agent_id": "claude-demo",
@@ -554,6 +576,7 @@ class TargetHub:
                     "mem": "64M",
                     "timeout": "30s",
                     "preset": "demo",
+                    "is_local": (not tr.is_remote),
                     "wait_s": 0,
                     "agent_name": "codex",
                     "agent_id": "codex-demo",
@@ -592,29 +615,59 @@ def make_handler(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _validate_request_security(self, *, require_csrf: bool = False) -> bool:
+        def _is_authenticated(self) -> bool:
+            hdr_tok = (self.headers.get("X-Caprun-Token") or "").strip()
+            if hdr_tok and hmac.compare_digest(hdr_tok, csrf_token):
+                return True
+            raw_cookie = self.headers.get("Cookie") or ""
+            if raw_cookie:
+                try:
+                    c = SimpleCookie()
+                    c.load(raw_cookie)
+                    morsel = c.get("caprun_session")
+                    if morsel and morsel.value and hmac.compare_digest(morsel.value, csrf_token):
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        def _reject(self, status: int, message: str, *, is_api: bool = False) -> None:
+            if is_api:
+                self._send_json(status, {"ok": False, "error": message})
+            else:
+                body = f"{status} {message}\n".encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Caprun-Server", "1")
+                self.end_headers()
+                self.wfile.write(body)
+
+        def _validate_request_security(self, *, require_csrf: bool = False, is_api: bool = False) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
             if not host:
-                self.send_error(HTTPStatus.BAD_REQUEST, "Missing Host header")
+                self._reject(HTTPStatus.BAD_REQUEST, "Missing Host header", is_api=is_api)
                 return False
             if host not in allowed_hosts:
-                self.send_error(HTTPStatus.FORBIDDEN, "Forbidden Host header")
+                self._reject(HTTPStatus.FORBIDDEN, "Forbidden Host header", is_api=is_api)
                 return False
             fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
             if fetch_site == "cross-site":
-                self.send_error(HTTPStatus.FORBIDDEN, "Cross-site requests blocked")
+                self._reject(HTTPStatus.FORBIDDEN, "Cross-site requests blocked", is_api=is_api)
                 return False
             if require_csrf:
                 if fetch_site and fetch_site != "same-origin":
-                    self.send_error(HTTPStatus.FORBIDDEN, "Same-origin required")
+                    self._reject(HTTPStatus.FORBIDDEN, "Same-origin required", is_api=is_api)
                     return False
                 origin = (self.headers.get("Origin") or "").strip().lower()
                 if origin and origin not in allowed_origins:
-                    self.send_error(HTTPStatus.FORBIDDEN, "Forbidden Origin header")
+                    self._reject(HTTPStatus.FORBIDDEN, "Forbidden Origin header", is_api=is_api)
                     return False
                 hdr_tok = (self.headers.get("X-Caprun-Token") or "").strip()
                 if not hdr_tok or not hmac.compare_digest(hdr_tok, csrf_token):
-                    self.send_error(HTTPStatus.FORBIDDEN, "Invalid session token")
+                    self._reject(HTTPStatus.FORBIDDEN, "Invalid session token", is_api=is_api)
                     return False
             return True
 
@@ -625,14 +678,15 @@ def make_handler(
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Caprun-Server", "1")
             self.end_headers()
             self.wfile.write(body)
 
         def do_POST(self) -> None:
             if read_only:
-                self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Read-only UI")
+                self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "Read-only UI"})
                 return
-            if not self._validate_request_security(require_csrf=True):
+            if not self._validate_request_security(require_csrf=True, is_api=True):
                 return
             parsed = urllib.parse.urlparse(self.path)
             allowed_post = {
@@ -653,14 +707,14 @@ def make_handler(
                 "/api/action/gc",
             }
             if parsed.path not in allowed_post:
-                self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
                 return
             try:
                 clen = int(self.headers.get("Content-Length") or "0")
             except ValueError:
                 clen = 0
             if clen < 0 or clen > 16384:
-                self.send_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"})
                 return
             raw = self.rfile.read(clen) if clen > 0 else b"{}"
             try:
@@ -867,10 +921,45 @@ def make_handler(
             self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed")
 
         def do_GET(self) -> None:
-            if not self._validate_request_security():
-                return
             parsed = urllib.parse.urlparse(self.path)
+            is_api = parsed.path.startswith("/api/")
+            if not self._validate_request_security(is_api=is_api):
+                return
             if parsed.path == "/":
+                qs = urllib.parse.parse_qs(parsed.query)
+                q_tok = (qs.get("token") or [""])[0].strip()
+                if q_tok and hmac.compare_digest(q_tok, csrf_token):
+                    self.send_response(HTTPStatus.FOUND)
+                    self.send_header("Location", "/")
+                    self.send_header(
+                        "Set-Cookie",
+                        f"caprun_session={csrf_token}; HttpOnly; SameSite=Strict; Path=/",
+                    )
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("X-Caprun-Server", "1")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if not self._is_authenticated():
+                    unauth = (
+                        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>caprun — Sign in required</title></head>"
+                        "<body>"
+                        "<h2>caprun — Local session token required</h2>"
+                        "<p>Open the startup URL printed by <code>caprun ui</code> (with <code>?token=...</code>) "
+                        "or click the <strong>caprun</strong> desktop app icon.</p>"
+                        "</body></html>"
+                    ).encode("utf-8")
+                    self.send_response(HTTPStatus.UNAUTHORIZED)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(unauth)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("X-Caprun-Server", "1")
+                    self.end_headers()
+                    self.wfile.write(unauth)
+                    return
+
                 nonce = secrets.token_urlsafe(16)
                 html = (
                     UI_HTML.replace("__CSP_NONCE__", nonce)
@@ -883,6 +972,7 @@ def make_handler(
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Caprun-Server", "1")
                 self.send_header(
                     "Content-Security-Policy",
                     (
@@ -892,6 +982,13 @@ def make_handler(
                 )
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            if is_api and not self._is_authenticated():
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"ok": False, "error": "Unauthorized — reload from the caprun startup URL or desktop app icon."},
+                )
                 return
 
             if parsed.path == "/api/snapshot":
@@ -914,6 +1011,9 @@ def make_handler(
                 return
 
             if parsed.path == "/api/launch/options":
+                if read_only:
+                    self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "Read-only UI"})
+                    return
                 qs = urllib.parse.parse_qs(parsed.query)
                 target = (qs.get("target") or ["local"])[0]
                 res = hub.probe_launch_options(target)
@@ -922,6 +1022,9 @@ def make_handler(
                 return
 
             if parsed.path == "/api/dirs":
+                if read_only:
+                    self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "Read-only UI"})
+                    return
                 qs = urllib.parse.parse_qs(parsed.query)
                 target = (qs.get("target") or ["local"])[0]
                 path = (qs.get("path") or [""])[0]
@@ -942,6 +1045,7 @@ def make_handler(
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "keep-alive")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Caprun-Server", "1")
                 self.end_headers()
                 q = hub.subscribe()
                 try:
@@ -963,9 +1067,15 @@ def make_handler(
                     hub.unsubscribe(q)
                 return
 
-            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+            self._reject(HTTPStatus.NOT_FOUND, "Not found", is_api=is_api)
 
     return CaprunUIHandler
+
+
+class _CaprunHTTPServer(ThreadingHTTPServer):
+    # On Windows, SO_REUSEADDR lets two processes bind the same port simultaneously!
+    allow_reuse_address = sys.platform != "win32"
+    caprun_auth_token: str = ""
 
 
 def create_ui_server(
@@ -976,18 +1086,18 @@ def create_ui_server(
     read_only: bool = False,
     auto_port: bool = False,
     custom_agents: Optional[List[Dict[str, str]]] = None,
-) -> Tuple[ThreadingHTTPServer, TargetHub, int]:
+) -> Tuple[_CaprunHTTPServer, TargetHub, int]:
     """Bind server FIRST, wire actual port into Host validator, THEN start TargetHub."""
     hub = TargetHub(targets, state_dir=state_dir, custom_agents=custom_agents)
     candidates = [port]
     if auto_port and port > 0:
         candidates.extend(range(port + 1, min(65535, port + 20)))
         candidates.append(0)
-    server: Optional[ThreadingHTTPServer] = None
+    server: Optional[_CaprunHTTPServer] = None
     last_exc: Optional[OSError] = None
     for cand in candidates:
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", cand), BaseHTTPRequestHandler)
+            server = _CaprunHTTPServer(("127.0.0.1", cand), BaseHTTPRequestHandler)
             break
         except OSError as exc:
             last_exc = exc
@@ -996,6 +1106,7 @@ def create_ui_server(
         raise last_exc
     actual_port = int(server.server_address[1])
     token = secrets.token_urlsafe(32)
+    server.caprun_auth_token = token
     server.RequestHandlerClass = make_handler(hub, actual_port, read_only=read_only, session_token=token)
     server.daemon_threads = True
     hub.start()
@@ -1030,19 +1141,21 @@ def run_ui_server(
         return 1
 
     url = f"http://127.0.0.1:{actual_port}"
+    token = server.caprun_auth_token
+    auth_url = f"{url}/?token={urllib.parse.quote(token)}"
     try:
-        register_live_ui(actual_port, url, state_dir=state_dir)
+        register_live_ui(actual_port, url, auth_token=token, state_dir=state_dir)
     except OSError:
         pass
     target_desc = ", ".join(f"{a} ({u})" for a, u in targets)
     mode_tag = "read-only" if read_only else "local control enabled"
     if auto_port and port > 0 and actual_port != port:
         print(f"[caprun] Port {port} is already in use — opened on {url} instead")
-    print(f"[caprun] Live Agent Board running at {url}")
+    print(f"[caprun] Live Agent Board running at {auth_url}")
     print(f"[caprun] Monitoring: {target_desc} ({mode_tag}, Ctrl+C to stop)", flush=True)
     if open_browser:
         try:
-            webbrowser.open(url)
+            webbrowser.open(auth_url)
         except Exception:
             pass
     try:

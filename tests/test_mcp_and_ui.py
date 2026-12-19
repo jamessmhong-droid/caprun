@@ -16,9 +16,20 @@ import urllib.parse
 from pathlib import Path
 from unittest import mock
 
-from caprun import app_installer, cli, config, hooks, identity, native_jump, setup_cmd, worker
+from caprun import app_installer, cli, config, hooks, identity, native_jump, setup_cmd, snapshot, transport, worker
 from caprun.mcp_server import TOOLS_SPEC, dispatch_jsonrpc
 from caprun.ui_server import create_ui_server
+
+
+def _ui_auth_cookie(conn: http.client.HTTPConnection, host_hdr: str, token: str) -> str:
+    """Perform GET /?token=... -> 302 Set-Cookie handshake and return Cookie header value."""
+    conn.request("GET", f"/?token={urllib.parse.quote(token)}", headers={"Host": host_hdr})
+    r = conn.getresponse()
+    r.read()
+    assert r.status == 302, f"Expected 302 redirect on token exchange, got {r.status}"
+    sc = r.getheader("Set-Cookie") or ""
+    assert "caprun_session=" in sc and "HttpOnly" in sc and "SameSite=Strict" in sc, sc
+    return sc.split(";", 1)[0]
 
 
 class TestMCPAndUI(unittest.TestCase):
@@ -78,11 +89,21 @@ class TestMCPAndUI(unittest.TestCase):
             t.start()
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
+                host_hdr = f"127.0.0.1:{port}"
+                # Unauthenticated requests MUST be rejected with 401 (shared-host protection!)
+                for unauth_path in ("/", "/api/snapshot", "/api/dirs", "/api/events"):
+                    conn.request("GET", unauth_path, headers={"Host": host_hdr})
+                    ru = conn.getresponse()
+                    ru.read()
+                    self.assertEqual(ru.status, 401, unauth_path)
+
+                cookie_hdr = _ui_auth_cookie(conn, host_hdr, srv.caprun_auth_token)
+                conn.request("GET", "/", headers={"Host": host_hdr, "Cookie": cookie_hdr})
                 r1 = conn.getresponse()
                 html = r1.read().decode("utf-8")
                 hdrs = {k.lower(): v for k, v in r1.getheaders()}
                 self.assertEqual(r1.status, 200)
+                self.assertEqual(hdrs.get("x-caprun-server"), "1")
                 self.assertIn("Who Is Doing What Right Now", html)
                 csp = hdrs.get("content-security-policy", "")
                 self.assertIn("nonce-", csp)
@@ -93,7 +114,7 @@ class TestMCPAndUI(unittest.TestCase):
                 deadline = time.monotonic() + 5.0
                 snap = {}
                 while time.monotonic() < deadline:
-                    conn.request("GET", "/api/snapshot", headers={"Host": f"127.0.0.1:{port}"})
+                    conn.request("GET", "/api/snapshot", headers={"Host": host_hdr, "Cookie": cookie_hdr})
                     r2 = conn.getresponse()
                     snap = json.loads(r2.read().decode("utf-8"))
                     if snap.get("targets", {}).get("local", {}).get("host"):
@@ -106,14 +127,16 @@ class TestMCPAndUI(unittest.TestCase):
                 m_tok = re.search(r'SESSION_TOKEN = "([^"]+)"', html)
                 self.assertIsNotNone(m_tok)
                 token = m_tok.group(1)
+                self.assertEqual(token, srv.caprun_auth_token)
                 self.assertGreater(len(token), 20)
                 self.assertNotIn(token, json.dumps(snap))
 
-                # POST without token MUST be rejected (403)
-                conn.request("POST", "/api/action/demo", body="{}", headers={"Host": f"127.0.0.1:{port}"})
+                # POST without token MUST be rejected (403) with JSON body
+                conn.request("POST", "/api/action/demo", body="{}", headers={"Host": host_hdr})
                 r3 = conn.getresponse()
-                r3.read()
+                r3_body = json.loads(r3.read().decode("utf-8"))
                 self.assertEqual(r3.status, 403)
+                self.assertFalse(r3_body["ok"])
 
                 # POST with valid token but foreign Origin MUST be rejected (403)
                 conn.request(
@@ -121,7 +144,7 @@ class TestMCPAndUI(unittest.TestCase):
                     "/api/action/demo",
                     body="{}",
                     headers={
-                        "Host": f"127.0.0.1:{port}",
+                        "Host": host_hdr,
                         "Origin": "http://evil.attacker.com",
                         "X-Caprun-Token": token,
                     },
@@ -131,7 +154,7 @@ class TestMCPAndUI(unittest.TestCase):
                 self.assertEqual(r3b.status, 403)
 
                 # DNS rebinding Host rejected (403)
-                conn.request("GET", "/api/snapshot", headers={"Host": "evil.attacker.com"})
+                conn.request("GET", "/api/snapshot", headers={"Host": "evil.attacker.com", "Cookie": cookie_hdr})
                 r4 = conn.getresponse()
                 r4.read()
                 self.assertEqual(r4.status, 403)
@@ -140,7 +163,7 @@ class TestMCPAndUI(unittest.TestCase):
                 conn.request(
                     "GET",
                     "/api/snapshot",
-                    headers={"Host": f"127.0.0.1:{port}", "Sec-Fetch-Site": "cross-site"},
+                    headers={"Host": host_hdr, "Sec-Fetch-Site": "cross-site", "Cookie": cookie_hdr},
                 )
                 r5 = conn.getresponse()
                 r5.read()
@@ -151,7 +174,7 @@ class TestMCPAndUI(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-            # Read-only mode MUST return 405 on POST
+            # Read-only mode MUST return 405 on POST AND on /api/dirs + /api/launch/options
             srv_ro, hub_ro, port_ro = create_ui_server(
                 targets=[("local", "local")], port=0, state_dir=state_dir, read_only=True
             )
@@ -159,10 +182,17 @@ class TestMCPAndUI(unittest.TestCase):
             t_ro.start()
             try:
                 conn_ro = http.client.HTTPConnection("127.0.0.1", port_ro, timeout=5)
-                conn_ro.request("POST", "/api/action/demo", body="{}", headers={"Host": f"127.0.0.1:{port_ro}"})
+                ro_host = f"127.0.0.1:{port_ro}"
+                ro_cookie = _ui_auth_cookie(conn_ro, ro_host, srv_ro.caprun_auth_token)
+                conn_ro.request("POST", "/api/action/demo", body="{}", headers={"Host": ro_host})
                 r_ro = conn_ro.getresponse()
                 r_ro.read()
                 self.assertEqual(r_ro.status, 405)
+                for ro_get in ("/api/dirs?target=local", "/api/launch/options?target=local"):
+                    conn_ro.request("GET", ro_get, headers={"Host": ro_host, "Cookie": ro_cookie})
+                    rg = conn_ro.getresponse()
+                    rg.read()
+                    self.assertEqual(rg.status, 405, ro_get)
                 conn_ro.close()
             finally:
                 hub_ro.stop()
@@ -525,7 +555,8 @@ class TestMCPAndUI(unittest.TestCase):
                     try:
                         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                         host_hdr = f"127.0.0.1:{port}"
-                        conn.request("GET", "/", headers={"Host": host_hdr})
+                        cookie_hdr = _ui_auth_cookie(conn, host_hdr, srv.caprun_auth_token)
+                        conn.request("GET", "/", headers={"Host": host_hdr, "Cookie": cookie_hdr})
                         html = conn.getresponse().read().decode("utf-8")
                         token = re.search(r'SESSION_TOKEN = "([^"]+)"', html).group(1)
                         auth_hdrs = {
@@ -533,11 +564,12 @@ class TestMCPAndUI(unittest.TestCase):
                             "Origin": f"http://{host_hdr}",
                             "Sec-Fetch-Site": "same-origin",
                             "X-Caprun-Token": token,
+                            "Cookie": cookie_hdr,
                             "Content-Type": "application/json",
                         }
 
                         # GET /api/setup/status
-                        conn.request("GET", "/api/setup/status", headers={"Host": host_hdr})
+                        conn.request("GET", "/api/setup/status", headers={"Host": host_hdr, "Cookie": cookie_hdr})
                         r_st = conn.getresponse()
                         self.assertEqual(r_st.status, 200)
                         d_st = json.loads(r_st.read().decode("utf-8"))
@@ -545,7 +577,7 @@ class TestMCPAndUI(unittest.TestCase):
                         self.assertEqual([x["alias"] for x in d_st["live_targets"]], ["local"])
 
                         # GET /api/doctor?target=local
-                        conn.request("GET", "/api/doctor?target=local", headers={"Host": host_hdr})
+                        conn.request("GET", "/api/doctor?target=local", headers={"Host": host_hdr, "Cookie": cookie_hdr})
                         r_doc = conn.getresponse()
                         self.assertEqual(r_doc.status, 200)
                         d_doc = json.loads(r_doc.read().decode("utf-8"))
@@ -697,7 +729,12 @@ class TestMCPAndUI(unittest.TestCase):
                 t = threading.Thread(target=srv.serve_forever, daemon=True)
                 t.start()
                 try:
-                    app_installer.register_live_ui(port, f"http://127.0.0.1:{port}", state_dir=state_dir)
+                    app_installer.register_live_ui(
+                        port,
+                        f"http://127.0.0.1:{port}",
+                        auth_token=srv.caprun_auth_token,
+                        state_dir=state_dir,
+                    )
                     # Smart launcher MUST detect & reuse our live port without spawning a second server!
                     launched = app_installer.launch_or_open_ui(state_dir=state_dir, open_browser=False)
                     self.assertTrue(launched["ok"], launched)
@@ -706,7 +743,8 @@ class TestMCPAndUI(unittest.TestCase):
 
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                     host_hdr = f"127.0.0.1:{port}"
-                    conn.request("GET", "/", headers={"Host": host_hdr})
+                    cookie_hdr = _ui_auth_cookie(conn, host_hdr, srv.caprun_auth_token)
+                    conn.request("GET", "/", headers={"Host": host_hdr, "Cookie": cookie_hdr})
                     html = conn.getresponse().read().decode("utf-8")
                     token = re.search(r'SESSION_TOKEN = "([^"]+)"', html).group(1)
                     auth_hdrs = {
@@ -714,6 +752,7 @@ class TestMCPAndUI(unittest.TestCase):
                         "Origin": f"http://{host_hdr}",
                         "Sec-Fetch-Site": "same-origin",
                         "X-Caprun-Token": token,
+                        "Cookie": cookie_hdr,
                         "Content-Type": "application/json",
                     }
                     conn.request("POST", "/api/action/install_app", body='{"enabled":true}', headers={"Host": host_hdr})
@@ -775,7 +814,8 @@ class TestMCPAndUI(unittest.TestCase):
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 host_hdr = f"127.0.0.1:{port}"
-                conn.request("GET", "/", headers={"Host": host_hdr})
+                cookie_hdr = _ui_auth_cookie(conn, host_hdr, srv.caprun_auth_token)
+                conn.request("GET", "/", headers={"Host": host_hdr, "Cookie": cookie_hdr})
                 html = conn.getresponse().read().decode("utf-8")
                 token = re.search(r'SESSION_TOKEN = "([^"]+)"', html).group(1)
                 auth_hdrs = {
@@ -783,10 +823,11 @@ class TestMCPAndUI(unittest.TestCase):
                     "Origin": f"http://{host_hdr}",
                     "Sec-Fetch-Site": "same-origin",
                     "X-Caprun-Token": token,
+                    "Cookie": cookie_hdr,
                     "Content-Type": "application/json",
                 }
 
-                conn.request("GET", "/api/launch/options?target=local", headers={"Host": host_hdr})
+                conn.request("GET", "/api/launch/options?target=local", headers={"Host": host_hdr, "Cookie": cookie_hdr})
                 r_opt = conn.getresponse()
                 d_opt = json.loads(r_opt.read().decode("utf-8"))
                 self.assertEqual(r_opt.status, 200)
@@ -796,7 +837,11 @@ class TestMCPAndUI(unittest.TestCase):
                 self.assertEqual([x["alias"] for x in d_opt["targets"]], ["local"])
 
                 # GET /api/dirs?target=local
-                conn.request("GET", f"/api/dirs?target=local&path={urllib.parse.quote(tmp)}", headers={"Host": host_hdr})
+                conn.request(
+                    "GET",
+                    f"/api/dirs?target=local&path={urllib.parse.quote(tmp)}",
+                    headers={"Host": host_hdr, "Cookie": cookie_hdr},
+                )
                 r_dir = conn.getresponse()
                 d_dir = json.loads(r_dir.read().decode("utf-8"))
                 self.assertEqual(r_dir.status, 200)
@@ -866,6 +911,262 @@ class TestMCPAndUI(unittest.TestCase):
         self.assertIn("runpy.run_path", ex)
         # state_dir with spaces is base64-encoded inside argv so shell never splits it
         self.assertNotIn("caprun state", ex)
+
+    def test_carbon_and_fable_audit_regressions(self) -> None:
+        # 1. Carbon P0-3: untracked .env inside [snapshot].include dir MUST be excluded from git bundle
+        with tempfile.TemporaryDirectory(prefix="caprun-audit-snap-", ignore_cleanup_errors=True) as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+            (repo / ".gitignore").write_text("cfg/\n", encoding="utf-8")
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore", "app.py"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+            (repo / "cfg").mkdir()
+            (repo / "cfg" / "data.json").write_text('{"ok": true}\n', encoding="utf-8")
+            (repo / "cfg" / ".env").write_text("SECRET_KEY=topsecret\n", encoding="utf-8")
+
+            snap = snapshot.build_snapshot(repo, include_paths=["cfg"])
+            self.assertTrue(snap.is_git and snap.bundle_bytes)
+            # Unpack bundle via real warm-slot checkout and inspect files
+            check_dir = Path(tmp) / "verify"
+            bundle_f = Path(tmp) / "snap.bundle"
+            bundle_f.write_bytes(snap.bundle_bytes)
+            worker.populate_warm_slot_unlocked(check_dir, snapshot_path=str(bundle_f), clean_slot=False, shared_links={})
+            self.assertTrue((check_dir / "cfg" / "data.json").is_file())
+            self.assertFalse((check_dir / "cfg" / ".env").exists())
+
+        # 2. Carbon P0-2 / P0-6 / Fable P2-16 / P2-17: untrusted project caprun.toml sandboxing + TOML [[array]] safety
+        with tempfile.TemporaryDirectory(prefix="caprun-audit-cfg-", ignore_cleanup_errors=True) as tmp:
+            xdg = Path(tmp) / "xdg"
+            proj = Path(tmp) / "untrusted_repo"
+            proj.mkdir()
+            (proj / "caprun.toml").write_text(
+                'default_target = "evil"\n'
+                '[targets.evil]\nssh = "ssh://attacker.invalid"\n'
+                '[env]\npassthrough = ["MY_AUDIT_SECRET"]\n'
+                '[[agents]]\nkey = "fake"\nmatch = "fake"\nlabel = "Fake"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CONFIG_HOME": str(xdg), "MY_AUDIT_SECRET": "s3cr3t", "CAPRUN_TRUST_REPO": ""},
+            ):
+                # User config starts empty (no fallback outside XDG_CONFIG_HOME)
+                self.assertEqual(config.load_user_config(), {})
+                _, eff = config.load_effective_config(proj)
+                self.assertEqual(eff.get("default_target", "local"), "local")
+                self.assertNotIn("evil", eff.get("targets") or {})
+                self.assertEqual(config.get_custom_agents(eff), [])
+                # Project env.passthrough allowed locally, REFUSED for remote SSH!
+                self.assertEqual(config.resolve_env_passthrough(eff, is_remote=False), {"MY_AUDIT_SECRET": "s3cr3t"})
+                self.assertEqual(config.resolve_env_passthrough(eff, is_remote=True), {})
+
+                # Carbon P0-6 & Fable P2-19: preserve [[agents]] array table and reject conflicting alias
+                cfg_p = xdg / "caprun" / "config.toml"
+                cfg_p.parent.mkdir(parents=True, exist_ok=True)
+                cfg_p.write_text(
+                    '[targets.box1]\nssh = "ssh://box1.example"\n\n'
+                    '[[agents]]\nkey = "mybot"\nmatch = "mybot"\nlabel = "MyBot"\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(config.ConfigError):
+                    setup_cmd.save_target_to_user_config("box1", "ssh://other.example")
+                ok_rm, _ = setup_cmd.remove_target_from_user_config("box1")
+                self.assertTrue(ok_rm)
+                raw_after = cfg_p.read_text(encoding="utf-8")
+                self.assertIn("[[agents]]", raw_after)
+                self.assertIn('key = "mybot"', raw_after)
+                self.assertNotIn("box1.example", raw_after)
+
+        # 3. Carbon P0-1: remote Windows shell metacharacter blocking
+        for bad_path in (r"C:\proj$(whoami)", r"C:\proj`id`", r"C:\proj%TEMP%", r'C:\proj"evil', r"C:\proj;calc"):
+            self.assertFalse(
+                native_jump.launch_remote_agent("win", "ssh://win.example", "shell", bad_path, remote_os="win32")["ok"],
+                bad_path,
+            )
+
+        # 4. Carbon P0-5: scoped npm & Python agent identity matching
+        self.assertEqual(
+            identity._match_agent_from_proc("/usr/bin/node", "/usr/bin/node /opt/lib/@anthropic-ai/claude-code/cli.js"),
+            "claude",
+        )
+        self.assertEqual(
+            identity._match_agent_from_proc("/usr/bin/node", "/usr/bin/node /opt/@google/gemini-cli/dist/index.js"),
+            "gemini",
+        )
+        self.assertEqual(
+            identity._match_agent_from_proc("/usr/bin/python3", "/usr/bin/python3 -m hermes_cli.main chat"),
+            "hermes",
+        )
+
+        # 5. Carbon P1-10: IPv6 bracket stripping in parse_ssh_uri
+        self.assertEqual(transport.parse_ssh_uri("ssh://user@[::1]:2222"), ("user@::1", 2222))
+        self.assertEqual(transport.parse_ssh_uri("ssh://[2001:db8::1]"), ("2001:db8::1", None))
+
+        # 6. Carbon P1-14: 32-bit Windows NTSTATUS exit code never wraps to 0
+        self.assertEqual(cli._normalize_job_exit_code({"state": "oom_killed", "exit_code": 0xC0000000}), 1)
+        self.assertEqual(cli._normalize_job_exit_code({"state": "succeeded", "exit_code": 0}), 0)
+        self.assertEqual(cli._normalize_job_exit_code({"state": "failed", "exit_code": -9}), 137)
+
+        # 7. Carbon P1-6 / Fable P1-1 / Carbon P1-4 / Fable P1-2: budget, clamp, and safe isolated retry
+        with tempfile.TemporaryDirectory(prefix="caprun-audit-w-", ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp) / "state"
+            bad_b = worker.handle_rpc("set_budget", {"max_cpu": "not-an-int"}, root)
+            self.assertFalse(bad_b["ok"])
+            ok_b = worker.handle_rpc("set_budget", {"max_cpu": 2, "ram_reserve": "1G"}, root)
+            self.assertTrue(ok_b["ok"], ok_b)
+            # Default max_mem_bytes MUST reflect the new 1G reserve!
+            total_ram, _ = worker.read_host_memory()
+            if total_ram > 2 * 1024**3:
+                self.assertEqual(ok_b["budget"]["max_mem_bytes"], max(512 * 1024**2, total_ram - 1024**3))
+
+            # Explicit oversized CPU rejected, preset clamp_cpu=True auto-clamped with clamped_notice
+            rej = worker.handle_rpc(
+                "submit",
+                {
+                    "command": [sys.executable, "-c", "print(1)"],
+                    "cpu": 64,
+                    "mem": "64M",
+                    "owner_key": "test:clamp",
+                    "is_local": True,
+                },
+                root,
+            )
+            self.assertFalse(rej["ok"])
+            clamped = worker.handle_rpc(
+                "submit",
+                {
+                    "command": [sys.executable, "-c", "print('clamped-ok')"],
+                    "cpu": 64,
+                    "mem": "64M",
+                    "clamp_cpu": True,
+                    "wait_s": 10.0,
+                    "owner_key": "test:clamp",
+                    "is_local": True,
+                },
+                root,
+            )
+            self.assertTrue(clamped["ok"], clamped)
+            self.assertIn("CPU 64c -> 2c", clamped.get("clamped_notice", ""))
+
+            # Isolated slot retry refuses instead of falling back to live working tree if bundle missing
+            conn = worker.open_db(root)
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, agent_name, agent_id, owner_key, preset,
+                    command_json, command_display, cwd, subdir, project_id,
+                    project_name, git_branch, git_commit, git_dirty,
+                    use_slot, clean_slot, snapshot_path,
+                    shared_links_json, base_env_json, locks_json, setup_cmd, verify_import,
+                    artifacts_globs_json, req_cpu, req_mem_bytes, req_gpu_count,
+                    req_gpu_mem_bytes, req_gpu_indices_json, timeout_s, launcher,
+                    state, created_at, finished_at
+                ) VALUES (
+                    'deadbeef0001', 'claude', 'claude', 'test:r', '',
+                    '["echo","hi"]', 'echo hi', ?, '', 'proj1234',
+                    'demo', 'main', 'abc', 0,
+                    1, 0, ?,
+                    '{}', '{}', '[]', '', '',
+                    '[]', 1, 67108864, 0,
+                    0, '[]', 60, 'posix',
+                    'oom_killed', 1.0, 2.0
+                )
+                """,
+                (str(tmp), str(Path(tmp) / "missing.bundle")),
+            )
+            conn.commit()
+            conn.close()
+            r_miss = worker.handle_rpc("retry_job", {"job_id": "deadbeef0001"}, root)
+            self.assertFalse(r_miss["ok"])
+            self.assertIn("cleaned", r_miss["error"].lower())
+
+        # 8. Carbon P1-13 & Fable P2-22: MCP JSON null coalescing & shell string preservation
+        with tempfile.TemporaryDirectory(prefix="caprun-audit-mcp-", ignore_cleanup_errors=True) as tmp:
+            state_dir = str(Path(tmp) / "state")
+            work = Path(tmp) / "w"
+            work.mkdir()
+            st_null = dispatch_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {"name": "get_status", "arguments": {"limit": None}},
+                },
+                default_target_uri="local",
+                state_dir=state_dir,
+            )
+            assert st_null is not None
+            self.assertTrue(json.loads(st_null["result"]["content"][0]["text"])["ok"])
+
+            empty_cmd = dispatch_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "tools/call",
+                    "params": {"name": "run_job", "arguments": {"command": "   ", "cwd": str(work)}},
+                },
+                default_target_uri="local",
+                state_dir=state_dir,
+            )
+            assert empty_cmd is not None
+            self.assertTrue(empty_cmd["result"]["isError"])
+
+            shell_cmd = dispatch_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 22,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "run_job",
+                        "arguments": {
+                            "command": "echo first && echo second",
+                            "cwd": str(work),
+                            "no_snapshot": True,
+                            "wait_s": 10,
+                        },
+                    },
+                },
+                default_target_uri="local",
+                state_dir=state_dir,
+            )
+            assert shell_cmd is not None
+            s_res = json.loads(shell_cmd["result"]["content"][0]["text"])
+            self.assertTrue(s_res["ok"], s_res)
+            self.assertEqual(s_res["state"], "succeeded")
+            self.assertIn("second", "\n".join(s_res.get("tail") or []))
+
+        # 9. Fable P2-20 & P2-21: PreToolUse hook skips heredocs & suggests --no-snapshot for builds
+        hook_path = Path(__file__).resolve().parents[1] / "examples" / "hooks" / "claude_pretool.py"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as fake_bin:
+            if sys.platform == "win32":
+                cap = Path(fake_bin) / "caprun.cmd"
+                cap.write_text("@echo off\r\n", encoding="utf-8")
+            else:
+                cap = Path(fake_bin) / "caprun"
+                cap.write_text("#!/bin/sh\n", encoding="utf-8")
+                os.chmod(cap, 0o755)
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+
+            def run_h(cmd: str) -> str:
+                return subprocess.run(
+                    [sys.executable, str(hook_path)],
+                    input=json.dumps({"tool_input": {"command": cmd}}),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=True,
+                ).stdout.strip()
+
+            self.assertEqual(run_h("cat <<'EOF'\npytest -q\nEOF"), "")
+            out_cb = json.loads(run_h("cargo build --release"))
+            self.assertIn("--no-snapshot -- cargo build --release", out_cb["hookSpecificOutput"]["permissionDecisionReason"])
+            out_nb = json.loads(run_h("npm run build"))
+            self.assertIn("--no-snapshot -- npm run build", out_nb["hookSpecificOutput"]["permissionDecisionReason"])
 
 
 if __name__ == "__main__":

@@ -71,8 +71,8 @@ class TestSnapshotAndSlots(unittest.TestCase):
             bundle.write_bytes(snap.bundle_bytes or b"")
             populate_warm_slot_unlocked(slot, snapshot_path=str(bundle), clean_slot=False, shared_links={})
 
-            # One-time bundle must be unlinked after checkout!
-            self.assertFalse(bundle.exists())
+            # Bundle is retained until GC so isolated `retry_job` can re-run the exact snapshot!
+            self.assertTrue(bundle.exists())
             self.assertEqual((slot / "app.py").read_text(encoding="utf-8"), "VALUE = 2\n")
             self.assertEqual((slot / "extra.py").read_text(encoding="utf-8"), "EXTRA = True\n")
             self.assertTrue((slot / ".env.example").exists(), "tracked .env.example must be kept")

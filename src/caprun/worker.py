@@ -430,6 +430,9 @@ def _run_cmd(
     input_bytes: Optional[bytes] = None,
 ) -> Tuple[int, str, str]:
     try:
+        run_kw: Dict[str, Any] = {}
+        if IS_WINDOWS:
+            run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = subprocess.run(
             list(cmd),
             input=input_bytes,
@@ -439,6 +442,7 @@ def _run_cmd(
             env=env,
             timeout=timeout,
             check=False,
+            **run_kw,
         )
         return (
             proc.returncode,
@@ -1222,8 +1226,13 @@ def pgid_is_alive(pgid: int) -> bool:
 # ---------------------------------------------------------------------------
 
 _DETECTED_CWD_CACHE: Dict[int, Tuple[float, str, str]] = {}
+_LINUX_CPU_PREV: Dict[int, Tuple[float, int]] = {}
+_WIN_CMDLINE_CACHE: Tuple[float, Dict[int, str]] = (0.0, {})
+_WIN_CPU_PREV: Dict[int, Tuple[float, int]] = {}
 _SENSITIVE_ARG_RE = re.compile(
-    r"((?:--?(?:api[-_]?key|token|secret|password|passwd|auth|bearer)[=\s]+)\S+|[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH)\s*=\S+)",
+    r"((?:--?[a-z0-9_-]*(?:api[-_]?key|token|secret|password|passwd|auth|bearer)[a-z0-9_-]*[=\s]+)\S+|"
+    r"Bearer\s+\S+|"
+    r"[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH)\s*=\S+)",
     re.IGNORECASE,
 )
 _DETECT_AGENT_META: Dict[str, Tuple[str, str]] = {
@@ -1526,23 +1535,27 @@ def _read_agent_cwds(pids: Sequence[int]) -> Tuple[Dict[int, str], Dict[int, str
         else:
             missing.append(p)
     if missing:
-        pid_arg = ",".join(str(p) for p in missing[:24])
-        rc, lout, _ = _run_cmd(["lsof", "-a", "-d", "cwd", "-Fn", "-p", pid_arg], env=_c_locale_env(), timeout=2.0)
-        cur_p = 0
         found_full: Dict[int, str] = {}
         found_name: Dict[int, str] = {}
-        if rc == 0:
-            for line in lout.splitlines():
-                if line.startswith("p") and line[1:].isdigit():
-                    cur_p = int(line[1:])
-                elif line.startswith("n") and cur_p:
-                    path_s = _decode_lsof_name(line[1:].strip())
-                    if path_s and path_s != "/":
-                        found_full[cur_p] = path_s
-                        if path_s == home_s:
-                            found_name[cur_p] = "~"
-                        else:
-                            found_name[cur_p] = os.path.basename(path_s.rstrip("/")) or path_s
+        # Process in batches of 24 and ALWAYS parse stdout even if lsof exits non-zero
+        # (1 root-owned or vanished PID causes lsof rc=1 while other PIDs print valid cwds!)
+        for start_i in range(0, len(missing), 24):
+            batch = missing[start_i : start_i + 24]
+            pid_arg = ",".join(str(p) for p in batch)
+            _rc, lout, _ = _run_cmd(["lsof", "-a", "-d", "cwd", "-Fn", "-p", pid_arg], env=_c_locale_env(), timeout=2.0)
+            cur_p = 0
+            if lout:
+                for line in lout.splitlines():
+                    if line.startswith("p") and line[1:].isdigit():
+                        cur_p = int(line[1:])
+                    elif line.startswith("n") and cur_p:
+                        path_s = _decode_lsof_name(line[1:].strip())
+                        if path_s and path_s != "/":
+                            found_full[cur_p] = path_s
+                            if path_s == home_s:
+                                found_name[cur_p] = "~"
+                            else:
+                                found_name[cur_p] = os.path.basename(path_s.rstrip("/")) or path_s
         for p in missing:
             fp = found_full.get(p, "")
             nm = found_name.get(p, "")
@@ -1646,6 +1659,82 @@ def _win_filetime_uptime_s(start_tok: str) -> int:
     return max(0, (now_ft - ct_ft) // 10_000_000)
 
 
+def _linux_proc_cpu_ticks(pid: int) -> Optional[int]:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        rp = raw.rfind(")")
+        if rp > 0:
+            fields = raw[rp + 2 :].split()
+            if len(fields) > 12:
+                return int(fields[11]) + int(fields[12])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _win_proc_cpu_100ns(pid: int) -> Optional[int]:
+    if not IS_WINDOWS or pid <= 0:
+        return None
+    try:
+        class FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        k32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+        ]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return None
+        try:
+            ct, et, kt, ut = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+            if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                k_val = (int(kt.dwHighDateTime) << 32) | int(kt.dwLowDateTime)
+                u_val = (int(ut.dwHighDateTime) << 32) | int(ut.dwLowDateTime)
+                return k_val + u_val
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return None
+    return None
+
+
+def _win_fetch_cmdlines_cached() -> Dict[int, str]:
+    """Fetch Windows process CommandLines in one hidden cached (4s) CIM query for Node/Python/LLM detection."""
+    global _WIN_CMDLINE_CACHE
+    if not IS_WINDOWS:
+        return {}
+    now = time.monotonic()
+    if (now - _WIN_CMDLINE_CACHE[0]) < 4.0 and _WIN_CMDLINE_CACHE[1]:
+        return _WIN_CMDLINE_CACHE[1]
+    ps = (
+        "Get-CimInstance Win32_Process | "
+        "Where-Object { $_.CommandLine } | "
+        "ForEach-Object { '{0}`t{1}' -f $_.ProcessId, ($_.CommandLine -replace '[\\r\\n]+',' ') }"
+    )
+    rc, out, _ = _run_cmd(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+        timeout=3.5,
+    )
+    cmap: Dict[int, str] = {}
+    if rc == 0 and out:
+        for line in out.splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) == 2 and parts[0].strip().isdigit():
+                cmap[int(parts[0].strip())] = parts[1].strip()
+    if cmap:
+        _WIN_CMDLINE_CACHE = (now, cmap)
+    return _WIN_CMDLINE_CACHE[1]
+
+
 def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, List[int]]]:
     """Single fast host process snapshot shared by agent & local-LLM detectors."""
     procs: Dict[int, Dict[str, Any]] = {}
@@ -1704,6 +1793,30 @@ def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Lis
                     k32.CloseHandle(snap)
         except Exception:
             return ({}, {})
+        # Enrich Windows snapshot with cached command lines (for node/python agents & LLM flags)
+        # and per-tick CPU % via GetProcessTimes deltas on candidate agent/LLM runtimes
+        cmd_map = _win_fetch_cmdlines_cached()
+        now_m = time.monotonic()
+        alive_pids = set(procs.keys())
+        for pid_i, pinfo in procs.items():
+            cl = cmd_map.get(pid_i)
+            if cl:
+                pinfo["args"] = cl
+            base = _strip_exe_name(pinfo["comm"])
+            if (
+                base in ("node", "python", "python3", "claude", "codex", "gemini", "ollama", "llama-server", "lmstudio", "cursor", "antigravity", "windsurf", "hermes", "openclaw", "opencode")
+                or base.startswith("python3.")
+            ):
+                t100 = _win_proc_cpu_100ns(pid_i)
+                if t100 is not None:
+                    prev = _WIN_CPU_PREV.get(pid_i)
+                    _WIN_CPU_PREV[pid_i] = (now_m, t100)
+                    if prev is not None:
+                        dt = now_m - prev[0]
+                        if dt >= 0.2 and t100 >= prev[1]:
+                            pinfo["cpu"] = round(((t100 - prev[1]) / (dt * 10_000_000.0)) * 100.0, 1)
+        for stale_p in [k for k in _WIN_CPU_PREV if k not in alive_pids]:
+            _WIN_CPU_PREV.pop(stale_p, None)
         return (procs, children)
 
     ps_env = _c_locale_env()
@@ -1778,7 +1891,49 @@ def _snapshot_host_processes() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Lis
                 p_i = int(parts[0])
                 if p_i in procs:
                     procs[p_i]["args"] = unicodedata.normalize("NFC", parts[1].strip())
+    # On Linux, replace procps lifetime-average `%cpu` with instantaneous per-tick /proc/<pid>/stat deltas!
+    if sys.platform == "linux":
+        try:
+            clk_tck = float(os.sysconf("SC_CLK_TCK"))
+        except Exception:
+            clk_tck = 100.0
+        now_m = time.monotonic()
+        alive_pids = set(procs.keys())
+        for pid_i, pinfo in procs.items():
+            ticks = _linux_proc_cpu_ticks(pid_i)
+            if ticks is None:
+                continue
+            prev = _LINUX_CPU_PREV.get(pid_i)
+            _LINUX_CPU_PREV[pid_i] = (now_m, ticks)
+            if prev is not None:
+                dt = now_m - prev[0]
+                if dt >= 0.2 and ticks >= prev[1]:
+                    pinfo["cpu"] = round(((ticks - prev[1]) / (dt * clk_tck)) * 100.0, 1)
+        for stale_p in [k for k in _LINUX_CPU_PREV if k not in alive_pids]:
+            _LINUX_CPU_PREV.pop(stale_p, None)
     return (procs, children)
+
+
+def _read_win_paused_map(conn: sqlite3.Connection) -> Dict[str, str]:
+    if not IS_WINDOWS:
+        return {}
+    row = conn.execute("SELECT value FROM meta WHERE key = 'win_paused_pids'").fetchone()
+    if not row or not row[0]:
+        return {}
+    try:
+        parsed = json.loads(row[0])
+        return {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _write_win_paused_map(conn: sqlite3.Connection, mapping: Dict[str, str]) -> None:
+    if not IS_WINDOWS:
+        return
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('win_paused_pids', ?)",
+        (json.dumps(mapping, ensure_ascii=True),),
+    )
 
 
 def detect_live_agents(
@@ -1786,6 +1941,7 @@ def detect_live_agents(
     *,
     custom_agents: Optional[Sequence[Dict[str, str]]] = None,
     pre_snap: Optional[Tuple[Dict[int, Dict[str, Any]], Dict[int, List[int]]]] = None,
+    win_paused_pids: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Discover running AI coding agents on this host with subtree RSS/CPU rollup (zero config)."""
     managed_set = set(managed_pids or ())
@@ -1860,7 +2016,12 @@ def detect_live_agents(
         best_child_cmd = ""
         best_child_pid = 0
         has_heavy_child = False
+        start_tok = read_proc_start_time(rpid) if kind == "cli" else ""
         root_paused = str(procs[rpid].get("stat") or "").upper().startswith("T")
+        if IS_WINDOWS and win_paused_pids:
+            saved_st = win_paused_pids.get(str(rpid))
+            if saved_st is not None and (not saved_st or not start_tok or saved_st == start_tok):
+                root_paused = True
         for tp in tree:
             pi = procs[tp]
             rss_v = _win_pid_rss_bytes(tp) if IS_WINDOWS else int(pi["rss"])
@@ -1895,7 +2056,6 @@ def detect_live_agents(
             activity = "working"
         else:
             activity = "idle"
-        start_tok = read_proc_start_time(rpid) if kind == "cli" else ""
         uptime_s = _win_filetime_uptime_s(start_tok) if IS_WINDOWS else int(procs[rpid].get("uptime_s") or 0)
         results.append(
             {
@@ -2062,13 +2222,16 @@ def detect_live_llms(
         if cls is not None:
             matched[pid_i] = cls
 
-    # Deduplicate child processes of the same engine (e.g. vLLM worker forks under vLLM server)
+    # Deduplicate child processes of the same engine AND exclude subtrees under caprun-managed/agent PIDs
     final_roots: Dict[int, Tuple[str, str]] = {}
     for rpid, cls in matched.items():
         cur = procs[rpid]["ppid"]
         dup = False
         hops = 0
-        while cur > 1 and cur in procs and hops < 16:
+        while cur > 1 and cur in procs and hops < 24:
+            if cur in skip:
+                dup = True
+                break
             if cur in matched and matched[cur][0] == cls[0]:
                 dup = True
                 break
@@ -2285,15 +2448,15 @@ def get_host_budget(conn: sqlite3.Connection, total_cpu: int, total_ram: int) ->
     if total_ram and total_ram < 8 * 1024**3:
         reserve = max(256 * 1024**2, int(total_ram * 0.15))
     max_cpu = total_cpu
-    max_mem = max(0, total_ram - reserve) if total_ram else 0
     max_slots = max(2, min(8, total_cpu))
+    if row and row["ram_reserve_bytes"] is not None:
+        reserve = max(0, int(row["ram_reserve_bytes"]))
+    max_mem = max(0, total_ram - reserve) if total_ram else 0
     if row:
         if row["max_cpu"]:
             max_cpu = min(total_cpu, int(row["max_cpu"]))
         if row["max_mem_bytes"]:
             max_mem = min(total_ram, int(row["max_mem_bytes"])) if total_ram else int(row["max_mem_bytes"])
-        if row["ram_reserve_bytes"] is not None:
-            reserve = int(row["ram_reserve_bytes"])
         if row["max_slots_per_project"]:
             max_slots = int(row["max_slots_per_project"])
     return {
@@ -2562,8 +2725,28 @@ def populate_warm_slot_unlocked(
     else:
         raise RuntimeError(f"Unsupported snapshot format: {snap.name}")
 
-    # Remove one-time snapshot bundle immediately after successful checkout (saves disk!)
-    _unlink_quiet(snap)
+    # Keep snapshot bundle until `gc` so UI Retry can re-run inside an isolated warm slot!
+
+    # Clean up stale shared_links symlinks/junctions removed from caprun.toml since previous checkout
+    shared_meta = (slot_path / ".git" / "caprun_shared.json") if (slot_path / ".git").is_dir() else (slot_path / ".caprun_shared.json")
+    prev_rels: List[str] = []
+    if shared_meta.is_file():
+        try:
+            loaded_rels = json.loads(shared_meta.read_text(encoding="utf-8"))
+            if isinstance(loaded_rels, list):
+                prev_rels = [str(x) for x in loaded_rels]
+        except (OSError, ValueError):
+            prev_rels = []
+    new_rels: List[str] = []
+    for _n, _s in shared_links.items():
+        r_d = str(_s.get("path") or "").strip()
+        if r_d:
+            new_rels.append(r_d)
+    for old_rel in prev_rels:
+        if old_rel not in new_rels:
+            old_dest = slot_path / old_rel
+            if is_within(old_dest, slot_path) and is_reparse_or_symlink(old_dest):
+                _remove_link(old_dest)
 
     # Refresh shared_links strictly inside slot_path; fail loudly if target missing
     for name, spec in shared_links.items():
@@ -2587,6 +2770,11 @@ def populate_warm_slot_unlocked(
             raise RuntimeError(f"shared.{name}: destination exists and is not a symlink: {rel_dest}")
         else:
             _create_shared_link(dest, src)
+    try:
+        if new_rels or shared_meta.exists():
+            shared_meta.write_text(json.dumps(new_rels), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _apply_git_bundle_to_slot(slot_path: Path, bundle_path: Path, *, clean_all: bool) -> None:
@@ -2631,7 +2819,7 @@ def _apply_tar_to_slot(slot_path: Path, tar_path: Path, *, clean_all: bool) -> N
             member_path = slot_path / member.name
             if not is_within(member_path, slot_path):
                 continue
-            if sys.version_info >= (3, 12):
+            if hasattr(tarfile, "data_filter"):
                 tf.extract(member, path=str(slot_path), filter="data")
             else:
                 tf.extract(member, path=str(slot_path))
@@ -2720,12 +2908,13 @@ def run_shim(job_dir: Path) -> int:
     log_path = Path(spec["log_path"])
 
     # Assemble clean base env from captured submit whitelist + caprun env (secrets ONLY for main cmd!)
+    # Do NOT leak the shim's internal LC_ALL=C into user job commands when submitter did not set LC_ALL.
     base_env: Dict[str, str] = {}
     captured_base = spec.get("base_env") or {}
     for k in SAFE_BASE_ENV_KEYS:
         if k in captured_base:
             base_env[k] = str(captured_base[k])
-        elif k in os.environ:
+        elif k in os.environ and k != "LC_ALL":
             base_env[k] = os.environ[k]
     # Ensure ~/.local/bin is in PATH on systemd user units where shell rc didn't run
     local_bin = str(Path.home() / ".local" / "bin")
@@ -2906,7 +3095,19 @@ def run_shim(job_dir: Path) -> int:
     elif win_job is not None:
         peak_mem = win_job.peak_memory_bytes()
         if win_job.mem_limit_enforced and req_mem_bytes > 0 and exit_code != 0 and not term_received[0]:
-            if peak_mem > req_mem_bytes:
+            hit_oom = peak_mem >= int(req_mem_bytes * 0.92) or exit_code in (0xC0000017, 3221225495)
+            if not hit_oom and log_path.is_file():
+                try:
+                    sz = log_path.stat().st_size
+                    with open(log_path, "rb") as lf_chk:
+                        if sz > 8192:
+                            lf_chk.seek(sz - 8192)
+                        tail_txt = lf_chk.read(8192).decode("utf-8", errors="replace")
+                    if any(tok in tail_txt for tok in ("MemoryError", "std::bad_alloc", "OutOfMemory")):
+                        hit_oom = True
+                except OSError:
+                    pass
+            if hit_oom:
                 oom_delta = 1
         win_job.close()
 
@@ -3212,10 +3413,10 @@ def ensure_dispatcher_running(root: Path) -> None:
     disp_log = root / "dispatcher.log"
     popen_kw: Dict[str, Any] = {}
     if IS_WINDOWS:
+        # Use CREATE_NO_WINDOW without DETACHED_PROCESS (DETACHED_PROCESS overrides CREATE_NO_WINDOW on Windows!)
         popen_kw["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         )
     else:
         popen_kw["start_new_session"] = True
@@ -4326,7 +4527,19 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     else:
         job_id = uuid.uuid4().hex[:12]
 
-    # Validate hardware ceilings immediately
+    # Validate hardware ceilings immediately (presets auto-clamp cleanly to host budget!)
+    clamped_notes: List[str] = []
+    if (req.get("clamp_to_budget") or req.get("clamp_cpu")) and req_cpu > budget["max_cpu"]:
+        clamped_notes.append(f"CPU {req_cpu}c -> {budget['max_cpu']}c")
+        req_cpu = budget["max_cpu"]
+    if (
+        (req.get("clamp_to_budget") or req.get("clamp_mem"))
+        and req_mem > 0
+        and budget["max_mem_bytes"] > 0
+        and req_mem > budget["max_mem_bytes"]
+    ):
+        clamped_notes.append(f"RAM {format_bytes(req_mem)} -> {format_bytes(budget['max_mem_bytes'])}")
+        req_mem = budget["max_mem_bytes"]
     if req_cpu > budget["max_cpu"]:
         conn.close()
         return {"ok": False, "error": f"Requested {req_cpu} CPUs exceeds target budget ({budget['max_cpu']} CPUs)."}
@@ -4357,8 +4570,13 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
             }
 
     sd = detect_systemd_capabilities()
-    launcher = "systemd" if sd["available"] else "posix"
-    if launcher == "systemd" and sd.get("linger") == "no" and not req.get("allow_no_linger"):
+    launcher = "systemd" if sd["available"] else ("windows" if IS_WINDOWS else "posix")
+    if (
+        launcher == "systemd"
+        and sd.get("linger") == "no"
+        and not req.get("allow_no_linger")
+        and not req.get("is_local")
+    ):
         conn.close()
         return {
             "ok": False,
@@ -4491,6 +4709,7 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     ensure_dispatcher_running(root)
 
     wait_s = float(req.get("wait_s", 0.0))
+    clamp_str = ", ".join(clamped_notes)
     if wait_s > 0:
         deadline = time.monotonic() + wait_s
         last_ensure = time.monotonic()
@@ -4499,7 +4718,10 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
             if row and row["state"] in TERMINAL_STATES:
                 summary = build_job_summary(row)
                 conn.close()
-                return {"ok": True, "detached": False, **summary}
+                out_d: Dict[str, Any] = {"ok": True, "detached": False, **summary}
+                if clamp_str:
+                    out_d["clamped_notice"] = clamp_str
+                return out_d
             if time.monotonic() - last_ensure > 3.0:
                 ensure_dispatcher_running(root)
                 last_ensure = time.monotonic()
@@ -4508,7 +4730,10 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
     summary = build_job_summary(row)
     conn.close()
-    return {"ok": True, "detached": summary["state"] not in TERMINAL_STATES, **summary}
+    out_d2: Dict[str, Any] = {"ok": True, "detached": summary["state"] not in TERMINAL_STATES, **summary}
+    if clamp_str:
+        out_d2["clamped_notice"] = clamp_str
+    return out_d2
 
 
 def action_wait(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
@@ -4705,8 +4930,13 @@ def build_status_snapshot(
 
     managed_pids: set = set()
     for r in active_rows:
-        if r["state"] in LIVE_STATES and r["pid"]:
-            managed_pids.add(int(r["pid"]))
+        if r["state"] in LIVE_STATES:
+            if r["pid"]:
+                managed_pids.add(int(r["pid"]))
+            if r["launcher"] == "systemd" and r["unit_name"]:
+                managed_pids.update(read_cgroup_pids(read_unit_cgroup_path(r["unit_name"])))
+
+    win_paused_map = _read_win_paused_map(conn)
 
     # Single shared process snapshot for BOTH coding agents and local LLM servers
     pre_snap = _snapshot_host_processes()
@@ -4714,6 +4944,7 @@ def build_status_snapshot(
         managed_pids=managed_pids,
         custom_agents=custom_agents,
         pre_snap=pre_snap,
+        win_paused_pids=win_paused_map,
     )
     agent_pids = {int(a["pid"]) for a in detected_agents} | managed_pids
     detected_llms = detect_live_llms(
@@ -4893,11 +5124,14 @@ def action_tar_artifacts(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def action_set_budget(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        max_cpu = int(req["max_cpu"]) if req.get("max_cpu") is not None else None
+        max_mem = parse_bytes(req["max_mem"]) if req.get("max_mem") is not None else None
+        reserve = parse_bytes(req["ram_reserve"]) if req.get("ram_reserve") is not None else None
+        max_slots = int(req["max_slots"]) if req.get("max_slots") is not None else None
+    except (TypeError, ValueError) as exc:
+        return {"ok": False, "error": f"Invalid budget parameter: {exc}"}
     conn = open_db(root)
-    max_cpu = int(req["max_cpu"]) if req.get("max_cpu") is not None else None
-    max_mem = parse_bytes(req["max_mem"]) if req.get("max_mem") is not None else None
-    reserve = parse_bytes(req["ram_reserve"]) if req.get("ram_reserve") is not None else None
-    max_slots = int(req["max_slots"]) if req.get("max_slots") is not None else None
     conn.execute("BEGIN IMMEDIATE")
     conn.execute(
         """
@@ -4936,8 +5170,9 @@ def action_gc(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         removed_jobs += 1
     removed_slots = 0
     if clean_slots:
-        # Atomically claim & delete only idle slot rows inside BEGIN IMMEDIATE before rmtree!
-        paths_to_remove: List[Path] = []
+        # Atomically claim idle slots AND tombstone-rename directories inside BEGIN IMMEDIATE
+        # so a concurrent new job claiming MAX(slot_id)+1 NEVER collides with _rmtree_safe!
+        tombstones: List[Path] = []
         conn.execute("BEGIN IMMEDIATE")
         try:
             idle_slots = conn.execute("SELECT project_id, slot_id, path FROM slots WHERE status = 'idle'").fetchall()
@@ -4947,14 +5182,21 @@ def action_gc(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                     (s["project_id"], s["slot_id"]),
                 )
                 if cur.rowcount > 0:
-                    paths_to_remove.append(Path(s["path"]))
+                    sp = Path(s["path"])
+                    if sp.exists():
+                        tomb = sp.parent / f".gc-trash-{uuid.uuid4().hex[:10]}"
+                        try:
+                            os.replace(str(sp), str(tomb))
+                            tombstones.append(tomb)
+                        except OSError:
+                            tombstones.append(sp)
                     removed_slots += 1
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
             raise
-        for sp in paths_to_remove:
-            _rmtree_safe(sp)
+        for tp in tombstones:
+            _rmtree_safe(tp)
     conn.close()
     return {"ok": True, "removed_jobs": removed_jobs, "removed_slots": removed_slots}
 
@@ -4994,15 +5236,25 @@ def action_retry_job(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         conn.close()
         return {"ok": False, "error": f"Job {row['job_id']} is still active ({row['state']})"}
 
-    if int(row["use_slot"] or 0):
-        # One-time snapshot bundle is removed after checkout; only retry if local cwd exists
-        cwd_s = str(row["cwd"] or "")
-        if not cwd_s or not Path(cwd_s).is_dir():
+    use_slot = bool(int(row["use_slot"] or 0))
+    orig_snap = str(row["snapshot_path"] or "")
+    new_job_id = uuid.uuid4().hex[:12]
+    copied_snap = ""
+    if use_slot:
+        # Never fall back to running in-place in user's live working tree! Preserve warm-slot isolation.
+        if not orig_snap or not Path(orig_snap).is_file():
             conn.close()
             return {
                 "ok": False,
-                "error": "Original job used a one-time git snapshot; re-run from your repo with --mem.",
+                "error": "Snapshot bundle for this job was already cleaned; re-run from your repo with --mem.",
             }
+        new_jdir = root / "jobs" / new_job_id
+        new_jdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dest_snap = new_jdir / Path(orig_snap).name
+        shutil.copy2(orig_snap, dest_snap)
+        _chmod_safe(dest_snap, 0o600)
+        copied_snap = str(dest_snap)
+
     total_cpu = len(get_allowed_cpus()) or (os.cpu_count() or 1)
     total_ram, _ = read_host_memory()
     budget = get_host_budget(conn, total_cpu, total_ram)
@@ -5022,16 +5274,18 @@ def action_retry_job(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
             new_mem = min(new_mem, int(budget["max_mem_bytes"]))
 
     sub_req: Dict[str, Any] = {
-        "job_id": uuid.uuid4().hex[:12],
+        "job_id": new_job_id,
         "command": json.loads(row["command_json"]),
         "cwd": str(row["cwd"] or ""),
-        "subdir": "",
-        "project_id": "",
+        "subdir": str(row["subdir"] or "") if use_slot else "",
+        "project_id": str(row["project_id"] or "") if use_slot else "",
         "project_name": str(row["project_name"] or ""),
         "git_branch": str(row["git_branch"] or ""),
         "git_commit": str(row["git_commit"] or ""),
         "git_dirty": bool(row["git_dirty"]),
-        "use_slot": False,
+        "use_slot": use_slot,
+        "snapshot_path": copied_snap,
+        "shared_links": json.loads(row["shared_links_json"] or "{}") if use_slot else {},
         "locks": json.loads(row["locks_json"] or "[]"),
         "setup_cmd": str(row["setup_cmd"] or ""),
         "verify_import": str(row["verify_import"] or ""),
@@ -5044,6 +5298,7 @@ def action_retry_job(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         "timeout": int(row["timeout_s"] or 3600),
         "preset": str(row["preset"] or ""),
         "wait_s": 0,
+        "allow_no_linger": True,
         "agent_name": str(row["agent_name"] or "human"),
         "agent_id": str(row["agent_id"] or "human"),
         "owner_key": str(row["owner_key"] or "ui:retry"),
@@ -5223,8 +5478,27 @@ def action_control_agent(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
 
     if op in ("pause", "resume"):
         is_pause = op == "pause"
+        targets_to_signal = list(subtree)
+        # POSIX TTY safety: SIGSTOPing an interactive shell-owned TUI causes the shell to reclaim
+        # the foreground TTY, so SIGCONT immediately re-stops on SIGTTIN/SIGTTOU!
+        if not IS_WINDOWS and target_agent.get("tty"):
+            ppid_i = int((procs.get(pid) or {}).get("ppid") or 0)
+            p_comm = str((procs.get(ppid_i) or {}).get("comm") or "")
+            if _strip_exe_name(p_comm) in _SHELL_EXES:
+                desc_only = [tp for tp in subtree if tp != pid]
+                if is_pause:
+                    if desc_only:
+                        targets_to_signal = desc_only
+                    else:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"Cannot safely pause idle interactive {label} in a TTY shell "
+                                "(shell would reclaim foreground TTY); use Focus or End instead."
+                            ),
+                        }
         changed = 0
-        for tp in subtree:
+        for tp in targets_to_signal:
             if IS_WINDOWS:
                 if _win_suspend_or_resume(tp, suspend=is_pause):
                     changed += 1
@@ -5237,6 +5511,13 @@ def action_control_agent(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         if changed == 0:
             return {"ok": False, "error": f"Could not {op} {label} (PID {pid}) — permission denied or exited"}
         conn = open_db(root)
+        if IS_WINDOWS:
+            pmap = _read_win_paused_map(conn)
+            if is_pause:
+                pmap[str(pid)] = cur_start or ""
+            else:
+                pmap.pop(str(pid), None)
+            _write_win_paused_map(conn, pmap)
         log_event(
             conn,
             "agent_paused" if is_pause else "agent_resumed",
@@ -5298,6 +5579,11 @@ def action_control_agent(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
             except (ProcessLookupError, PermissionError):
                 pass
     conn = open_db(root)
+    if IS_WINDOWS:
+        pmap = _read_win_paused_map(conn)
+        if str(pid) in pmap:
+            pmap.pop(str(pid), None)
+            _write_win_paused_map(conn, pmap)
     log_event(
         conn,
         "agent_terminated",
@@ -5375,13 +5661,21 @@ def action_probe_launch(_root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
 def action_list_dirs(_root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     """Read-only subdirectory listing for picking a project folder on local or remote hosts."""
     raw = str(req.get("path") or "").strip() or str(Path.home())
+    if IS_WINDOWS and raw == "__DRIVES__":
+        drives = []
+        for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            dp = f"{ch}:\\"
+            if os.path.isdir(dp):
+                drives.append({"name": dp, "path": dp})
+        return {"ok": True, "path": "__DRIVES__", "parent": "", "dirs": drives, "truncated": False}
     try:
         cur = Path(raw).expanduser().resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         return {"ok": False, "error": f"Invalid path: {exc}"}
     if not cur.is_dir():
         return {"ok": False, "error": f"Folder does not exist: {cur}"}
     dirs: List[Dict[str, str]] = []
+    truncated = False
     try:
         entries = sorted(cur.iterdir(), key=lambda p: p.name.lower())
         for ent in entries:
@@ -5389,15 +5683,21 @@ def action_list_dirs(_root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             try:
                 if ent.is_dir():
+                    if len(dirs) >= 80:
+                        truncated = True
+                        break
                     dirs.append({"name": ent.name, "path": str(ent)})
             except OSError:
                 continue
-            if len(dirs) >= 80:
-                break
     except OSError as exc:
         return {"ok": False, "error": f"Cannot read folder: {exc}"}
-    parent = str(cur.parent) if cur.parent != cur else ""
-    return {"ok": True, "path": str(cur), "parent": parent, "dirs": dirs}
+    if cur.parent != cur:
+        parent = str(cur.parent)
+    elif IS_WINDOWS:
+        parent = "__DRIVES__"
+    else:
+        parent = ""
+    return {"ok": True, "path": str(cur), "parent": parent, "dirs": dirs, "truncated": truncated}
 
 
 def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:

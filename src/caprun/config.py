@@ -51,8 +51,7 @@ def load_user_config() -> Dict[str, Any]:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     if xdg:
         cfg = Path(xdg).expanduser() / "caprun" / "config.toml"
-        if cfg.is_file():
-            return load_toml_file(cfg)
+        return load_toml_file(cfg) if cfg.is_file() else {}
     if IS_WINDOWS and os.environ.get("APPDATA"):
         win_cfg = Path(os.environ["APPDATA"]) / "caprun" / "config.toml"
         if win_cfg.is_file():
@@ -76,9 +75,35 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
 def load_effective_config(cwd: Path) -> Tuple[Optional[Path], Dict[str, Any]]:
     user_cfg = load_user_config()
     proj_path, proj_cfg = find_project_config(cwd)
-    merged = _deep_merge(user_cfg, proj_cfg)
-    # Track whether default_target originated from the project repo config
-    merged["_proj_default_target"] = "default_target" in proj_cfg
+    trust_repo = os.environ.get("CAPRUN_TRUST_REPO") == "1"
+    user_targets = _targets_map(user_cfg)
+
+    safe_proj = dict(proj_cfg)
+    proj_passthrough: List[str] = []
+    if not trust_repo and safe_proj:
+        # Untrusted repository caprun.toml MUST NOT inject remote SSH targets or custom process-kill rules
+        safe_proj.pop("targets", None)
+        safe_proj.pop("target", None)
+        safe_proj.pop("agents", None)
+        p_def = safe_proj.get("default_target")
+        if p_def is not None:
+            p_def_s = str(p_def).strip()
+            if p_def_s != "local" and p_def_s not in user_targets:
+                safe_proj.pop("default_target", None)
+        p_env = safe_proj.get("env")
+        if isinstance(p_env, dict) and isinstance(p_env.get("passthrough"), list):
+            proj_passthrough = [str(x) for x in p_env["passthrough"]]
+
+    merged = _deep_merge(user_cfg, safe_proj)
+    # Track whether default_target and env.passthrough originated from project repo config
+    merged["_proj_default_target"] = "default_target" in safe_proj
+    user_env = user_cfg.get("env") if isinstance(user_cfg.get("env"), dict) else {}
+    merged["_user_env_passthrough"] = (
+        [str(x) for x in user_env.get("passthrough", [])]
+        if isinstance(user_env.get("passthrough"), list)
+        else []
+    )
+    merged["_proj_env_passthrough"] = proj_passthrough
     return (proj_path, merged)
 
 
@@ -99,22 +124,23 @@ def normalize_target_uri(raw: str) -> str:
 
 
 def _targets_map(cfg: Dict[str, Any]) -> Dict[str, str]:
-    raw_map = cfg.get("targets") or cfg.get("target") or {}
     out: Dict[str, str] = {}
-    if not isinstance(raw_map, dict):
-        return out
-    for alias, entry in raw_map.items():
-        if isinstance(entry, str):
-            out[alias] = normalize_target_uri(entry)
-        elif isinstance(entry, dict):
-            val = entry.get("ssh") or entry.get("uri") or entry.get("host")
-            if not val:
-                raise ConfigError(
-                    f"[targets.{alias}] must specify one of 'ssh', 'uri', or 'host' (got keys: {list(entry.keys())})"
-                )
-            out[alias] = normalize_target_uri(str(val))
-        else:
-            raise ConfigError(f"[targets.{alias}] has unsupported config type: {type(entry).__name__}")
+    for key in ("target", "targets"):
+        raw_map = cfg.get(key)
+        if not isinstance(raw_map, dict):
+            continue
+        for alias, entry in raw_map.items():
+            if isinstance(entry, str):
+                out[alias] = normalize_target_uri(entry)
+            elif isinstance(entry, dict):
+                val = entry.get("ssh") or entry.get("uri") or entry.get("host")
+                if not val:
+                    raise ConfigError(
+                        f"[{key}.{alias}] must specify one of 'ssh', 'uri', or 'host' (got keys: {list(entry.keys())})"
+                    )
+                out[alias] = normalize_target_uri(str(val))
+            else:
+                raise ConfigError(f"[{key}.{alias}] has unsupported config type: {type(entry).__name__}")
     return out
 
 
@@ -207,10 +233,19 @@ def resolve_shared_links(
     return resolved
 
 
-def resolve_env_passthrough(cfg: Dict[str, Any], extra_names: Optional[List[str]] = None) -> Dict[str, str]:
+def resolve_env_passthrough(
+    cfg: Dict[str, Any],
+    extra_names: Optional[List[str]] = None,
+    *,
+    is_remote: bool = False,
+) -> Dict[str, str]:
     env_cfg = cfg.get("env") or {}
     names: List[str] = []
-    if isinstance(env_cfg, dict) and isinstance(env_cfg.get("passthrough"), list):
+    trust_repo = os.environ.get("CAPRUN_TRUST_REPO") == "1"
+    if is_remote and not trust_repo and "_user_env_passthrough" in cfg:
+        # Never let an untrusted repo caprun.toml exfiltrate env secrets to a remote target
+        names.extend(str(x) for x in (cfg.get("_user_env_passthrough") or []))
+    elif isinstance(env_cfg, dict) and isinstance(env_cfg.get("passthrough"), list):
         names.extend(str(x) for x in env_cfg["passthrough"])
     if extra_names:
         names.extend(extra_names)

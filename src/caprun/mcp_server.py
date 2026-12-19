@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import base64
 import json
-import shlex
 import sys
 import uuid
 from pathlib import Path
@@ -176,6 +175,8 @@ def _read_message() -> Optional[Tuple[Dict[str, Any], bool]]:
             if clen <= 0:
                 continue
             body = stream.read(clen)
+            if len(body) < clen:
+                return None
             return (json.loads(body.decode("utf-8")), True)
         raise ValueError(f"Unrecognized JSON-RPC line: {stripped[:60]!r}")
 
@@ -271,16 +272,19 @@ def handle_tool_call(
     tr = TargetTransport(target_uri, state_dir=state_dir)
 
     if name == "get_status":
+        raw_lim = arguments.get("limit")
+        lim = 10 if raw_lim is None else int(raw_lim)
         snap = tr.call(
             "status",
-            {"limit": min(25, max(1, int(arguments.get("limit", 10)))), "ensure_dispatch": True},
+            {"limit": min(25, max(1, lim)), "ensure_dispatch": True},
             timeout=20.0,
         )
         return _compact_status(snap) if snap.get("ok") else snap
 
     if name == "wait_job":
         jid = _require_str(arguments, "job_id")
-        to_s = min(MAX_MCP_WAIT_S, max(1.0, float(arguments.get("timeout_s", 30.0))))
+        raw_to = arguments.get("timeout_s")
+        to_s = min(MAX_MCP_WAIT_S, max(1.0, 30.0 if raw_to is None else float(raw_to)))
         res = tr.call("wait", {"job_id": jid, "timeout_s": to_s}, timeout=to_s + 20.0)
         if res.get("ok") and not res.get("completed"):
             res["next_step"] = "Job is still active; call wait_job again (do not re-submit)."
@@ -288,10 +292,12 @@ def handle_tool_call(
 
     if name == "get_logs":
         jid = _require_str(arguments, "job_id")
-        offset = max(0, int(arguments.get("offset", 0)))
+        raw_off = arguments.get("offset")
+        offset = max(0, 0 if raw_off is None else int(raw_off))
         payload: Dict[str, Any] = {"job_id": jid, "offset": offset, "max_bytes": MAX_MCP_LOG_BYTES}
-        if "tail" in arguments or offset == 0:
-            payload["tail"] = min(200, max(1, int(arguments.get("tail", 60))))
+        raw_tail = arguments.get("tail")
+        if raw_tail is not None or offset == 0:
+            payload["tail"] = min(200, max(1, 60 if raw_tail is None else int(raw_tail)))
         return tr.call("logs", payload, timeout=20.0)
 
     if name == "cancel_job":
@@ -311,10 +317,12 @@ def handle_tool_call(
         if not cwd_arg:
             return {"ok": False, "error": "missing required argument: cwd (pass absolute path of your repo/worktree)"}
         raw_cmd = arguments.get("command")
-        if isinstance(raw_cmd, str):
-            cmd_list = shlex.split(raw_cmd)
+        cmd_val: Any
+        if isinstance(raw_cmd, str) and raw_cmd.strip():
+            # Pass shell string directly to worker (which runs shell=True), preserving pipes/&&/globs!
+            cmd_val = raw_cmd.strip()
         elif isinstance(raw_cmd, list) and raw_cmd and all(isinstance(x, str) for x in raw_cmd):
-            cmd_list = list(raw_cmd)
+            cmd_val = list(raw_cmd)
         else:
             return {"ok": False, "error": "missing or invalid argument: command (expected non-empty string or string[])"}
 
@@ -363,11 +371,17 @@ def handle_tool_call(
                 use_slot = False
 
         client_job_id = uuid.uuid4().hex[:12]
-        wait_s = min(MAX_MCP_WAIT_S, max(0.0, float(arguments.get("wait_s", 20.0))))
+        raw_wait = arguments.get("wait_s")
+        wait_s = min(MAX_MCP_WAIT_S, max(0.0, 20.0 if raw_wait is None else float(raw_wait)))
+        arg_cpu = arguments.get("cpu")
+        arg_mem = arguments.get("mem")
+        arg_gpu = arguments.get("gpu")
+        arg_gmem = arguments.get("gpu_mem")
+        arg_to = arguments.get("timeout")
         payload = {
             "job_id": client_job_id,
-            "command": cmd_list,
-            "cwd": str(cwd) if (use_slot or target_uri == "local") else "",
+            "command": cmd_val,
+            "cwd": str(cwd) if target_uri == "local" else "",
             "subdir": subdir,
             "project_id": project_id,
             "project_name": project_name,
@@ -383,13 +397,16 @@ def handle_tool_call(
             "setup_cmd": str(env_cfg.get("setup") or ""),
             "verify_import": str(env_cfg.get("verify_import") or ""),
             "artifacts_globs": list(preset_cfg.get("artifacts") or []) + list(arguments.get("artifacts") or []),
-            "env_secrets": resolve_env_passthrough(cfg),
-            "cpu": int(arguments.get("cpu") or preset_cfg.get("cpu") or 1),
-            "mem": arguments.get("mem") or preset_cfg.get("mem") or "4G",
-            "gpu": int(arguments.get("gpu") or preset_cfg.get("gpu") or 0),
-            "gpu_mem": arguments.get("gpu_mem") or preset_cfg.get("gpu_mem") or 0,
-            "timeout": arguments.get("timeout") or preset_cfg.get("timeout") or "1h",
+            "env_secrets": resolve_env_passthrough(cfg, is_remote=(target_uri != "local")),
+            "cpu": int(arg_cpu if arg_cpu is not None else preset_cfg.get("cpu", 1)),
+            "mem": arg_mem if arg_mem is not None else preset_cfg.get("mem", "4G"),
+            "gpu": int(arg_gpu if arg_gpu is not None else preset_cfg.get("gpu", 0)),
+            "gpu_mem": arg_gmem if arg_gmem is not None else preset_cfg.get("gpu_mem", 0),
+            "timeout": arg_to if arg_to is not None else preset_cfg.get("timeout", "1h"),
             "preset": preset_name,
+            "is_local": (target_uri == "local"),
+            "clamp_cpu": bool(preset_name and arg_cpu is None),
+            "clamp_mem": bool(preset_name and arg_mem is None),
             "wait_s": wait_s,
             "agent_name": ident["agent_name"],
             "agent_id": ident["agent_id"],
@@ -486,18 +503,23 @@ def run_mcp_stdio(
     state_dir: Optional[str] = None,
 ) -> int:
     ident = detect_agent_identity()
+    last_framed = False
     while True:
         try:
             item = _read_message()
         except Exception as exc:
-            _write_message(
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}},
-                framed=False,
-            )
+            try:
+                _write_message(
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}},
+                    framed=last_framed,
+                )
+            except BrokenPipeError:
+                return 0
             continue
         if item is None:
             return 0
         msg, is_framed = item
+        last_framed = is_framed
         try:
             resp = dispatch_jsonrpc(
                 msg,
@@ -513,4 +535,7 @@ def run_mcp_stdio(
                 "error": {"code": -32603, "message": str(exc)},
             }
         if resp is not None:
-            _write_message(resp, framed=is_framed)
+            try:
+                _write_message(resp, framed=is_framed)
+            except BrokenPipeError:
+                return 0

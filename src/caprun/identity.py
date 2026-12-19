@@ -39,8 +39,37 @@ KNOWN_AGENT_BINS = (
     "claude",
     "gemini",
     "codex",
+    "cursor",
+    "windsurf",
+    "kiro",
     "opencode",
+    "openclaw",
+    "pi",
+    "grok",
+    "amp",
+    "goose",
+    "qwen",
+    "droid",
+    "cline",
+    "roo",
+    "aider",
     "hermes",
+)
+
+_EXACT_ONLY_BINS = frozenset({"pi", "amp", "roo", "qwen", "goose", "grok", "droid", "kiro"})
+_SCOPED_JS_PACKAGES = (
+    ("@anthropic-ai/claude-code", "claude"),
+    ("@google/gemini-cli", "gemini"),
+    ("@openai/codex", "codex"),
+    ("@mariozechner/pi-coding-agent", "pi"),
+    ("@sourcegraph/amp", "amp"),
+    ("@qwen-code/", "qwen"),
+)
+_PY_AGENT_MODS = (
+    ("hermes_cli", "hermes"),
+    ("hermes", "hermes"),
+    ("openclaw", "openclaw"),
+    ("aider", "aider"),
 )
 
 WRAPPER_RUNTIMES = frozenset({"node", "nodejs", "bun", "deno", "python", "python3", "uv"})
@@ -62,29 +91,53 @@ def _strip_exe_ext(name: str) -> str:
 
 
 def _match_agent_from_proc(comm_str: str, args_str: str) -> Optional[str]:
-    """Match an agent binary from `comm` basename (handles spaces & Windows .exe), checking `args` only for JS launchers."""
+    """Match an agent binary from `comm` basename (handles spaces & Windows .exe), plus JS/Python agent launchers."""
     raw_base = comm_str.strip().replace("\\", "/").rsplit("/", 1)[-1]
     bin0 = _strip_exe_ext(raw_base)
     for name in KNOWN_AGENT_BINS:
-        if bin0 == name or bin0.startswith(f"{name}-") or bin0.startswith(f"{name}."):
+        if bin0 == name:
             return name
-    if bin0 in WRAPPER_RUNTIMES:
+        if name not in _EXACT_ONLY_BINS and (bin0.startswith(f"{name}-") or bin0.startswith(f"{name}.")):
+            return name
+    is_py = bin0 in ("python", "python3") or (bin0.startswith("python3.") and bin0[8:].isdigit())
+    if bin0 in WRAPPER_RUNTIMES or is_py:
         rest = args_str.strip()
         if rest.startswith(comm_str.strip()):
             rest = rest[len(comm_str.strip()) :].strip()
         else:
             parts = rest.split(None, 1)
             rest = parts[1] if len(parts) > 1 else ""
-        # Only inspect JS/TS CLI launchers (`node`/`bun`/`deno`) so arbitrary python scripts in
-        # directories named `claude ...` do not false-match as an agent session!
         if bin0 in ("node", "nodejs", "bun", "deno"):
-            for tok in rest.split()[:3]:
+            for tok in rest.split()[:4]:
+                if tok.startswith("-"):
+                    continue
+                t_norm = tok.strip("\"'").replace("\\", "/")
+                t_low = t_norm.lower()
+                for pkg, key in _SCOPED_JS_PACKAGES:
+                    if pkg in t_low:
+                        return key
+                b = _strip_exe_ext(t_norm.rsplit("/", 1)[-1])
+                for name in KNOWN_AGENT_BINS:
+                    if b == name:
+                        return name
+                    if name not in _EXACT_ONLY_BINS and (b.startswith(f"{name}-") or b.startswith(f"{name}.")):
+                        return name
+                break
+        elif is_py:
+            toks = rest.split()
+            for i, tok in enumerate(toks[:4]):
+                if tok == "-m" and i + 1 < len(toks):
+                    mod = toks[i + 1].lower()
+                    for prefix, key in _PY_AGENT_MODS:
+                        if mod == prefix or mod.startswith(prefix + "."):
+                            return key
+                    break
                 if tok.startswith("-"):
                     continue
                 b = _strip_exe_ext(tok.strip("\"'").replace("\\", "/").rsplit("/", 1)[-1])
-                for name in KNOWN_AGENT_BINS:
-                    if b == name or b.startswith(f"{name}-") or b.startswith(f"{name}."):
-                        return name
+                for prefix, key in _PY_AGENT_MODS:
+                    if b == prefix or b.startswith(f"{prefix}-") or b.startswith(f"{prefix}."):
+                        return key
                 break
     return None
 

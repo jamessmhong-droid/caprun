@@ -9,7 +9,7 @@ Design principles:
      stop a runaway agent while keeping a sibling agent untouched.
   3. Clean human-readable task labels ("Running tests", "Backtest", "OOM Demo") above raw
      commands, 1-click Stop button (CSRF-token protected), inline live logs, and auto EN/KO i18n.
-- Keyed DOM reconciliation + textContent-only dynamic rendering (100% XSS-safe, nonce CSP).
+- Persistent toolbar controls, scroll/selection preservation, and textContent-only dynamic rendering (XSS-safe, nonce CSP).
 """
 
 from __future__ import annotations
@@ -1090,6 +1090,7 @@ UI_HTML = r"""<!DOCTYPE html>
       longIdleTag: "💤 Long idle",
       doctorBtn: "🩺 Doctor",
       gcBtn: "🧹 Clean",
+      confirmGcQ: "Clean >7d?",
       doctorTitle: "Machine Health Check",
       doctorOk: "No warnings — ready for protected runs.",
       closeBtn: "Close",
@@ -1125,7 +1126,7 @@ UI_HTML = r"""<!DOCTYPE html>
       presetBacktest: "backtest (16 cores / 48G RAM)",
       presetGpu: "gpu (8 cores / 32G RAM / 1 GPU)",
       presetCustom: "Custom CPU / RAM",
-      gcDone: (t, n) => n > 0 ? (t + ": cleaned " + n + " finished job record(s).") : (t + ": no finished job records to clean."),
+      gcDone: (t, n) => n > 0 ? (t + ": cleaned " + n + " job record(s) older than 7d.") : (t + ": no finished job records older than 7d."),
       recentTitle: "Recent Protected Runs",
       recentSub: "Click any card to view output logs",
       recentEmpty: "No completed protected jobs yet.",
@@ -1248,6 +1249,7 @@ UI_HTML = r"""<!DOCTYPE html>
       longIdleTag: "💤 오래 대기",
       doctorBtn: "🩺 진단",
       gcBtn: "🧹 기록 정리",
+      confirmGcQ: "7일 이상 기록 정리?",
       doctorTitle: "기기 상태 진단",
       doctorOk: "경고 없음 — 보호 실행 준비 완료.",
       closeBtn: "닫기",
@@ -1283,7 +1285,7 @@ UI_HTML = r"""<!DOCTYPE html>
       presetBacktest: "백테스트 (16코어 / RAM 48G)",
       presetGpu: "GPU 작업 (8코어 / RAM 32G / GPU 1)",
       presetCustom: "직접 CPU / RAM 지정",
-      gcDone: (t, n) => n > 0 ? (t + ": 완료된 작업 기록 " + n + "건을 정리했습니다.") : (t + ": 정리할 완료 작업 기록이 없습니다."),
+      gcDone: (t, n) => n > 0 ? (t + ": 7일 지난 완료 작업 기록 " + n + "건을 정리했습니다.") : (t + ": 정리할 7일 이상 지난 완료 기록이 없습니다."),
       recentTitle: "최근 완료 · 차단 기록",
       recentSub: "카드를 클릭하면 출력 로그가 열립니다",
       recentEmpty: "아직 완료된 보호 작업이 없습니다.",
@@ -1524,10 +1526,11 @@ UI_HTML = r"""<!DOCTYPE html>
   let agentSort = "default";
   let selectedKey = null;
   let logReqSeq = 0;
-  let cachedLogs = { key: null, text: "", error: "" };
+  let cachedLogs = { key: null, text: "", loading: false, error: "" };
   let activeBudgetTarget = null;
   let activeDoctor = null; // { target, data }
   let confirmTermKey = null;
+  let confirmGcTarget = null;
   let lastConnState = "live";
   let setupModalOpen = false;
   let setupTab = "setup";
@@ -1536,10 +1539,28 @@ UI_HTML = r"""<!DOCTYPE html>
   let launchTarget = "local";
   let launchData = null;
   let launchLoading = false;
+  let launchReqSeq = 0;
+  let remoteDirReqSeq = 0;
   let launchSelectedAgent = "claude";
   let launchFolder = "";
   let remoteDirOpen = false;
   let remoteDirData = null;
+  let isPointerDown = false;
+  let pendingRenderWhileDown = false;
+  let agentToolbarEls = null;
+  const agentIdleSince = new Map();
+
+  document.addEventListener("pointerdown", () => { isPointerDown = true; }, true);
+  function releasePointer() {
+    if (!isPointerDown) return;
+    isPointerDown = false;
+    if (pendingRenderWhileDown && latestPayload) {
+      pendingRenderWhileDown = false;
+      setTimeout(() => { if (!isPointerDown && latestPayload) renderAll(latestPayload); }, 60);
+    }
+  }
+  document.addEventListener("pointerup", releasePointer, true);
+  document.addEventListener("pointercancel", releasePointer, true);
   let favFolders = (() => {
     try {
       const raw = JSON.parse(localStorage.getItem("caprun_fav_folders") || "{}");
@@ -1628,6 +1649,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
   function checkNotifications(payload) {
     const targetMap = (payload && payload.targets) || {};
+    const nowTs = Number((payload && payload.ts) || (Date.now() / 1000));
     const curJobs = new Map();
     const curAgents = new Map();
     for (const [alias, snap] of Object.entries(targetMap)) {
@@ -1636,14 +1658,29 @@ UI_HTML = r"""<!DOCTYPE html>
       for (const j of (snap.recent || [])) curJobs.set(alias + ":" + j.job_id, { state: j.state, job: j, target: alias });
       for (const a of (snap.detected_agents || [])) {
         if (a.kind === "cli") {
-          curAgents.set(alias + ":" + a.pid, {
+          const ak = alias + ":" + a.pid;
+          curAgents.set(ak, {
             activity: a.activity,
+            paused: Boolean(a.paused || a.activity === "paused"),
+            uptime_s: Number(a.uptime_s || 0),
             name: a.display_name || a.agent_name,
             project: a.project_name || "",
             target: alias
           });
+          if (a.activity === "idle" && !a.paused) {
+            if (!agentIdleSince.has(ak)) {
+              // On initial open, approximate already-idle duration from uptime; on transitions, start fresh at 0s!
+              const baseIdleStart = !seenInitialSnap ? (nowTs - Number(a.uptime_s || 0)) : nowTs;
+              agentIdleSince.set(ak, baseIdleStart);
+            }
+          } else {
+            agentIdleSince.delete(ak);
+          }
         }
       }
+    }
+    for (const k of Array.from(agentIdleSince.keys())) {
+      if (!curAgents.has(k)) agentIdleSince.delete(k);
     }
     if (!seenInitialSnap) {
       for (const [k, v] of curJobs) prevJobStates.set(k, v.state);
@@ -1815,36 +1852,48 @@ UI_HTML = r"""<!DOCTYPE html>
 
   async function loadLaunchOptions(targetOverride) {
     if (targetOverride) launchTarget = targetOverride;
+    const reqTarget = launchTarget;
+    const seq = ++launchReqSeq;
     launchLoading = true;
     remoteDirOpen = false;
     remoteDirData = null;
     if (launchModalOpen) renderLaunchModal();
     try {
-      const r = await fetch("/api/launch/options?target=" + encodeURIComponent(launchTarget));
-      launchData = await r.json();
+      const r = await fetch("/api/launch/options?target=" + encodeURIComponent(reqTarget));
+      const data = await r.json();
+      if (seq !== launchReqSeq) return;
+      launchData = data;
       const installed = (launchData.agents || []).filter(a => a.installed);
       if (installed.length && !installed.some(a => a.key === launchSelectedAgent)) {
         launchSelectedAgent = installed[0].key;
       }
-      const favs = Array.isArray(favFolders[launchTarget]) ? favFolders[launchTarget] : [];
+      const favs = Array.isArray(favFolders[reqTarget]) ? favFolders[reqTarget] : [];
       const recents = launchData.recent_folders || [];
       launchFolder = favs[0] || recents[0] || launchData.home_dir || "";
     } catch (e) {
+      if (seq !== launchReqSeq) return;
       launchData = { ok: false, error: String(e), agents: [], recent_folders: [], targets: [] };
     } finally {
-      launchLoading = false;
+      if (seq === launchReqSeq) {
+        launchLoading = false;
+        if (launchModalOpen) renderLaunchModal();
+      }
     }
-    if (launchModalOpen) renderLaunchModal();
   }
 
   async function loadRemoteDirs(path) {
+    const reqTarget = launchTarget;
+    const seq = ++remoteDirReqSeq;
     try {
-      const r = await fetch("/api/dirs?target=" + encodeURIComponent(launchTarget) + "&path=" + encodeURIComponent(path || ""));
-      remoteDirData = await r.json();
-      if (remoteDirData && remoteDirData.ok && remoteDirData.path) {
+      const r = await fetch("/api/dirs?target=" + encodeURIComponent(reqTarget) + "&path=" + encodeURIComponent(path || ""));
+      const data = await r.json();
+      if (seq !== remoteDirReqSeq || reqTarget !== launchTarget) return;
+      remoteDirData = data;
+      if (remoteDirData && remoteDirData.ok && remoteDirData.path && remoteDirData.path !== "__DRIVES__") {
         launchFolder = remoteDirData.path;
       }
     } catch (e) {
+      if (seq !== remoteDirReqSeq || reqTarget !== launchTarget) return;
       remoteDirData = { ok: false, error: String(e), dirs: [] };
     }
     if (launchModalOpen) renderLaunchModal();
@@ -1906,7 +1955,7 @@ UI_HTML = r"""<!DOCTYPE html>
       return;
     }
 
-    const isRemote = Boolean(launchData.is_remote || launchTarget !== "local");
+    const isRemote = (launchData && launchData.is_remote != null) ? Boolean(launchData.is_remote) : (launchTarget !== "local");
 
     // 2. Installed coding agents on the selected machine
     const agCard = el("div", "setup-card");
@@ -2017,6 +2066,9 @@ UI_HTML = r"""<!DOCTYPE html>
           }
         }
         br.appendChild(dList);
+        if (remoteDirData.truncated) {
+          br.appendChild(el("div", "section-sub", lang === "ko" ? "(상위 80개 폴더만 표시됨 — 경로를 직접 입력할 수 있습니다)" : "(showing first 80 folders — you can type any path directly)"));
+        }
       }
       dirCard.appendChild(br);
     }
@@ -2465,13 +2517,8 @@ UI_HTML = r"""<!DOCTYPE html>
     demoBtn.disabled = true;
     demoBtn.textContent = t("demoRunning");
     try {
-      const r = await fetch("/api/action/demo", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Caprun-Token": SESSION_TOKEN },
-        body: JSON.stringify({ target: chosen })
-      });
-      const data = await r.json();
-      if (!r.ok || !data.ok) {
+      const data = await postAction("/api/action/demo", { target: chosen });
+      if (!data.ok) {
         showToast(data.error || "Demo failed", true);
       } else {
         showToast(t("demoToast")(chosen), false);
@@ -2493,6 +2540,21 @@ UI_HTML = r"""<!DOCTYPE html>
       headers: { "Content-Type": "application/json", "X-Caprun-Token": SESSION_TOKEN },
       body: JSON.stringify(bodyObj)
     });
+    const ct = (r.headers.get("content-type") || "").toLowerCase();
+    if (r.status === 401 || r.status === 403) {
+      let errMsg = lang === "ko" ? "세션이 만료되었습니다. caprun 앱을 다시 열거나 페이지를 새로고침하세요." : "Session expired — reopen caprun or reload the page.";
+      if (ct.includes("application/json")) {
+        try {
+          const j = await r.json();
+          if (j && j.error) errMsg = j.error;
+        } catch (_) {}
+      }
+      return { ok: false, status: r.status, error: errMsg };
+    }
+    if (!ct.includes("application/json")) {
+      const txt = await r.text().catch(() => "");
+      return { ok: false, status: r.status, error: (txt.trim().slice(0, 180) || ("HTTP " + r.status)) };
+    }
     const data = await r.json();
     return { status: r.status, ...data };
   }
@@ -2561,11 +2623,14 @@ UI_HTML = r"""<!DOCTYPE html>
     if (READ_ONLY || !SESSION_TOKEN) return;
     btn.disabled = true;
     try {
-      const data = await postAction("/api/action/budget", {
-        target: targetAlias,
-        max_cpu: maxCpuVal,
-        ram_reserve: ramReserveVal
-      });
+      const body = { target: targetAlias };
+      if (maxCpuVal !== null && maxCpuVal !== undefined && String(maxCpuVal).trim() !== "") {
+        body.max_cpu = maxCpuVal;
+      }
+      if (ramReserveVal !== null && ramReserveVal !== undefined && String(ramReserveVal).trim() !== "") {
+        body.ram_reserve = ramReserveVal;
+      }
+      const data = await postAction("/api/action/budget", body);
       if (!data.ok) {
         showToast(data.error || "Budget update failed", true);
       } else {
@@ -2622,14 +2687,15 @@ UI_HTML = r"""<!DOCTYPE html>
       const data = await r.json();
       if (seq !== logReqSeq || selectedKey !== key) return;
       if (!data.ok) {
-        cachedLogs = { key, text: "", error: data.error || "Failed to load logs" };
+        cachedLogs = { key, text: "", loading: false, error: data.error || "Failed to load logs" };
       } else {
-        cachedLogs = { key, text: stripAnsi(data.text || ""), error: "" };
+        const rawLog = (data.chunk != null) ? data.chunk : (data.text || "");
+        cachedLogs = { key, text: stripAnsi(rawLog), loading: false, error: "" };
       }
       if (latestPayload) renderAll(latestPayload);
     } catch (e) {
       if (seq === logReqSeq && selectedKey === key) {
-        cachedLogs = { key, text: "", error: String(e) };
+        cachedLogs = { key, text: "", loading: false, error: String(e) };
         if (latestPayload) renderAll(latestPayload);
       }
     }
@@ -2669,10 +2735,10 @@ UI_HTML = r"""<!DOCTYPE html>
     card.tabIndex = 0;
 
     card.addEventListener("click", (ev) => {
-      if (ev.target && ev.target.closest("button")) return;
+      if (ev.target && (ev.target.closest("button") || ev.target.closest(".log-box"))) return;
       selectedKey = isSel ? null : key;
       if (selectedKey) {
-        cachedLogs = { key: selectedKey, text: t("loadingLogs"), error: "" };
+        cachedLogs = { key: selectedKey, text: "", loading: true, error: "" };
         fetchLogs(targetAlias, job.job_id);
       }
       if (latestPayload) renderAll(latestPayload);
@@ -2753,7 +2819,11 @@ UI_HTML = r"""<!DOCTYPE html>
       if (cachedLogs.key === key && cachedLogs.error) {
         dr.appendChild(el("div", "err-box", cachedLogs.error));
       } else {
-        const pre = el("pre", "log-box", (cachedLogs.key === key && cachedLogs.text) ? cachedLogs.text : t("noLogs"));
+        const logTxt = (cachedLogs.key === key && cachedLogs.loading)
+          ? t("loadingLogs")
+          : ((cachedLogs.key === key && cachedLogs.text) ? cachedLogs.text : t("noLogs"));
+        const pre = el("pre", "log-box", logTxt);
+        pre.dataset.logKey = key;
         dr.appendChild(pre);
       }
       card.appendChild(dr);
@@ -2761,11 +2831,39 @@ UI_HTML = r"""<!DOCTYPE html>
     return card;
   }
 
-  function renderDetectedAgents(entries) {
+  function ensureAgentToolbar() {
+    const toolbar = document.getElementById("agentToolbar");
+    if (agentToolbarEls) return agentToolbarEls;
+    const leftG = el("div", "toolbar-group");
+    const btns = {};
+    for (const id of ["all", "working", "idle"]) {
+      const b = el("button", "chip chip-sm", "");
+      b.type = "button";
+      b.addEventListener("click", () => { agentFilter = id; if (latestPayload) renderAll(latestPayload); });
+      leftG.appendChild(b);
+      btns[id] = b;
+    }
+    const rightG = el("div", "toolbar-group");
+    const sel = document.createElement("select");
+    sel.className = "sort-select";
+    const opts = {};
+    for (const sv of ["default", "ram", "uptime"]) {
+      const opt = document.createElement("option");
+      opt.value = sv;
+      sel.appendChild(opt);
+      opts[sv] = opt;
+    }
+    sel.addEventListener("change", () => { agentSort = sel.value; if (latestPayload) renderAll(latestPayload); });
+    rightG.appendChild(sel);
+    toolbar.replaceChildren(leftG, rightG);
+    agentToolbarEls = { toolbar, btns, sel, opts };
+    return agentToolbarEls;
+  }
+
+  function renderDetectedAgents(entries, nowTs) {
     const box = document.getElementById("detectedAgents");
     const toolbar = document.getElementById("agentToolbar");
     box.replaceChildren();
-    toolbar.replaceChildren();
     document.getElementById("detectedBadge").textContent = String(entries.length);
     if (!entries.length) {
       toolbar.classList.add("hidden");
@@ -2777,32 +2875,22 @@ UI_HTML = r"""<!DOCTYPE html>
 
     if (allCli.length > 0) {
       toolbar.classList.remove("hidden");
+      const tb = ensureAgentToolbar();
       const workingCnt = allCli.filter(x => x.agent.activity === "working" || x.agent.paused).length;
       const idleCnt = allCli.length - workingCnt;
-      const leftG = el("div", "toolbar-group");
-      const makeFilterBtn = (id, label) => {
-        const b = el("button", "chip chip-sm" + (agentFilter === id ? " active" : ""), label);
-        b.type = "button";
-        b.addEventListener("click", () => { agentFilter = id; if (latestPayload) renderAll(latestPayload); });
-        return b;
+      const lblMap = {
+        all: t("filterAll") + " (" + allCli.length + ")",
+        working: t("filterWorking") + " (" + workingCnt + ")",
+        idle: t("filterIdle") + " (" + idleCnt + ")"
       };
-      leftG.appendChild(makeFilterBtn("all", t("filterAll") + " (" + allCli.length + ")"));
-      leftG.appendChild(makeFilterBtn("working", t("filterWorking") + " (" + workingCnt + ")"));
-      leftG.appendChild(makeFilterBtn("idle", t("filterIdle") + " (" + idleCnt + ")"));
-      toolbar.appendChild(leftG);
-
-      const rightG = el("div", "toolbar-group");
-      const sel = document.createElement("select");
-      sel.className = "sort-select";
-      for (const [sv, sl] of [["default", t("sortDefault")], ["ram", t("sortRam")], ["uptime", t("sortUptime")]]) {
-        const opt = document.createElement("option");
-        opt.value = sv; opt.textContent = sl;
-        if (sv === agentSort) opt.selected = true;
-        sel.appendChild(opt);
+      for (const id of ["all", "working", "idle"]) {
+        tb.btns[id].textContent = lblMap[id];
+        tb.btns[id].className = "chip chip-sm" + (agentFilter === id ? " active" : "");
       }
-      sel.addEventListener("change", () => { agentSort = sel.value; if (latestPayload) renderAll(latestPayload); });
-      rightG.appendChild(sel);
-      toolbar.appendChild(rightG);
+      tb.opts.default.textContent = t("sortDefault");
+      tb.opts.ram.textContent = t("sortRam");
+      tb.opts.uptime.textContent = t("sortUptime");
+      if (tb.sel.value !== agentSort) tb.sel.value = agentSort;
     } else {
       toolbar.classList.add("hidden");
     }
@@ -2830,7 +2918,9 @@ UI_HTML = r"""<!DOCTYPE html>
           const aKey = item.target + ":" + a.pid;
           const isPaused = Boolean(a.paused || a.activity === "paused");
           const upSec = Number(a.uptime_s || 0);
-          const isStaleIdle = !isPaused && a.activity === "idle" && upSec >= 3600;
+          const idleStart = agentIdleSince.get(aKey);
+          const idleSec = (idleStart != null) ? Math.max(0, (nowTs || (Date.now() / 1000)) - idleStart) : 0;
+          const isStaleIdle = !isPaused && a.activity === "idle" && idleSec >= 3600;
           const tile = el("div", "agent-tile" + (isPaused ? " paused" : a.activity === "working" ? " working" : isStaleIdle ? " stale-idle" : ""));
           tile.style.borderLeftColor = agentColor(a.agent_name);
 
@@ -2878,8 +2968,9 @@ UI_HTML = r"""<!DOCTYPE html>
 
           if (!READ_ONLY && SESSION_TOKEN) {
             const ctrls = el("div", "agent-controls");
-            const isLocalTgt = item.target === "local";
-            const tgtOs = (latestPayload && latestPayload.targets && latestPayload.targets[item.target] && latestPayload.targets[item.target].host && latestPayload.targets[item.target].host.os) || "";
+            const tgtSnap = latestPayload && latestPayload.targets && latestPayload.targets[item.target];
+            const isLocalTgt = (tgtSnap && tgtSnap.is_remote != null) ? !tgtSnap.is_remote : (item.target === "local");
+            const tgtOs = (tgtSnap && tgtSnap.host && tgtSnap.host.os) || "";
             const canFocus = !isLocalTgt || Boolean(a.host_app || a.tty || tgtOs === "win32");
             if (canFocus) {
               const focusB = el("button", "btn btn-xs btn-ok", isLocalTgt ? t("focusBtn") : t("sshOpenBtn"));
@@ -2945,7 +3036,9 @@ UI_HTML = r"""<!DOCTYPE html>
         if (a.activity === "working") {
           ch.appendChild(el("span", "pill pill-ok", t("working")));
         }
-        if (!READ_ONLY && SESSION_TOKEN && item.target === "local") {
+        const dSnap = latestPayload && latestPayload.targets && latestPayload.targets[item.target];
+        const dIsLocal = (dSnap && dSnap.is_remote != null) ? !dSnap.is_remote : (item.target === "local");
+        if (!READ_ONLY && SESSION_TOKEN && dIsLocal) {
           const fb = el("button", "btn btn-xs btn-ghost", "↗");
           fb.type = "button";
           fb.title = t("focusBtn");
@@ -2990,6 +3083,20 @@ UI_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  function fmtReserveInput(bytesVal) {
+    if (bytesVal == null || isNaN(bytesVal)) return "2G";
+    const b = Math.max(0, Number(bytesVal));
+    if (b === 0) return "0";
+    const gib = 1024 * 1024 * 1024;
+    const mib = 1024 * 1024;
+    if (b >= gib) {
+      const g = b / gib;
+      return (Math.abs(g - Math.round(g)) < 0.01 ? String(Math.round(g)) : g.toFixed(1)) + "G";
+    }
+    if (b >= mib) return Math.round(b / mib) + "M";
+    return String(Math.round(b)) + "B";
+  }
+
   function renderBudgetPanel() {
     const panel = document.getElementById("budgetPanel");
     if (!activeBudgetTarget || READ_ONLY || !SESSION_TOKEN) {
@@ -3012,7 +3119,8 @@ UI_HTML = r"""<!DOCTYPE html>
     cpuIn.min = "1";
     cpuIn.max = String(h.cpu_total || 128);
     cpuIn.className = "budget-input";
-    cpuIn.value = String(h.cpu_budget || h.cpu_total || 1);
+    const initCpu = String(h.cpu_budget || h.cpu_total || 1);
+    cpuIn.value = initCpu;
     fCpu.appendChild(cpuIn);
     row1.appendChild(fCpu);
 
@@ -3021,7 +3129,8 @@ UI_HTML = r"""<!DOCTYPE html>
     const ramIn = document.createElement("input");
     ramIn.type = "text";
     ramIn.className = "budget-input";
-    ramIn.value = String(Math.max(1, Math.round((h.ram_reserve_bytes || 2147483648) / (1024 * 1024 * 1024)))) + "G";
+    const initRam = fmtReserveInput(h.ram_reserve_bytes != null ? h.ram_reserve_bytes : 2147483648);
+    ramIn.value = initRam;
     fRam.appendChild(ramIn);
     row1.appendChild(fRam);
     bBox.appendChild(row1);
@@ -3029,7 +3138,11 @@ UI_HTML = r"""<!DOCTYPE html>
     const row2 = el("div", "budget-row");
     const applyB = el("button", "btn btn-xs btn-primary", t("applyBtn"));
     applyB.type = "button";
-    applyB.addEventListener("click", () => applyBudget(alias, cpuIn.value, ramIn.value, applyB));
+    applyB.addEventListener("click", () => {
+      const cpuOut = (cpuIn.value.trim() !== initCpu) ? cpuIn.value.trim() : null;
+      const ramOut = (ramIn.value.trim() !== initRam) ? ramIn.value.trim() : null;
+      applyBudget(alias, cpuOut !== null ? cpuOut : cpuIn.value.trim(), ramOut, applyB);
+    });
     row2.appendChild(applyB);
 
     const closeB = el("button", "btn btn-xs btn-ghost", t("confirmNo"));
@@ -3058,12 +3171,14 @@ UI_HTML = r"""<!DOCTYPE html>
     if (READ_ONLY || !SESSION_TOKEN) return;
     if (btn) btn.disabled = true;
     try {
-      const data = await postAction("/api/action/gc", { target: alias, days: 0, clean_slots: false });
+      const data = await postAction("/api/action/gc", { target: alias, days: 7, clean_slots: false });
+      confirmGcTarget = null;
       if (!data.ok) {
         showToast(data.error || "Cleanup failed", true);
       } else {
         showToast(t("gcDone")(alias, Number(data.removed_jobs || 0)), false);
       }
+      if (latestPayload) renderAll(latestPayload);
     } catch (e) {
       showToast(String(e), true);
     } finally {
@@ -3160,10 +3275,22 @@ UI_HTML = r"""<!DOCTYPE html>
         });
         ctrlRow.appendChild(bBtn);
 
-        const gcB = el("button", "btn btn-xs btn-ghost", t("gcBtn"));
-        gcB.type = "button";
-        gcB.addEventListener("click", () => runMachineGc(alias, gcB));
-        ctrlRow.appendChild(gcB);
+        if (confirmGcTarget === alias) {
+          ctrlRow.appendChild(el("span", "section-sub", t("confirmGcQ")));
+          const gcYes = el("button", "btn btn-xs btn-danger", t("confirmYes"));
+          gcYes.type = "button";
+          gcYes.addEventListener("click", () => runMachineGc(alias, gcYes));
+          const gcNo = el("button", "btn btn-xs btn-ghost", t("confirmNo"));
+          gcNo.type = "button";
+          gcNo.addEventListener("click", () => { confirmGcTarget = null; if (latestPayload) renderAll(latestPayload); });
+          ctrlRow.appendChild(gcYes);
+          ctrlRow.appendChild(gcNo);
+        } else {
+          const gcB = el("button", "btn btn-xs btn-ghost", t("gcBtn"));
+          gcB.type = "button";
+          gcB.addEventListener("click", () => { confirmGcTarget = alias; if (latestPayload) renderAll(latestPayload); });
+          ctrlRow.appendChild(gcB);
+        }
 
         if (qPaused) {
           ctrlRow.appendChild(el("span", "pill pill-warn", t("queuePausedTag")));
@@ -3297,9 +3424,22 @@ UI_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  function hasLogSelection() {
+    try {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.toString()) return false;
+      const anchor = sel.anchorNode && (sel.anchorNode.nodeType === 3 ? sel.anchorNode.parentElement : sel.anchorNode);
+      return Boolean(anchor && anchor.closest && anchor.closest(".log-box"));
+    } catch (_) { return false; }
+  }
+
   function renderAll(payload) {
     latestPayload = payload;
     checkNotifications(payload);
+    if (isPointerDown) {
+      pendingRenderWhileDown = true;
+      return;
+    }
     const targetMap = payload.targets || {};
     const nowTs = payload.ts || (Date.now() / 1000);
     renderFilterBar(targetMap);
@@ -3332,31 +3472,46 @@ UI_HTML = r"""<!DOCTYPE html>
       strip.classList.add("hidden");
     }
 
+    // Preserve .log-box scroll position and skip job-list rebuild while user selects log text!
+    const selectingLogs = hasLogSelection();
+    const savedLogScroll = new Map();
+    for (const lb of document.querySelectorAll(".log-box[data-log-key]")) {
+      savedLogScroll.set(lb.dataset.logKey, { top: lb.scrollTop, left: lb.scrollLeft });
+    }
+
     // 1. Protected active/queued jobs
-    const protBox = document.getElementById("protectedJobs");
-    protBox.replaceChildren();
     document.getElementById("protectedBadge").textContent = String(activeJobs.length);
-    if (!activeJobs.length) {
-      protBox.appendChild(el("div", "empty", t("protectedEmpty")));
-    } else {
-      for (const item of activeJobs) {
-        protBox.appendChild(renderJobCard(item.job, item.target, nowTs));
+    if (!selectingLogs) {
+      const protBox = document.getElementById("protectedJobs");
+      protBox.replaceChildren();
+      if (!activeJobs.length) {
+        protBox.appendChild(el("div", "empty", t("protectedEmpty")));
+      } else {
+        for (const item of activeJobs) {
+          protBox.appendChild(renderJobCard(item.job, item.target, nowTs));
+        }
       }
     }
 
     // 2. Detected live AI agents
-    renderDetectedAgents(detectedEntries);
+    renderDetectedAgents(detectedEntries, nowTs);
 
     // 3. Recent protected jobs
     recentJobs.sort((a, b) => (b.job.finished_at || 0) - (a.job.finished_at || 0));
-    const recBox = document.getElementById("recentJobs");
-    recBox.replaceChildren();
     document.getElementById("recentBadge").textContent = String(recentJobs.length);
-    if (!recentJobs.length) {
-      recBox.appendChild(el("div", "empty", t("recentEmpty")));
-    } else {
-      for (const item of recentJobs.slice(0, 12)) {
-        recBox.appendChild(renderJobCard(item.job, item.target, nowTs));
+    if (!selectingLogs) {
+      const recBox = document.getElementById("recentJobs");
+      recBox.replaceChildren();
+      if (!recentJobs.length) {
+        recBox.appendChild(el("div", "empty", t("recentEmpty")));
+      } else {
+        for (const item of recentJobs.slice(0, 12)) {
+          recBox.appendChild(renderJobCard(item.job, item.target, nowTs));
+        }
+      }
+      for (const lb of document.querySelectorAll(".log-box[data-log-key]")) {
+        const sv = savedLogScroll.get(lb.dataset.logKey);
+        if (sv) { lb.scrollTop = sv.top; lb.scrollLeft = sv.left; }
       }
     }
 
@@ -3415,8 +3570,12 @@ UI_HTML = r"""<!DOCTYPE html>
 
   setInterval(() => {
     if (selectedKey) {
-      const [alias, jid] = selectedKey.split(":", 2);
-      if (alias && jid) fetchLogs(alias, jid);
+      const idx = selectedKey.lastIndexOf(":");
+      if (idx > 0) {
+        const alias = selectedKey.slice(0, idx);
+        const jid = selectedKey.slice(idx + 1);
+        if (alias && jid) fetchLogs(alias, jid);
+      }
     }
   }, 2000);
 })();

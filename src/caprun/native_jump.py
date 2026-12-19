@@ -15,13 +15,16 @@ Security invariants:
 
 from __future__ import annotations
 
+import base64
 import ctypes
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -161,32 +164,46 @@ def _mac_run_osascript(script: str, args: Sequence[str] = (), timeout: float = 4
         return (1, "", str(exc))
 
 
-def _mac_try_tmux_select(dev_tty: str) -> bool:
+def _mac_try_tmux_select(dev_tty: str) -> Tuple[bool, int, str]:
+    """Select matching tmux window/pane and return (matched, client_pid, client_tty)."""
     tmux_bin = shutil.which("tmux", path=_expanded_search_path())
     if not tmux_bin:
-        return False
+        return (False, 0, "")
     try:
         p = subprocess.run(
-            [tmux_bin, "list-panes", "-a", "-F", "#{pane_tty}\t#{window_id}\t#{pane_id}"],
+            [tmux_bin, "list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}\t#{window_id}\t#{pane_id}"],
             capture_output=True,
             text=True,
             timeout=1.5,
         )
         if p.returncode != 0:
-            return False
+            return (False, 0, "")
         for line in p.stdout.splitlines():
             parts = line.split("\t")
-            if len(parts) == 3 and parts[0].strip() == dev_tty:
-                subprocess.run([tmux_bin, "select-window", "-t", parts[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
-                subprocess.run([tmux_bin, "select-pane", "-t", parts[2]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
-                return True
+            if len(parts) == 4 and parts[0].strip() == dev_tty:
+                sess_name, win_id, pane_id = parts[1], parts[2], parts[3]
+                subprocess.run([tmux_bin, "select-window", "-t", win_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+                subprocess.run([tmux_bin, "select-pane", "-t", pane_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+                cp = subprocess.run(
+                    [tmux_bin, "list-clients", "-t", sess_name, "-F", "#{client_pid}\t#{client_tty}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+                if cp.returncode == 0:
+                    for cl in cp.stdout.splitlines():
+                        cparts = cl.split("\t")
+                        if len(cparts) == 2 and cparts[0].strip().isdigit():
+                            return (True, int(cparts[0].strip()), cparts[1].strip())
+                return (True, 0, "")
     except Exception:
-        return False
-    return False
+        return (False, 0, "")
+    return (False, 0, "")
 
 
-def _mac_focus_terminal_tab(app_name: str, dev_tty: str) -> Tuple[bool, str]:
+def _mac_focus_terminal_tab(app_name: str, dev_tty: str, *, activate_if_missing: bool = True) -> Tuple[bool, str]:
     if app_name == "Terminal":
+        fallback_line = '    activate\n    return "app"\n' if activate_if_missing else '    return "miss"\n'
         script = (
             "on run argv\n"
             "  set targetTty to item 1 of argv\n"
@@ -201,18 +218,22 @@ def _mac_focus_terminal_tab(app_name: str, dev_tty: str) -> Tuple[bool, str]:
             "        end if\n"
             "      end repeat\n"
             "    end repeat\n"
-            "    activate\n"
-            '    return "app"\n'
-            "  end tell\n"
+            + fallback_line
+            + "  end tell\n"
             "end run\n"
         )
         rc, out, _ = _mac_run_osascript(script, [dev_tty])
         if rc == 0:
+            if out == "miss":
+                return (False, "")
             return (True, "Terminal tab focused" if out == "tab" else "Terminal activated")
-        subprocess.Popen(["open", "-a", "Terminal"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return (True, "Terminal activated (grant Automation permission for exact tab focus)")
+        if activate_if_missing:
+            subprocess.Popen(["open", "-a", "Terminal"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return (True, "Terminal activated (grant Automation permission for exact tab focus)")
+        return (False, "")
 
     if app_name in ("iTerm2", "iTerm"):
+        fallback_line = '    activate\n    return "app"\n' if activate_if_missing else '    return "miss"\n'
         script = (
             "on run argv\n"
             "  set targetTty to item 1 of argv\n"
@@ -230,16 +251,19 @@ def _mac_focus_terminal_tab(app_name: str, dev_tty: str) -> Tuple[bool, str]:
             "        end repeat\n"
             "      end repeat\n"
             "    end repeat\n"
-            "    activate\n"
-            '    return "app"\n'
-            "  end tell\n"
+            + fallback_line
+            + "  end tell\n"
             "end run\n"
         )
         rc, out, _ = _mac_run_osascript(script, [dev_tty])
         if rc == 0:
+            if out == "miss":
+                return (False, "")
             return (True, "iTerm2 tab focused" if out == "tab" else "iTerm2 activated")
-        subprocess.Popen(["open", "-a", "iTerm"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return (True, "iTerm2 activated")
+        if activate_if_missing:
+            subprocess.Popen(["open", "-a", "iTerm"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return (True, "iTerm2 activated")
+        return (False, "")
     return (False, "")
 
 
@@ -266,8 +290,21 @@ def _win_focus_ancestor_window(pid: int, procs: Dict[int, Dict[str, Any]]) -> Tu
         from ctypes import wintypes
 
         u32 = ctypes.WinDLL("user32", use_last_error=True)
-        found: Dict[int, int] = {}
         WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+        u32.IsIconic.argtypes = [wintypes.HWND]
+        u32.IsIconic.restype = wintypes.BOOL
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+        u32.EnumWindows.restype = wintypes.BOOL
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+
+        found: Dict[int, int] = {}
 
         def cb(hwnd: int, _lp: int) -> bool:
             if not u32.IsWindowVisible(hwnd):
@@ -283,9 +320,11 @@ def _win_focus_ancestor_window(pid: int, procs: Dict[int, Dict[str, Any]]) -> Tu
         for cand in ancestors:
             hwnd = found.get(cand)
             if hwnd:
-                u32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                u32.SetForegroundWindow(hwnd)
-                return (True, f"Focused window for PID {cand}")
+                if u32.IsIconic(hwnd):
+                    u32.ShowWindow(hwnd, 9)  # SW_RESTORE only if minimized (preserves maximized state!)
+                if u32.SetForegroundWindow(hwnd):
+                    return (True, f"Focused window for PID {cand}")
+                return (False, f"Windows blocked foreground focus for PID {cand}; bring the window to front manually.")
     except Exception as exc:
         return (False, f"Window focus failed: {exc}")
     return (False, "No visible window found for this agent (may be running headless).")
@@ -313,7 +352,12 @@ def focus_agent_window(
         else:
             dev_tty = ""
         if dev_tty:
-            _mac_try_tmux_select(dev_tty)
+            tm_ok, tm_cpid, tm_ctty = _mac_try_tmux_select(dev_tty)
+            if tm_ok:
+                if tm_ctty:
+                    dev_tty = tm_ctty
+                if tm_cpid > 1 and not app_name:
+                    app_name, bundle, gui_pid = _mac_find_gui_ancestor(tm_cpid, procs, kind="cli")
         if dev_tty and app_name in ("Terminal", "iTerm2", "iTerm"):
             ok, msg = _mac_focus_terminal_tab(app_name, dev_tty)
             if ok:
@@ -334,10 +378,11 @@ def focus_agent_window(
             if rc == 0:
                 return {"ok": True, "message": f"Focused {label} (PID {gui_pid})"}
         if dev_tty:
-            # Fallback: try matching TTY across Terminal.app even when detached via login/tmux
-            ok, msg = _mac_focus_terminal_tab("Terminal", dev_tty)
-            if ok:
-                return {"ok": True, "message": f"{label}: {msg}"}
+            # Only activate Terminal/iTerm2 if an actual tab matches dev_tty (never blindly launch Terminal!)
+            for cand_app in ("Terminal", "iTerm2"):
+                ok, msg = _mac_focus_terminal_tab(cand_app, dev_tty, activate_if_missing=False)
+                if ok:
+                    return {"ok": True, "message": f"{label}: {msg}"}
         return {
             "ok": False,
             "error": f"{label} (PID {pid}) has no attached terminal or desktop window (background service).",
@@ -374,12 +419,15 @@ def focus_agent_window(
             except Exception:
                 pass
         if shutil.which("xdotool"):
-            for cand in ancestors:
-                p = subprocess.run(["xdotool", "search", "--pid", str(cand)], capture_output=True, text=True, timeout=2.0)
-                wids = [w.strip() for w in p.stdout.splitlines() if w.strip()]
-                if wids:
-                    subprocess.run(["xdotool", "windowactivate", wids[0]], timeout=2.0, check=False)
-                    return {"ok": True, "message": f"Focused {label}"}
+            try:
+                for cand in ancestors:
+                    p = subprocess.run(["xdotool", "search", "--pid", str(cand)], capture_output=True, text=True, timeout=2.0)
+                    wids = [w.strip() for w in p.stdout.splitlines() if w.strip()]
+                    if wids:
+                        subprocess.run(["xdotool", "windowactivate", wids[0]], timeout=2.0, check=False)
+                        return {"ok": True, "message": f"Focused {label}"}
+            except Exception:
+                pass
         return {"ok": False, "error": "Window focus requires wmctrl or xdotool on Linux X11."}
 
     return {"ok": False, "error": f"Window focus unsupported on {sys.platform}"}
@@ -428,14 +476,34 @@ def _open_native_terminal_cmd(shell_cmd: str, folder: str, argv_win: Optional[Li
         return (False, f"Could not open Terminal ({err or 'grant Automation permission to Terminal'})")
 
     if IS_WINDOWS:
+        # Write a clean temp .cmd wrapper to avoid wt.exe `;` subcommand splitting & cmd.exe quote stripping!
+        tmp_dir = worker.state_root() / "launch_tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        # Clean up stale .cmd scripts older than 1 hour
+        try:
+            import time as _t
+
+            cutoff = _t.time() - 3600.0
+            for old_f in tmp_dir.glob("caprun-launch-*.cmd"):
+                if old_f.stat().st_mtime < cutoff:
+                    old_f.unlink()
+        except OSError:
+            pass
+        cmd_file = tmp_dir / f"caprun-launch-{uuid.uuid4().hex[:10]}.cmd"
+        lines = ["@echo off", f'cd /d "{folder}"']
+        if argv_win:
+            lines.append(subprocess.list2cmdline(argv_win))
+        else:
+            lines.append("cmd /k")
+        cmd_file.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+        worker._chmod_safe(cmd_file, 0o600)
+
         wt = shutil.which("wt")
         if wt:
-            cmd = [wt, "-d", folder] + (argv_win or [])
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen([wt, "-d", folder, "cmd.exe", "/k", str(cmd_file)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return (True, "Opened in Windows Terminal")
-        cmd_exe = ["cmd.exe", "/k"] + (argv_win or [])
         subprocess.Popen(
-            cmd_exe,
+            ["cmd.exe", "/k", str(cmd_file)],
             cwd=folder,
             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010),
         )
@@ -468,7 +536,7 @@ def launch_new_agent(agent_key: str, folder: str) -> Dict[str, Any]:
     raw_dir = str(folder or "").strip() or str(Path.home())
     try:
         target_dir = Path(raw_dir).expanduser().resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         return {"ok": False, "error": f"Invalid folder path: {exc}"}
     if not target_dir.is_dir():
         return {"ok": False, "error": f"Folder does not exist: {target_dir}"}
@@ -480,11 +548,15 @@ def launch_new_agent(agent_key: str, folder: str) -> Dict[str, Any]:
             return {"ok": False, "error": f"{label} (`{exe_name}`) was not found in PATH on this machine."}
         exe_path = resolved
 
+    path_prefix = f"export PATH={shlex.quote(_expanded_search_path())}; " if not IS_WINDOWS else ""
     if exe_path:
-        shell_cmd = f"cd {shlex.quote(str(target_dir))} && {shlex.quote(exe_path)}"
+        shell_cmd = f"{path_prefix}cd {shlex.quote(str(target_dir))} && {shlex.quote(exe_path)}"
         win_argv = [exe_path]
     else:
-        shell_cmd = f"cd {shlex.quote(str(target_dir))}"
+        if IS_LINUX:
+            shell_cmd = f'{path_prefix}cd {shlex.quote(str(target_dir))} && exec "${{SHELL:-/bin/bash}}" -l'
+        else:
+            shell_cmd = f"cd {shlex.quote(str(target_dir))}"
         win_argv = []
 
     ok, msg = _open_native_terminal_cmd(shell_cmd, str(target_dir), argv_win=win_argv)
@@ -507,7 +579,7 @@ def pick_local_folder(initial_dir: str = "") -> Dict[str, Any]:
             p = Path(initial_dir).expanduser().resolve()
             if p.is_dir():
                 init = str(p)
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             pass
     if not init:
         init = str(Path.home())
@@ -607,17 +679,21 @@ def launch_remote_agent(
     ssh_prefix.extend(["--", host])
 
     if remote_os == "win32":
-        # Strict safe subset for Windows cmd/OpenSSH
-        if any(ch in clean_dir for ch in '"&|<>^%;`'):
+        # Strict validation (blocks PowerShell $(), quotes, backticks, cmd metachars!) AND
+        # base64-encoded Python launcher so BOTH cmd.exe and PowerShell DefaultShell execute safely!
+        if any(ch in clean_dir for ch in "\"'$`&|<>^%;"):
             return {"ok": False, "error": "Remote Windows folder contains unsafe shell characters"}
-        if clean_dir and exe_name:
-            remote_cmd = f'cmd /k "cd /d "{clean_dir}" && {exe_name}"'
-            argv = ssh_prefix + [remote_cmd]
-        elif clean_dir:
-            remote_cmd = f'cmd /k "cd /d "{clean_dir}""'
-            argv = ssh_prefix + [remote_cmd]
-        elif exe_name:
-            argv = ssh_prefix + [exe_name]
+        if clean_dir or exe_name:
+            payload_b64 = base64.b64encode(
+                json.dumps({"dir": clean_dir, "exe": exe_name}).encode("utf-8")
+            ).decode("ascii")
+            py_one = (
+                "import base64,json,os,subprocess; "
+                f"d=json.loads(base64.b64decode('{payload_b64}').decode('utf-8')); "
+                "d['dir'] and os.chdir(d['dir']); "
+                "subprocess.call([d['exe']] if d['exe'] else ['cmd.exe'])"
+            )
+            argv = ssh_prefix + [f'python -c "{py_one}"']
         else:
             argv = ssh_prefix
     else:
@@ -625,10 +701,20 @@ def launch_remote_agent(
             'export PATH="$HOME/.local/bin:$HOME/.local/node/bin:$HOME/.npm-global/bin:'
             '$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"'
         )
-        cd_part = f"cd {shlex.quote(clean_dir)} && " if clean_dir else ""
+        if clean_dir == "~":
+            cd_part = 'cd "$HOME" && '
+        elif clean_dir.startswith("~/"):
+            cd_part = f'cd "$HOME"/{shlex.quote(clean_dir[2:])} && '
+        elif clean_dir:
+            cd_part = f"cd {shlex.quote(clean_dir)} && "
+        else:
+            cd_part = ""
         if exe_name:
-            # Start login shell if agent exits or binary isn't found so user sees clear output
-            inner = f'{path_line}; {cd_part}exec {shlex.quote(exe_name)}'
+            # Drop into interactive shell if agent fails/exits non-zero so errors stay visible
+            inner = (
+                f"{path_line}; {cd_part}"
+                f'{shlex.quote(exe_name)}; rc=$?; if [ "$rc" -ne 0 ]; then exec "${{SHELL:-/bin/bash}}" -l; fi'
+            )
         else:
             inner = f'{path_line}; {cd_part}exec "${{SHELL:-/bin/bash}}" -l'
         remote_script = f"sh -c {shlex.quote(inner)}"

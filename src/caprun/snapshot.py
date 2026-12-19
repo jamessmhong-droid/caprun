@@ -208,14 +208,14 @@ def build_snapshot(
         (shadow_git / "info").mkdir(parents=True, exist_ok=True)
         (shadow_git / "refs" / "heads").mkdir(parents=True, exist_ok=True)
         (shadow_git / "refs" / "caprun").mkdir(parents=True, exist_ok=True)
-        (shadow_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (shadow_git / "HEAD").write_bytes(b"ref: refs/heads/main\n")
 
-        # Point alternates read-only at the real repo's objects directory
+        # Point alternates read-only at the real repo's objects directory (MUST be LF-only on Windows!)
         real_objects = common_git_dir / "objects"
         if not real_objects.is_dir():
             real_objects = real_git_dir / "objects"
-        (shadow_git / "objects" / "info" / "alternates").write_text(
-            real_objects.as_posix() + "\n", encoding="utf-8"
+        (shadow_git / "objects" / "info" / "alternates").write_bytes(
+            (real_objects.as_posix() + "\n").encode("utf-8")
         )
 
         # Copy .git/info/exclude so local excludes are respected in shadow_git!
@@ -255,7 +255,23 @@ def build_snapshot(
                         "Add it to .gitignore or pass --no-snapshot."
                     )
 
-        # Exclude UNTRACKED .env and .env.* by default unless explicitly in include_paths
+        # Guard untracked Git LFS files staged by `git add -A` (avoid broken 130B LFS pointers)
+        rc_lfs, lfs_out, _ = _git(["ls-files", ":(attr:filter=lfs)"], cwd=repo_root, env=env, timeout=10.0)
+        if rc_lfs == 0 and lfs_out.strip():
+            sample = ", ".join(lfs_out.strip().splitlines()[:3])
+            raise SnapshotError(
+                f"Git LFS-tracked files detected ({sample}); caprun snapshots do not transfer LFS blobs. "
+                "Mount via [shared.<name>] or pass --no-snapshot."
+            )
+
+        # Force-include any explicitly configured gitignored paths FIRST
+        for inc in include_paths or []:
+            if (repo_root / inc).exists():
+                rc_inc, _, err_inc = _git(["add", "-f", "--", inc], cwd=repo_root, env=env, timeout=15.0)
+                if rc_inc != 0:
+                    raise SnapshotError(f"Failed to include {inc!r}: {err_inc.strip()}")
+
+        # Exclude UNTRACKED .env and .env.* AFTER force-includes unless explicitly named in include_paths
         include_set = set(include_paths or [])
         rc_ls, staged_out, _ = _git(["ls-files", "-z"], cwd=repo_root, env=env, timeout=15.0)
         if rc_ls == 0 and staged_out:
@@ -277,13 +293,6 @@ def build_snapshot(
                 )
                 if rc_rm != 0:
                     raise SnapshotError(f"Failed to exclude .env file(s) from snapshot: {err_rm.strip()}")
-
-        # Force-include any explicitly configured gitignored paths
-        for inc in include_paths or []:
-            if (repo_root / inc).exists():
-                rc_inc, _, err_inc = _git(["add", "-f", "--", inc], cwd=repo_root, env=env, timeout=15.0)
-                if rc_inc != 0:
-                    raise SnapshotError(f"Failed to include {inc!r}: {err_inc.strip()}")
 
         rc_t, tree_sha, err_t = _git(["write-tree"], cwd=repo_root, env=env, timeout=30.0)
         if rc_t != 0 or not tree_sha.strip():

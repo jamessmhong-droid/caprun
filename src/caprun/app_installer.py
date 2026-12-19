@@ -31,7 +31,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .worker import _chmod_safe, _replace_retry, state_root
+from .worker import _chmod_safe, _replace_retry, flock_exclusive, funlock, state_root
 
 IS_MAC = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
@@ -194,12 +194,23 @@ def ui_live_file(state_dir: Optional[str] = None) -> Path:
     return state_root(state_dir) / "ui-live.json"
 
 
-def register_live_ui(port: int, url: str, state_dir: Optional[str] = None) -> Path:
+def register_live_ui(port: int, url: str, *, auth_token: str = "", state_dir: Optional[str] = None) -> Path:
     path = ui_live_file(state_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
-    data = {"pid": os.getpid(), "port": int(port), "url": url, "started_at": time.time()}
-    tmp.write_text(json.dumps(data, ensure_ascii=True) + "\n", encoding="utf-8")
+    data: Dict[str, Any] = {
+        "pid": os.getpid(),
+        "port": int(port),
+        "url": url,
+        "auth_token": auth_token,
+        "started_at": time.time(),
+    }
+    raw_bytes = (json.dumps(data, ensure_ascii=True) + "\n").encode("utf-8")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, raw_bytes)
+    finally:
+        os.close(fd)
     _chmod_safe(tmp, 0o600)
     _replace_retry(str(tmp), str(path))
     return path
@@ -217,16 +228,19 @@ def unregister_live_ui(state_dir: Optional[str] = None) -> None:
         pass
 
 
-def _probe_caprun_ui(port: int, timeout: float = 0.6) -> Optional[str]:
+def _probe_caprun_ui(port: int, *, auth_token: str = "", timeout: float = 0.6) -> Optional[str]:
     if port <= 0 or port > 65535:
         return None
     conn: Optional[http.client.HTTPConnection] = None
     try:
         conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
-        conn.request("GET", "/api/snapshot", headers={"Host": f"127.0.0.1:{int(port)}"})
+        hdrs = {"Host": f"127.0.0.1:{int(port)}"}
+        if auth_token:
+            hdrs["X-Caprun-Token"] = auth_token
+        conn.request("GET", "/api/snapshot", headers=hdrs)
         resp = conn.getresponse()
         body = resp.read()
-        if resp.status == 200:
+        if resp.status == 200 and resp.getheader("X-Caprun-Server") == "1":
             parsed = json.loads(body.decode("utf-8", errors="replace"))
             if isinstance(parsed, dict) and isinstance(parsed.get("targets"), dict):
                 return f"http://127.0.0.1:{int(port)}"
@@ -241,26 +255,46 @@ def _probe_caprun_ui(port: int, timeout: float = 0.6) -> Optional[str]:
     return None
 
 
-def find_running_ui_url(state_dir: Optional[str] = None, preferred_port: Optional[int] = None) -> Optional[str]:
-    candidates: List[int] = []
-    if preferred_port is not None:
-        candidates.append(int(preferred_port))
+def find_running_ui_info(
+    state_dir: Optional[str] = None,
+    preferred_port: Optional[int] = None,
+) -> Optional[Tuple[str, str]]:
+    """Return (base_url, auth_token) for a live caprun UI belonging to this user, or None."""
     live_p = ui_live_file(state_dir)
+    live_port = 0
+    live_tok = ""
     if live_p.is_file():
         try:
             info = json.loads(live_p.read_text(encoding="utf-8"))
-            p = int(info.get("port") or 0)
-            if p > 0 and p not in candidates:
-                candidates.append(p)
+            live_port = int(info.get("port") or 0)
+            live_tok = str(info.get("auth_token") or "")
         except (OSError, ValueError):
             pass
-    if 7421 not in candidates:
-        candidates.append(7421)
-    for p in candidates:
-        url = _probe_caprun_ui(p)
+
+    candidates: List[Tuple[int, str]] = []
+    if preferred_port is not None:
+        tok = live_tok if int(preferred_port) == live_port else ""
+        candidates.append((int(preferred_port), tok))
+    if live_port > 0 and all(p != live_port for p, _ in candidates):
+        candidates.append((live_port, live_tok))
+    if all(p != 7421 for p, _ in candidates):
+        candidates.append((7421, live_tok if live_port == 7421 else ""))
+    for p, tok in candidates:
+        url = _probe_caprun_ui(p, auth_token=tok)
         if url:
-            return url
+            return (url, tok)
     return None
+
+
+def find_running_ui_url(state_dir: Optional[str] = None, preferred_port: Optional[int] = None) -> Optional[str]:
+    hit = find_running_ui_info(state_dir=state_dir, preferred_port=preferred_port)
+    return hit[0] if hit else None
+
+
+def _open_url_with_token(base_url: str, auth_token: str) -> str:
+    if auth_token:
+        return f"{base_url}/?token={urllib.parse.quote(auth_token)}"
+    return base_url
 
 
 def _background_python() -> str:
@@ -278,60 +312,76 @@ def launch_or_open_ui(
     open_browser: bool = True,
     wait_s: float = 6.0,
 ) -> Dict[str, Any]:
-    """Reuse an already-running caprun board, or start one detached in the background and open it."""
-    existing = find_running_ui_url(state_dir=state_dir, preferred_port=port)
-    if existing:
+    """Reuse an already-running caprun board, or start one detached in the background (lock-serialized)."""
+    root = state_root(state_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / "ui-launch.lock"
+    lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        flock_exclusive(lfd, blocking=True)
+        existing = find_running_ui_info(state_dir=state_dir, preferred_port=port)
+        if existing:
+            base_url, tok = existing
+            if open_browser:
+                try:
+                    webbrowser.open(_open_url_with_token(base_url, tok))
+                except Exception:
+                    pass
+            return {"ok": True, "reused": True, "url": base_url}
+
+        cmd = [_background_python(), "-m", "caprun.cli", "ui", "--no-open"]
+        if state_dir:
+            cmd.extend(["--state-dir", str(state_dir)])
+        if port is not None:
+            cmd.extend(["--port", str(int(port))])
+
+        log_path = root / "ui-launcher.log"
+        popen_kwargs: Dict[str, Any] = {"stdin": subprocess.DEVNULL, "close_fds": True}
+        if IS_WINDOWS:
+            # CREATE_NO_WINDOW without DETACHED_PROCESS prevents console flash on Windows!
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        with open(log_path, "ab") as lf:
+            _chmod_safe(log_path, 0o600)
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, **popen_kwargs)
+
+        deadline = time.monotonic() + max(1.0, float(wait_s))
+        hit: Optional[Tuple[str, str]] = None
+        while time.monotonic() < deadline:
+            hit = find_running_ui_info(state_dir=state_dir, preferred_port=port)
+            if hit:
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.15)
+
+        if not hit:
+            return {
+                "ok": False,
+                "error": f"caprun UI did not become ready within {wait_s:.1f}s (see {log_path})",
+                "log_path": str(log_path),
+            }
+        base_url, tok = hit
         if open_browser:
             try:
-                webbrowser.open(existing)
+                webbrowser.open(_open_url_with_token(base_url, tok))
             except Exception:
                 pass
-        return {"ok": True, "reused": True, "url": existing}
-
-    cmd = [_background_python(), "-m", "caprun.cli", "ui", "--no-open"]
-    if state_dir:
-        cmd.extend(["--state-dir", str(state_dir)])
-    if port is not None:
-        cmd.extend(["--port", str(int(port))])
-
-    log_path = state_root(state_dir) / "ui-launcher.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    popen_kwargs: Dict[str, Any] = {"stdin": subprocess.DEVNULL, "close_fds": True}
-    if IS_WINDOWS:
-        popen_kwargs["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        )
-    else:
-        popen_kwargs["start_new_session"] = True
-
-    with open(log_path, "ab") as lf:
-        _chmod_safe(log_path, 0o600)
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, **popen_kwargs)
-
-    deadline = time.monotonic() + max(1.0, float(wait_s))
-    url: Optional[str] = None
-    while time.monotonic() < deadline:
-        url = find_running_ui_url(state_dir=state_dir, preferred_port=port)
-        if url:
-            break
-        if proc.poll() is not None:
-            break
-        time.sleep(0.15)
-
-    if not url:
-        return {
-            "ok": False,
-            "error": f"caprun UI did not become ready within {wait_s:.1f}s (see {log_path})",
-            "log_path": str(log_path),
-        }
-    if open_browser:
+        return {"ok": True, "reused": False, "url": base_url, "pid": proc.pid}
+    finally:
         try:
-            webbrowser.open(url)
+            funlock(lfd)
         except Exception:
             pass
-    return {"ok": True, "reused": False, "url": url, "pid": proc.pid}
+        try:
+            os.close(lfd)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -445,14 +495,16 @@ def _create_win_shortcut(lnk_path: Path, target_exe: str, args: str, icon_path: 
     env["CAPRUN_ARGS"] = args
     env["CAPRUN_ICON"] = f"{icon_path},0"
     env["CAPRUN_WORKDIR"] = str(Path.home())
-    subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-        env=env,
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=15.0,
-    )
+    run_kwargs: Dict[str, Any] = {
+        "env": env,
+        "check": True,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "timeout": 15.0,
+    }
+    if IS_WINDOWS:
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], **run_kwargs)
 
 
 def _install_windows_app(lnk_path: Path, *, also_desktop: bool = False) -> Tuple[bool, str]:
@@ -479,7 +531,14 @@ def _install_linux_app(desktop_path: Path) -> Tuple[bool, str]:
     icon_path.write_bytes(render_icon_png(256))
 
     desktop_path.parent.mkdir(parents=True, exist_ok=True)
-    py_escaped = sys.executable.replace("\\", "\\\\").replace('"', '\\"')
+    # Freedesktop Exec= escaping: escape \, ", $, `, and % (%%)
+    py_escaped = (
+        sys.executable.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+        .replace("%", "%%")
+    )
     entry = (
         "[Desktop Entry]\n"
         "Type=Application\n"
@@ -539,16 +598,50 @@ def pin_macos_dock(app_dir: Path) -> Tuple[bool, str]:
             check=True,
         )
         # Reload Dock officially via launchd (avoids killall)
-        subprocess.run(
+        kick = subprocess.run(
             ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.apple.Dock.agent"],
             capture_output=True,
             text=True,
             timeout=5.0,
             check=False,
         )
+        if kick.returncode != 0:
+            return (True, f"Added {resolved.name} to Dock plist (log out/in or restart Dock to refresh).")
         return (True, f"Pinned {resolved.name} to your macOS Dock.")
     except Exception as exc:
         return (False, f"Could not pin to Dock automatically: {exc}")
+
+
+def unpin_macos_dock(app_dir: Path) -> None:
+    """Remove app_dir from macOS Dock persistent-apps cleanly on uninstall (avoids '?' icon)."""
+    if not IS_MAC:
+        return
+    file_url = "file://" + urllib.parse.quote(str(app_dir.resolve()).rstrip("/") + "/")
+    try:
+        exp = subprocess.run(["defaults", "export", "com.apple.dock", "-"], capture_output=True, timeout=5.0, check=True)
+        dock_plist = plistlib.loads(exp.stdout)
+        apps = dock_plist.get("persistent-apps") or []
+        kept = []
+        changed = False
+        for entry in apps:
+            fdata = ((entry.get("tile-data") or {}).get("file-data") or {}) if isinstance(entry, dict) else {}
+            cur_url = str(fdata.get("_CFURLString") or "")
+            if cur_url.rstrip("/") == file_url.rstrip("/"):
+                changed = True
+                continue
+            kept.append(entry)
+        if changed:
+            dock_plist["persistent-apps"] = kept
+            new_xml = plistlib.dumps(dock_plist)
+            subprocess.run(["defaults", "import", "com.apple.dock", "-"], input=new_xml, timeout=5.0, check=True)
+            subprocess.run(
+                ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.apple.Dock.agent"],
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+    except Exception:
+        pass
 
 
 def install_app_launcher(*, also_desktop: bool = False, pin_dock: bool = False) -> Tuple[bool, str]:
@@ -579,6 +672,7 @@ def uninstall_app_launcher() -> Tuple[bool, str]:
             plist = path / "Contents" / "Info.plist"
             if not plist.is_file() or BUNDLE_ID not in plist.read_text(encoding="utf-8", errors="replace"):
                 return (False, f"Refusing to remove {path}: bundle ID does not match {BUNDLE_ID}")
+            unpin_macos_dock(path)
             shutil.rmtree(path)
             return (True, f"Removed {path}")
         if IS_WINDOWS:

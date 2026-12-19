@@ -152,44 +152,50 @@ def _unwrap_runner(argv):
 
 
 def _classify_segment(tokens):
-    """Return (preset, has_leading_assign) if segment is heavy, else (None, False)."""
+    """Return (preset, has_leading_assign, in_place_build) if segment is heavy, else (None, False, False)."""
     argv, has_assign = _strip_wrappers(tokens)
     if not argv:
-        return (None, False)
+        return (None, False, False)
     if _base_exe(argv[0]) == "caprun":
-        return (None, False)
+        return (None, False, False)
     if any(t in INFO_FLAGS for t in argv[1:]):
-        return (None, False)
+        return (None, False, False)
 
     inner = _unwrap_runner(argv)
     if not inner:
-        return (None, False)
+        return (None, False, False)
     exe = _base_exe(inner[0])
     rest = inner[1:]
 
     if exe in ("pytest", "vitest", "jest", "tox", "nox"):
-        return ("test", has_assign)
+        return ("test", has_assign, False)
     if exe == "cargo" and rest and rest[0] in ("test", "build", "bench", "check"):
-        return ("test", has_assign)
+        return ("test", has_assign, rest[0] == "build")
     if exe == "make":
         if any(t == "-j" or re.fullmatch(r"-j\d+", t) or t == "test" for t in rest):
-            return ("test", has_assign)
-        return (None, False)
+            return ("test", has_assign, "test" not in rest)
+        return (None, False, False)
     if exe in ("npm", "pnpm", "yarn", "bun"):
-        if rest and (rest[0] == "test" or (rest[0] == "run" and len(rest) >= 2 and rest[1] in ("test", "build"))):
-            return ("test", has_assign)
-        return (None, False)
+        if rest and rest[0] == "test":
+            return ("test", has_assign, False)
+        if rest and rest[0] == "run" and len(rest) >= 2 and rest[1] in ("test", "build"):
+            return ("test", has_assign, rest[1] == "build")
+        return (None, False, False)
     if exe in ("python", "python3") or re.fullmatch(r"python3\.\d+", exe):
         if len(rest) >= 2 and rest[0] == "-m" and rest[1] in ("pytest", "unittest"):
-            return ("test", has_assign)
+            return ("test", has_assign, False)
         if rest and rest[0] != "-c":
             for tok in rest:
                 if tok.startswith("-"):
                     continue
                 if HEAVY_SCRIPT_RE.search(os.path.basename(tok)):
-                    return ("backtest", has_assign)
+                    return ("backtest", has_assign, False)
                 break
-    return (None, False)
+    return (None, False, False)
+
+
+def _has_heredoc(cmd: str) -> bool:
+    return bool(re.search(r"<<-?\s*['\"]?[A-Za-z_][A-Za-z0-9_]*['\"]?", cmd))
 
 
 def main() -> int:
@@ -206,7 +212,7 @@ def main() -> int:
         return 0
     tool_input = event.get("tool_input") or {}
     cmd = str(tool_input.get("command") or "").strip()
-    if not cmd:
+    if not cmd or _has_heredoc(cmd):
         return 0
 
     segments = _split_raw_segments(cmd)
@@ -221,14 +227,15 @@ def main() -> int:
             rebuilt.append(raw_seg + sep)
             continue
         tokens = _tokenize_segment(stripped)
-        preset, has_assign = _classify_segment(tokens)
+        preset, has_assign, in_place = _classify_segment(tokens)
         if preset and matched_preset is None:
             matched_preset = preset
             # Preserve exact original segment; prefix `env` when leading VAR=val would break argv[0]
             lead_ws = raw_seg[: len(raw_seg) - len(raw_seg.lstrip())]
             trail_ws = raw_seg[len(raw_seg.rstrip()) :]
             inner_cmd = f"env {stripped}" if has_assign else stripped
-            rebuilt.append(f"{lead_ws}caprun run --preset {preset} -- {inner_cmd}{trail_ws}{sep}")
+            extra_flag = " --no-snapshot" if in_place else ""
+            rebuilt.append(f"{lead_ws}caprun run --preset {preset}{extra_flag} -- {inner_cmd}{trail_ws}{sep}")
         else:
             rebuilt.append(raw_seg + sep)
 

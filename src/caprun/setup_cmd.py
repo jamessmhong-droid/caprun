@@ -25,7 +25,7 @@ from .app_installer import get_app_launcher_status
 from .config import IS_WINDOWS, ConfigError, _targets_map, load_user_config, normalize_target_uri
 from .hooks import AGENTS_SNIPPET, HOOK_SCRIPT
 from .transport import TransportError, parse_ssh_uri
-from .worker import _chmod_safe, _replace_retry
+from .worker import _chmod_safe, _replace_retry, flock_exclusive, funlock
 
 SSH_SKIP_HOSTS = frozenset({"*", "github.com", "gitlab.com", "bitbucket.org", "ssh.github.com"})
 HOOK_MARKER = "caprun_pretool.py"
@@ -77,14 +77,16 @@ def discover_ssh_hosts() -> List[str]:
 
 
 def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    # Preserve symlinks in dotfiles setups by writing to resolved target!
+    dest = path.resolve() if path.is_symlink() else path
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
         _chmod_safe(Path(tmp_name), mode)
-        _replace_retry(tmp_name, str(path))
+        _replace_retry(tmp_name, str(dest))
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -253,6 +255,14 @@ def get_setup_status() -> Dict[str, Any]:
     }
 
 
+def _with_config_lock(cfg_path: Path):
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_p = cfg_path.parent / ".config.toml.lock"
+    lfd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
+    flock_exclusive(lfd, blocking=True)
+    return lfd
+
+
 def save_target_to_user_config(alias: str, raw_target: str, *, dry_run: bool = False) -> Tuple[bool, str]:
     alias_clean = re.sub(r"[^A-Za-z0-9_-]", "", alias.strip())
     if not alias_clean or alias_clean == "local" or alias_clean.startswith("-") or len(alias_clean) > 48:
@@ -266,31 +276,46 @@ def save_target_to_user_config(alias: str, raw_target: str, *, dry_run: bool = F
         raise ConfigError(str(exc)) from exc
 
     cfg_path = user_config_path()
-    existing_cfg = load_user_config()
-    targets_map = _targets_map(existing_cfg)
-    if alias_clean in targets_map:
-        return (True, f"Target `{alias_clean}` already saved in {cfg_path}")
-
-    block = f'\n[targets.{alias_clean}]\nssh = "{uri}"\n'
-    if dry_run:
-        return (True, f"[dry-run] Would add [targets.{alias_clean}] ({uri}) to {cfg_path}")
-
-    if cfg_path.is_file():
-        shutil.copy2(cfg_path, cfg_path.with_suffix(".toml.caprun.bak"))
-        prev = cfg_path.read_text(encoding="utf-8")
-        new_text = prev.rstrip() + "\n" + block
-    else:
-        new_text = (
-            "# caprun user configuration — saved machines open automatically with `caprun`\n"
-            'default_target = "local"\n'
-            + block
-        )
+    lfd = _with_config_lock(cfg_path)
     try:
-        tomllib.loads(new_text)
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"Generated invalid TOML for target `{alias_clean}`: {exc}") from exc
-    _atomic_write_text(cfg_path, new_text, mode=0o600)
-    return (True, f"Saved machine `{alias_clean}` ({uri}) to {cfg_path}")
+        existing_cfg = load_user_config()
+        targets_map = _targets_map(existing_cfg)
+        if alias_clean in targets_map:
+            if targets_map[alias_clean] == uri:
+                return (True, f"Target `{alias_clean}` already saved in {cfg_path}")
+            raise ConfigError(
+                f"Target `{alias_clean}` already points to {targets_map[alias_clean]}; remove it first to change."
+            )
+
+        block = f'\n[targets.{alias_clean}]\nssh = "{uri}"\n'
+        if dry_run:
+            return (True, f"[dry-run] Would add [targets.{alias_clean}] ({uri}) to {cfg_path}")
+
+        if cfg_path.is_file():
+            shutil.copy2(cfg_path, cfg_path.with_suffix(".toml.caprun.bak"))
+            prev = cfg_path.read_text(encoding="utf-8")
+            new_text = prev.rstrip() + "\n" + block
+        else:
+            new_text = (
+                "# caprun user configuration — saved machines open automatically with `caprun`\n"
+                'default_target = "local"\n'
+                + block
+            )
+        try:
+            tomllib.loads(new_text)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"Generated invalid TOML for target `{alias_clean}`: {exc}") from exc
+        _atomic_write_text(cfg_path, new_text, mode=0o600)
+        return (True, f"Saved machine `{alias_clean}` ({uri}) to {cfg_path}")
+    finally:
+        try:
+            funlock(lfd)
+        except Exception:
+            pass
+        try:
+            os.close(lfd)
+        except Exception:
+            pass
 
 
 def remove_target_from_user_config(alias: str, *, dry_run: bool = False) -> Tuple[bool, str]:
@@ -301,48 +326,61 @@ def remove_target_from_user_config(alias: str, *, dry_run: bool = False) -> Tupl
     if not cfg_path.is_file():
         return (True, f"Target `{alias_clean}` not in {cfg_path}")
 
-    raw_text = cfg_path.read_text(encoding="utf-8")
-    lines = raw_text.splitlines(keepends=True)
-    out_lines: List[str] = []
-    cur_section = ""
-    skip_section = False
-    removed = False
-    sec_re = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
-    inline_key_re = re.compile(rf"^\s*{re.escape(alias_clean)}\s*=")
+    lfd = _with_config_lock(cfg_path)
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8")
+        lines = raw_text.splitlines(keepends=True)
+        out_lines: List[str] = []
+        cur_section = ""
+        skip_section = False
+        removed = False
+        # Match BOTH `[table]` and `[[array_of_tables]]` so `[[...]]` is NEVER deleted!
+        sec_re = re.compile(r"^\s*\[\[?([^\[\]]+)\]\]?\s*(?:#.*)?$")
+        inline_key_re = re.compile(rf"^\s*{re.escape(alias_clean)}\s*=")
 
-    for line in lines:
-        m = sec_re.match(line)
-        if m:
-            sec_name = m.group(1).strip()
-            cur_section = sec_name
-            if sec_name in (f"targets.{alias_clean}", f"target.{alias_clean}"):
-                skip_section = True
+        for line in lines:
+            m = sec_re.match(line)
+            if m:
+                sec_name = m.group(1).strip()
+                is_array = line.lstrip().startswith("[[")
+                cur_section = "" if is_array else sec_name
+                if not is_array and sec_name in (f"targets.{alias_clean}", f"target.{alias_clean}"):
+                    skip_section = True
+                    removed = True
+                    continue
+                skip_section = False
+                out_lines.append(line)
+                continue
+            if skip_section:
+                continue
+            if cur_section in ("targets", "target") and inline_key_re.match(line):
                 removed = True
                 continue
-            skip_section = False
             out_lines.append(line)
-            continue
-        if skip_section:
-            continue
-        if cur_section in ("targets", "target") and inline_key_re.match(line):
-            removed = True
-            continue
-        out_lines.append(line)
 
-    if not removed:
-        return (True, f"Target `{alias_clean}` not found in {cfg_path}")
+        if not removed:
+            return (True, f"Target `{alias_clean}` not found in {cfg_path}")
 
-    new_text = re.sub(r"\n{3,}", "\n\n", "".join(out_lines)).rstrip() + "\n"
-    try:
-        tomllib.loads(new_text)
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"Refusing to write invalid TOML after removing `{alias_clean}`: {exc}") from exc
+        new_text = re.sub(r"\n{3,}", "\n\n", "".join(out_lines)).rstrip() + "\n"
+        try:
+            tomllib.loads(new_text)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"Refusing to write invalid TOML after removing `{alias_clean}`: {exc}") from exc
 
-    if dry_run:
-        return (True, f"[dry-run] Would remove `{alias_clean}` from {cfg_path}")
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".toml.caprun.bak"))
-    _atomic_write_text(cfg_path, new_text, mode=0o600)
-    return (True, f"Removed machine `{alias_clean}` from {cfg_path}")
+        if dry_run:
+            return (True, f"[dry-run] Would remove `{alias_clean}` from {cfg_path}")
+        shutil.copy2(cfg_path, cfg_path.with_suffix(".toml.caprun.bak"))
+        _atomic_write_text(cfg_path, new_text, mode=0o600)
+        return (True, f"Removed machine `{alias_clean}` from {cfg_path}")
+    finally:
+        try:
+            funlock(lfd)
+        except Exception:
+            pass
+        try:
+            os.close(lfd)
+        except Exception:
+            pass
 
 
 def _ask_yes_no(prompt: str, default: bool = False) -> bool:
