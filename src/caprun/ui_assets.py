@@ -337,7 +337,7 @@ UI_HTML = r"""<!DOCTYPE html>
   /* Detected live AI agents grid */
   .agent-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
     gap: 10px;
   }
   .agent-tile {
@@ -365,9 +365,7 @@ UI_HTML = r"""<!DOCTYPE html>
     font-weight: 700;
     font-size: 13.5px;
     white-space: nowrap;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex-shrink: 0;
   }
   .agent-folder {
     font-size: 12px;
@@ -517,7 +515,49 @@ UI_HTML = r"""<!DOCTYPE html>
   }
   .pill-ok, .pill-running, .pill-launching { background: var(--ok-soft); color: #4ade80; }
   .pill-warn, .pill-queued, .pill-stopping { background: var(--warn-soft); color: #fbbf24; }
-  .pill-err, .pill-failed, .pill-oom_killed, .pill-vram_killed, .pill-timed_out { background: var(--err-soft); color: #f87171; }
+  .pill-err, .pill-failed, .pill-oom_killed, .pill-vram_killed, .pill-timed_out, .pill-loop_stopped { background: var(--err-soft); color: #f87171; }
+  .pill-cost { background: rgba(99, 102, 241, 0.14); color: #a5b4fc; border: 1px solid rgba(129, 140, 248, 0.28); font-family: var(--mono); }
+  .guard-metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  @media (max-width: 720px) { .guard-metrics { grid-template-columns: 1fr; } }
+  .guard-metric {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .guard-metric-lbl { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 700; }
+  .guard-metric-val { font-size: 16px; font-weight: 800; font-family: var(--mono); color: var(--text); }
+  .guard-metric-val.warn { color: #fbbf24; }
+  .guard-metric-val.err { color: #f87171; }
+  .guard-metric-val.ok { color: #4ade80; }
+  .guard-metric-sub { font-size: 11px; color: var(--muted); }
+  .guard-session {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-left: 3px solid #6366f1;
+    border-radius: 8px;
+    padding: 8px 11px;
+    margin-bottom: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .guard-session:last-child { margin-bottom: 0; }
+  .guard-session.risk { border-color: rgba(239, 68, 68, 0.45); border-left-color: #ef4444; background: rgba(239, 68, 68, 0.08); }
+  .guard-session-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+  .guard-session-top { font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .guard-session-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); }
   .pill-muted, .pill-succeeded, .pill-canceled { background: rgba(148,163,184,0.14); color: #cbd5e1; }
   .pill-nocap { background: rgba(148, 163, 184, 0.10); color: #7d90ad; border: 1px solid rgba(148, 163, 184, 0.18); font-weight: 600; }
   .pill-cap { background: rgba(34, 197, 94, 0.14); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.28); }
@@ -1099,6 +1139,20 @@ UI_HTML = r"""<!DOCTYPE html>
         </div>
       </section>
 
+      <section class="card" id="guardSection">
+        <div class="section-head">
+          <div class="section-title">
+            <span id="guardTitle">Loop &amp; API Cost Guard</span>
+            <span id="guardSpendBadge" class="pill pill-cost">$0.00</span>
+            <span id="guardRiskBadge" class="pill pill-err hidden">0</span>
+          </div>
+          <span id="guardSub" class="section-sub">Auto-Pause Runaway Loops · Est. API Spend Cap</span>
+        </div>
+        <div id="guardToolbar" class="shield-toolbar"></div>
+        <div id="guardMetrics" class="guard-metrics"></div>
+        <div id="guardSessions"></div>
+      </section>
+
       <section class="card" id="shieldSection">
         <div class="section-head">
           <div class="section-title">
@@ -1352,9 +1406,18 @@ UI_HTML = r"""<!DOCTYPE html>
         failed: "Failed",
         oom_killed: "OOM Blocked",
         vram_killed: "VRAM Blocked",
+        loop_stopped: "Loop Blocked",
         timed_out: "Timed Out",
         canceled: "Stopped"
       },
+      guardTitle: "Loop & API Cost Guard",
+      guardSub: "Stops infinite retry loops · Est. API spend cap · Safe Pause (keeps context)",
+      guardAutoPauseOn: "⏸ Auto-Pause: ON",
+      guardAutoPauseOff: "🔔 Alert Only (Auto-Pause OFF)",
+      guardDemoBtn: "🔁 Try Loop Demo",
+      guardDemoToast: (t) => "3s Loop Guard Demo started on " + t + ": triggers API burst 429 & stops runaway retry loop!",
+      guardEmpty: "No active local Claude/Codex sessions in the last 30m. Click 'Try Loop Demo' to test infinite-loop & API burst blocking.",
+      loopSaved: "Loop Guard stopped runaway retry loop — sibling agents stayed safe",
       headline: (agents, run, q) => {
         const parts = [];
         parts.push(agents + " AI agent" + (agents === 1 ? "" : "s") + " live");
@@ -1532,9 +1595,18 @@ UI_HTML = r"""<!DOCTYPE html>
         failed: "실패",
         oom_killed: "OOM 차단됨",
         vram_killed: "VRAM 차단됨",
+        loop_stopped: "무한루프 차단됨",
         timed_out: "시간 초과",
         canceled: "중지됨"
       },
+      guardTitle: "무한루프 · API 비용 브레이크",
+      guardSub: "동일 명령 반복·API 폭주 차단 · 세션 컨텍스트 유지 안전 일시정지(Pause)",
+      guardAutoPauseOn: "⏸ 자동 일시정지: ON",
+      guardAutoPauseOff: "🔔 경고만 (자동 일시정지 OFF)",
+      guardDemoBtn: "🔁 3초 무한루프 방어 체험",
+      guardDemoToast: (t) => t + "에서 3초 무한루프 방어 체험 시작: API 폭주 429 차단 및 반복 출력 루프를 자동 정지합니다!",
+      guardEmpty: "최근 30분 내 로컬 Claude/Codex 세션이 없습니다. 위 '3초 무한루프 방어 체험'으로 루프·API 폭주 차단을 테스트해 보세요.",
+      loopSaved: "무한루프 브레이크가 폭주 반복 작업을 차단했습니다 — 다른 에이전트 무사",
       headline: (agents, run, q) => {
         const parts = [];
         parts.push("AI 에이전트 " + agents + "개 감지");
@@ -1702,6 +1774,9 @@ UI_HTML = r"""<!DOCTYPE html>
     const isKo = lang === "ko";
     if (job.preset === "shield-demo") {
       return isKo ? "🛡️ 보안 방어 체험 (키·파일·우회 소켓 차단 테스트)" : "🛡️ Security Shield Demo (credential & exfil containment)";
+    }
+    if (job.preset === "loop-demo") {
+      return isKo ? "🔁 무한루프 방어 체험 (API 폭주 429 · 반복 루프 차단)" : "🔁 Loop Guard Demo (API burst 429 & retry loop brake)";
     }
     if (job.preset === "demo") {
       const capS = fmtBytes(job.req_mem_bytes);
@@ -1997,6 +2072,8 @@ UI_HTML = r"""<!DOCTYPE html>
     document.getElementById("detectedSub").textContent = t("detectedSub");
     document.getElementById("setupHintText").textContent = t("setupHint");
     document.getElementById("copySetupBtn").textContent = t("copySetup");
+    document.getElementById("guardTitle").textContent = t("guardTitle");
+    document.getElementById("guardSub").textContent = t("guardSub");
     document.getElementById("shieldTitle").textContent = t("shieldTitle");
     document.getElementById("shieldSub").textContent = t("shieldSub");
     document.getElementById("recentTitle").textContent = t("recentTitle");
@@ -2978,6 +3055,11 @@ UI_HTML = r"""<!DOCTYPE html>
 
   function compactJobCmd(job) {
     const raw = String(job.command_display || "").trim();
+    if (raw.includes("[loop-demo]")) {
+      return lang === "ko"
+        ? "무한루프·API 폭주 시뮬레이션 (API 429 차단 + 반복 출력 자동 정지)"
+        : "runaway retry & API burst probe (429 throttle + output loop brake)";
+    }
     if (raw.includes("[shield-demo]")) {
       return lang === "ko"
         ? "4계층 방어 시뮬레이션 (~/.ssh · webhook.site · API키 DLP · raw TCP)"
@@ -3084,6 +3166,8 @@ UI_HTML = r"""<!DOCTYPE html>
       card.appendChild(el("div", "shield-box", "🛡️ " + t("oomSaved") + (job.retry_hint ? " · " + job.retry_hint : "")));
     } else if (job.state === "vram_killed") {
       card.appendChild(el("div", "shield-box", "🛡️ " + t("vramSaved") + (job.retry_hint ? " · " + job.retry_hint : "")));
+    } else if (job.state === "loop_stopped") {
+      card.appendChild(el("div", "shield-box", "🔁 " + t("loopSaved") + (job.error_detail ? " · " + job.error_detail : "")));
     } else if (job.error_detail) {
       card.appendChild(el("div", "err-box", job.error_detail + (job.retry_hint ? " — " + job.retry_hint : "")));
     }
@@ -3216,6 +3300,15 @@ UI_HTML = r"""<!DOCTYPE html>
           pills.appendChild(el("span", "pill " + actCls, actTxt));
           if (isStaleIdle) {
             pills.appendChild(el("span", "pill pill-warn", t("longIdleTag")));
+          }
+          if (Number(a.est_cost_usd || 0) > 0) {
+            pills.appendChild(el("span", "pill pill-cost", "~$" + Number(a.est_cost_usd).toFixed(2)));
+          }
+          if (a.loop_risk === "loop" || a.loop_risk === "cost_cap") {
+            const rl = a.loop_risk === "cost_cap"
+              ? (lang === "ko" ? "💸 비용 상한" : "💸 Cost Cap")
+              : (lang === "ko" ? "🔁 루프 감지" : "🔁 Loop");
+            pills.appendChild(el("span", "pill pill-err", rl));
           }
           pills.appendChild(el("span", "pill pill-nocap", t("noCap")));
           top.appendChild(pills);
@@ -3620,7 +3713,8 @@ UI_HTML = r"""<!DOCTYPE html>
       egress_proxy: "Egress Proxy/DLP",
       kernel_shield: "Kernel Shield",
       claude_hook: "PreToolUse Hook",
-      live_watchdog: "Live Watchdog"
+      live_watchdog: "Live Watchdog",
+      loop_guard: "Loop & Cost Guard"
     };
     for (const entry of allEvs.slice(0, 12)) {
       const e = entry.item;
@@ -3640,6 +3734,196 @@ UI_HTML = r"""<!DOCTYPE html>
       card.appendChild(el("div", "sec-target", (e.target || "-") + " — " + (e.detail || e.category || "")));
       if (e.cmdline) card.appendChild(el("div", "sec-cmd", e.cmdline));
       feedBox.appendChild(card);
+    }
+  }
+
+  let guardToolbarEls = null;
+  function ensureGuardToolbar() {
+    if (guardToolbarEls) return guardToolbarEls;
+    const bar = document.getElementById("guardToolbar");
+    const left = el("div", "toolbar-group");
+    const right = el("div", "toolbar-group");
+
+    const modeB = el("button", "btn btn-xs btn-ghost", "");
+    modeB.type = "button";
+    modeB.addEventListener("click", async () => {
+      if (READ_ONLY || !SESSION_TOKEN) return;
+      const tgt = activeShieldTarget((latestPayload && latestPayload.targets) || {});
+      const curCfg = ((latestPayload && latestPayload.targets && latestPayload.targets[tgt] && latestPayload.targets[tgt].guard && latestPayload.targets[tgt].guard.config) || {});
+      const nextAuto = !Boolean(curCfg.auto_pause);
+      modeB.disabled = true;
+      try {
+        const res = await postAction("/api/action/guard_policy", { target: tgt, auto_pause: nextAuto });
+        if (!res.ok) showToast(res.error || "Guard update failed", true);
+        else showToast(tgt + " Auto-Pause -> " + (nextAuto ? "ON" : "OFF"), false);
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        modeB.disabled = false;
+      }
+    });
+    left.appendChild(modeB);
+
+    const capSel = document.createElement("select");
+    capSel.className = "sort-select";
+    for (const [val, lbl] of [["5", "Session Cap: $5"], ["10", "Session Cap: $10"], ["15", "Session Cap: $15"], ["30", "Session Cap: $30"], ["50", "Session Cap: $50"], ["0", "Session Cap: Off"]]) {
+      const o = document.createElement("option");
+      o.value = val;
+      o.textContent = lbl;
+      capSel.appendChild(o);
+    }
+    capSel.addEventListener("change", async () => {
+      if (READ_ONLY || !SESSION_TOKEN) return;
+      const tgt = activeShieldTarget((latestPayload && latestPayload.targets) || {});
+      capSel.disabled = true;
+      try {
+        const res = await postAction("/api/action/guard_policy", { target: tgt, session_cost_usd: Number(capSel.value) });
+        if (!res.ok) showToast(res.error || "Cap update failed", true);
+        else showToast(tgt + " Session cap -> $" + capSel.value, false);
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        capSel.disabled = false;
+      }
+    });
+    left.appendChild(capSel);
+
+    const lDemoB = el("button", "btn btn-xs btn-ok", "");
+    lDemoB.type = "button";
+    lDemoB.addEventListener("click", async () => {
+      if (READ_ONLY || !SESSION_TOKEN) return;
+      const tgt = activeShieldTarget((latestPayload && latestPayload.targets) || {});
+      lDemoB.disabled = true;
+      try {
+        const res = await postAction("/api/action/guard_demo", { target: tgt });
+        if (!res.ok) showToast(res.error || "Loop demo failed", true);
+        else showToast(t("guardDemoToast")(tgt), false);
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        setTimeout(() => { lDemoB.disabled = false; }, 1600);
+      }
+    });
+    right.appendChild(lDemoB);
+
+    bar.replaceChildren(left, right);
+    guardToolbarEls = { bar, modeB, capSel, lDemoB };
+    return guardToolbarEls;
+  }
+
+  function renderLoopGuard(targetMap) {
+    const tb = ensureGuardToolbar();
+    const tgt = activeShieldTarget(targetMap);
+    const activeGuard = (targetMap[tgt] && targetMap[tgt].guard) || {};
+    const cfg = activeGuard.config || {};
+    const hideMut = READ_ONLY || !SESSION_TOKEN;
+
+    const autoOn = Boolean(cfg.auto_pause);
+    tb.modeB.textContent = autoOn ? t("guardAutoPauseOn") : t("guardAutoPauseOff");
+    tb.modeB.className = "btn btn-xs " + (autoOn ? "btn-ok" : "btn-ghost");
+    tb.lDemoB.textContent = t("guardDemoBtn");
+    const capVal = String(Math.round(Number(cfg.session_cost_usd != null ? cfg.session_cost_usd : 15)));
+    if (document.activeElement !== tb.capSel && ["0", "5", "10", "15", "30", "50"].includes(capVal)) {
+      tb.capSel.value = capVal;
+    }
+    tb.modeB.classList.toggle("hidden", hideMut);
+    tb.capSel.classList.toggle("hidden", hideMut);
+    tb.lDemoB.classList.toggle("hidden", hideMut);
+
+    let todayUsd = 0;
+    let hourUsd = 0;
+    let loopBlocked = 0;
+    let atRisk = 0;
+    const allSessions = [];
+    for (const [alias, snap] of Object.entries(targetMap || {})) {
+      if (selectedTargetFilter !== "ALL" && selectedTargetFilter !== alias) continue;
+      const g = snap.guard || {};
+      todayUsd += Number(g.today_cost_usd || 0);
+      hourUsd += Number(g.hourly_cost_usd || 0);
+      loopBlocked += Number(g.loop_blocked_count || 0);
+      atRisk += Number(g.at_risk_count || 0);
+      for (const s of (g.active_sessions || [])) allSessions.push({ target: alias, sess: s });
+    }
+
+    document.getElementById("guardSpendBadge").textContent = "~$" + todayUsd.toFixed(2) + (lang === "ko" ? " 오늘" : " today");
+    const rBadge = document.getElementById("guardRiskBadge");
+    if (atRisk > 0) {
+      rBadge.classList.remove("hidden");
+      rBadge.textContent = "🔁 " + atRisk + (lang === "ko" ? " 위험" : " at risk");
+    } else {
+      rBadge.classList.add("hidden");
+    }
+
+    const mBox = document.getElementById("guardMetrics");
+    mBox.replaceChildren();
+    const isKo = lang === "ko";
+    const mItems = [
+      {
+        lbl: isKo ? "오늘 추정 API 비용" : "Est. API Spend (Today)",
+        val: "$" + todayUsd.toFixed(2),
+        cls: todayUsd >= Number(cfg.hourly_cost_usd || 25) ? "warn" : "",
+        sub: isKo ? ("최근 1시간 $" + hourUsd.toFixed(2) + " · 상한 $" + Number(cfg.hourly_cost_usd || 25).toFixed(0) + "/h") : ("$" + hourUsd.toFixed(2) + " last 1h · cap $" + Number(cfg.hourly_cost_usd || 25).toFixed(0) + "/h"),
+      },
+      {
+        lbl: isKo ? "반복 루프 · API 폭주 브레이크" : "Loop & API Burst Caps",
+        val: (cfg.max_repeat_cmd || 6) + "x · " + (cfg.max_llm_rpm || 45) + " rpm",
+        cls: "ok",
+        sub: isKo ? ("출력 반복 " + (cfg.max_output_repeat || 200) + "줄 정지 · 차단 " + loopBlocked + "건") : ("output flood " + (cfg.max_output_repeat || 200) + "L · " + loopBlocked + " caught"),
+      },
+      {
+        lbl: isKo ? "제동 방식" : "Brake Action",
+        val: autoOn ? (isKo ? "자동 Pause" : "Auto-Pause") : (isKo ? "경고 + 훅 차단" : "Alert + Hook"),
+        cls: autoOn ? "ok" : "",
+        sub: isKo ? "SIGSTOP으로 세션 컨텍스트 유지" : "Preserves full session context",
+      },
+    ];
+    for (const mi of mItems) {
+      const card = el("div", "guard-metric");
+      card.appendChild(el("div", "guard-metric-lbl", mi.lbl));
+      card.appendChild(el("div", "guard-metric-val" + (mi.cls ? " " + mi.cls : ""), mi.val));
+      card.appendChild(el("div", "guard-metric-sub", mi.sub));
+      mBox.appendChild(card);
+    }
+
+    const sBox = document.getElementById("guardSessions");
+    sBox.replaceChildren();
+    if (!allSessions.length) {
+      sBox.appendChild(el("div", "empty", t("guardEmpty")));
+      return;
+    }
+    for (const item of allSessions.slice(0, 6)) {
+      const s = item.sess;
+      const isRisk = s.loop_risk === "loop" || s.loop_risk === "cost_cap";
+      const row = el("div", "guard-session" + (isRisk ? " risk" : ""));
+      const main = el("div", "guard-session-main");
+      const top = el("div", "guard-session-top");
+      top.appendChild(el("span", "", (s.agent_name || "agent") + " · " + (s.project_name || s.session_id.slice(0, 8))));
+      top.appendChild(el("span", "pill pill-cost", "~$" + Number(s.cost_usd || 0).toFixed(2)));
+      if (s.model) top.appendChild(el("span", "pill pill-muted", s.model));
+      if (isRisk) {
+        top.appendChild(el("span", "pill pill-err", s.loop_risk === "cost_cap" ? (isKo ? "💸 비용 상한 초과" : "💸 Cost Cap Hit") : (isKo ? "🔁 무한루프 감지" : "🔁 Loop Detected")));
+      } else if (s.paused) {
+        top.appendChild(el("span", "pill pill-warn", isKo ? "⏸ 일시정지됨" : "⏸ Paused"));
+      }
+      main.appendChild(top);
+      const subBits = [item.target, "10m ~$" + Number(s.cost_10m_usd || 0).toFixed(2), "5m turns " + (s.turns_5m || 0)];
+      if (s.repeat_hits >= 2) subBits.push("repeat " + s.repeat_hits + "x");
+      if (s.loop_detail) subBits.push(s.loop_detail);
+      main.appendChild(el("div", "guard-session-sub", subBits.join(" · ")));
+      row.appendChild(main);
+
+      if (!hideMut && s.matched_pid > 0) {
+        const prB = el("button", "btn btn-xs " + (s.paused ? "btn-ok" : (isRisk ? "btn-danger" : "btn-ghost")), s.paused ? t("resumeBtn") : t("pauseBtn"));
+        prB.type = "button";
+        prB.addEventListener("click", () => controlAgent(item.target, {
+          pid: s.matched_pid,
+          proc_start_time: s.matched_start_time || "",
+          display_name: s.agent_name || "agent",
+          agent_name: s.agent_name || "agent"
+        }, s.paused ? "resume" : "pause", prB));
+        row.appendChild(prB);
+      }
+      sBox.appendChild(row);
     }
   }
 
@@ -4171,6 +4455,9 @@ UI_HTML = r"""<!DOCTYPE html>
     // 2. Detected live AI agents
     renderDetectedAgents(detectedEntries, nowTs);
 
+    // 2a. Loop & API Cost Guard
+    renderLoopGuard(targetMap);
+
     // 2b. Data & API Exfiltration Shield + Audit Feed
     renderSecurityShield(targetMap);
 
@@ -4205,7 +4492,7 @@ UI_HTML = r"""<!DOCTYPE html>
     } else {
       for (const item of allEvents.slice(0, 20)) {
         const k = item.ev.kind || "";
-        const isAlert = ["oom_killed", "vram_killed", "timed_out", "failed"].includes(k);
+        const isAlert = ["oom_killed", "vram_killed", "loop_stopped", "timed_out", "failed"].includes(k);
         const isGood = k === "succeeded";
         const row = el("div", "event-item" + (isAlert ? " alert" : isGood ? " good" : ""));
         row.appendChild(el("div", "event-ts", fmtTime(item.ev.ts) + " · " + item.target));

@@ -55,7 +55,7 @@ DEFAULT_RAM_RESERVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety headroom
 DEFAULT_MEM_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB fallback cap
 MAX_PULL_TAR_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap for inline pull
 TERMINAL_STATES = frozenset(
-    {"succeeded", "failed", "oom_killed", "vram_killed", "timed_out", "canceled"}
+    {"succeeded", "failed", "oom_killed", "vram_killed", "timed_out", "canceled", "loop_stopped"}
 )
 LIVE_STATES = frozenset({"launching", "running", "stopping"})
 ACTIVE_STATES = frozenset({"queued", "launching", "running", "stopping"})
@@ -3438,6 +3438,609 @@ def get_shield_config(conn: sqlite3.Connection) -> Dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Loop & API Cost Guard (Runaway Retry Loop + Token/Cost Spike + Safe Pause)
+# ---------------------------------------------------------------------------
+
+_LLM_API_HOSTS = frozenset(
+    {
+        "api.anthropic.com",
+        "api.openai.com",
+        "generativelanguage.googleapis.com",
+        "api.x.ai",
+        "api.deepseek.com",
+        "openrouter.ai",
+        "api.mistral.ai",
+        "api.groq.com",
+        "api.together.xyz",
+        "api.cohere.com",
+        "api.fireworks.ai",
+        "api.perplexity.ai",
+    }
+)
+_GUARD_BENIGN_EXES = frozenset({"ls", "pwd", "ps", "cat", "head", "tail", "echo", "date", "whoami", "which", "wc", "stat"})
+_GUARD_BENIGN_GIT = frozenset({"status", "diff", "log", "branch", "show", "rev-parse"})
+_USAGE_FILE_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+_AUTO_PAUSED_SESSIONS: Dict[str, float] = {}
+_LOOP_ALERT_LOGGED: Dict[str, float] = {}
+_LOOP_LINE_NUM_RE = re.compile(r"(?:0x[0-9a-fA-F]+|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b|\b\d+\b)")
+
+
+def _sync_guard_config_file(root: Path, cfg: Dict[str, Any]) -> None:
+    try:
+        _atomic_write_json(root / "guard_config.json", cfg, mode=0o600)
+    except OSError:
+        pass
+
+
+def get_guard_config(conn: sqlite3.Connection, root: Optional[Path] = None) -> Dict[str, Any]:
+    rows = conn.execute(
+        """
+        SELECT key, value FROM meta
+        WHERE key IN (
+            'guard_enabled', 'guard_auto_pause', 'guard_max_repeat_cmd',
+            'guard_session_cost_usd', 'guard_hourly_cost_usd',
+            'guard_max_llm_rpm', 'guard_max_output_repeat'
+        )
+        """
+    ).fetchall()
+    kv = {str(r["key"]): str(r["value"]) for r in rows}
+
+    def _int(k: str, default: int, lo: int, hi: int) -> int:
+        try:
+            v = int(kv.get(k, str(default)))
+            return max(lo, min(hi, v))
+        except (TypeError, ValueError):
+            return default
+
+    def _flt(k: str, default: float, lo: float, hi: float) -> float:
+        try:
+            v = float(kv.get(k, str(default)))
+            return round(max(lo, min(hi, v)), 2)
+        except (TypeError, ValueError):
+            return default
+
+    cfg = {
+        "enabled": kv.get("guard_enabled", "1") != "0",
+        "auto_pause": kv.get("guard_auto_pause", "0") == "1",
+        "max_repeat_cmd": _int("guard_max_repeat_cmd", 6, 2, 50),
+        "repeat_window_sec": 180,
+        "session_cost_usd": _flt("guard_session_cost_usd", 15.0, 0.0, 5000.0),
+        "hourly_cost_usd": _flt("guard_hourly_cost_usd", 25.0, 0.0, 5000.0),
+        "max_llm_rpm": _int("guard_max_llm_rpm", 45, 0, 600),
+        "max_output_repeat": _int("guard_max_output_repeat", 200, 0, 10000),
+    }
+    if root is not None and not (root / "guard_config.json").is_file():
+        _sync_guard_config_file(root, cfg)
+    return cfg
+
+
+def _estimate_model_cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_write_tokens: int = 0,
+    cache_read_tokens: int = 0,
+) -> float:
+    m = str(model or "").lower()
+    # Standard published list rates (USD per 1M tokens: in, out, cache_write, cache_read)
+    if "opus" in m:
+        r_in, r_out, r_cw, r_cr = 15.0, 75.0, 18.75, 1.50
+    elif "haiku" in m:
+        r_in, r_out, r_cw, r_cr = 0.80, 4.0, 1.0, 0.08
+    elif "sonnet" in m or "claude" in m:
+        r_in, r_out, r_cw, r_cr = 3.0, 15.0, 3.75, 0.30
+    elif "o3" in m or "gpt-5" in m or "codex" in m:
+        r_in, r_out, r_cw, r_cr = 2.50, 10.0, 0.0, 0.625
+    elif "gpt-4o" in m or "o4-mini" in m:
+        r_in, r_out, r_cw, r_cr = 2.50, 10.0, 0.0, 1.25
+    elif "gemini" in m and "flash" in m:
+        r_in, r_out, r_cw, r_cr = 0.15, 0.60, 0.0, 0.0375
+    elif "gemini" in m:
+        r_in, r_out, r_cw, r_cr = 1.25, 5.0, 0.0, 0.3125
+    else:
+        r_in, r_out, r_cw, r_cr = 3.0, 15.0, 3.75, 0.30
+    return (
+        max(0, input_tokens) * r_in
+        + max(0, output_tokens) * r_out
+        + max(0, cache_write_tokens) * r_cw
+        + max(0, cache_read_tokens) * r_cr
+    ) / 1_000_000.0
+
+
+def _parse_iso_ts(val: Any) -> float:
+    if isinstance(val, (int, float)):
+        v = float(val)
+        return v / 1000.0 if v > 1e12 else v
+    s = str(val or "").strip()
+    if not s:
+        return 0.0
+    try:
+        from datetime import datetime, timezone
+
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _is_benign_guard_cmd(cmd: str) -> bool:
+    s = cmd.strip()
+    if not s or len(s) < 4:
+        return True
+    parts = s.split()
+    exe = _strip_exe_name(parts[0])
+    if exe in _GUARD_BENIGN_EXES:
+        return True
+    if exe == "git" and len(parts) >= 2 and parts[1] in _GUARD_BENIGN_GIT:
+        return True
+    if exe == "caprun" and len(parts) >= 2 and parts[1] in ("status", "wait", "logs", "doctor", "guard", "shield"):
+        return True
+    return False
+
+
+def _parse_claude_jsonl_usage(path: Path) -> Dict[str, Any]:
+    """Parse ONLY numeric token usage, model, cwd, and repeated Bash signatures (never stores prompts)."""
+    req_usage: Dict[str, Tuple[float, str, int, int, int, int]] = {}
+    recent_cmds: List[Tuple[float, str]] = []
+    cwd = ""
+    session_id = path.stem
+    last_model = ""
+    last_ts = 0.0
+    try:
+        # Cap read to last 4 MiB for massive multi-hour transcripts so polling stays <5ms
+        sz = path.stat().st_size
+        with open(path, "rb") as fh:
+            if sz > 4 * 1024 * 1024:
+                fh.seek(sz - 4 * 1024 * 1024)
+                fh.readline()
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return {}
+
+    for line in raw.splitlines():
+        if not line or line[0] != "{":
+            continue
+        if '"usage"' not in line and '"tool_use"' not in line and '"cwd"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if not cwd and isinstance(obj.get("cwd"), str) and obj["cwd"]:
+            cwd = obj["cwd"]
+        if isinstance(obj.get("sessionId"), str) and obj["sessionId"]:
+            session_id = obj["sessionId"]
+        ts = _parse_iso_ts(obj.get("timestamp"))
+        if ts > last_ts:
+            last_ts = ts
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            continue
+        model = str(msg.get("model") or obj.get("requestedModel") or last_model or "")
+        if model:
+            last_model = model
+        usage = msg.get("usage")
+        if isinstance(usage, dict):
+            req_id = str(obj.get("requestId") or msg.get("id") or obj.get("uuid") or len(req_usage))
+            in_t = int(usage.get("input_tokens") or 0)
+            out_t = int(usage.get("output_tokens") or 0)
+            cw_t = int(usage.get("cache_creation_input_tokens") or 0)
+            cr_t = int(usage.get("cache_read_input_tokens") or 0)
+            prev = req_usage.get(req_id)
+            if prev is None or (in_t + out_t + cw_t + cr_t) >= (prev[2] + prev[3] + prev[4] + prev[5]):
+                req_usage[req_id] = (ts or last_ts, model, in_t, out_t, cw_t, cr_t)
+        content = msg.get("content")
+        if isinstance(content, list):
+            for blk in content:
+                if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                    continue
+                tname = str(blk.get("name") or "")
+                tinp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                if tname == "Bash" and isinstance(tinp.get("command"), str):
+                    nc = re.sub(r"\s+", " ", tinp["command"].strip())[:200]
+                    if nc and not _is_benign_guard_cmd(nc):
+                        recent_cmds.append((ts or last_ts, _redact_security_text(nc, 120)))
+
+    return {
+        "agent_name": "claude",
+        "session_id": session_id[:36],
+        "cwd": cwd,
+        "project_name": os.path.basename(cwd.rstrip("/\\")) if cwd else path.parent.name,
+        "model": last_model,
+        "last_ts": last_ts,
+        "turns": list(req_usage.values()),
+        "recent_cmds": recent_cmds[-24:],
+    }
+
+
+def _parse_codex_jsonl_usage(path: Path) -> Dict[str, Any]:
+    """Parse Codex CLI local session JSONL token usage (numeric usage + cwd only)."""
+    turns: List[Tuple[float, str, int, int, int, int]] = []
+    cwd = ""
+    model = "codex"
+    last_ts = 0.0
+    prev_total_in = 0
+    prev_total_out = 0
+    try:
+        sz = path.stat().st_size
+        with open(path, "rb") as fh:
+            if sz > 2 * 1024 * 1024:
+                fh.seek(sz - 2 * 1024 * 1024)
+                fh.readline()
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return {}
+    for line in raw.splitlines():
+        if not line or line[0] != "{":
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ts = _parse_iso_ts(obj.get("timestamp"))
+        if ts > last_ts:
+            last_ts = ts
+        pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        if not cwd and isinstance(pl.get("cwd"), str) and pl["cwd"]:
+            cwd = pl["cwd"]
+        if isinstance(pl.get("model"), str) and pl["model"]:
+            model = pl["model"]
+        if pl.get("type") == "token_count" and isinstance(pl.get("info"), dict):
+            lu = pl["info"].get("last_token_usage") or pl["info"].get("total_token_usage")
+            if isinstance(lu, dict):
+                in_t = int(lu.get("input_tokens") or 0)
+                out_t = int(lu.get("output_tokens") or 0)
+                cr_t = int(lu.get("cached_input_tokens") or 0)
+                if pl["info"].get("last_token_usage"):
+                    turns.append((ts or last_ts, model, max(0, in_t - cr_t), out_t, 0, cr_t))
+                elif in_t > prev_total_in or out_t > prev_total_out:
+                    di = max(0, in_t - prev_total_in)
+                    do = max(0, out_t - prev_total_out)
+                    prev_total_in, prev_total_out = in_t, out_t
+                    turns.append((ts or last_ts, model, max(0, di - cr_t), do, 0, min(di, cr_t)))
+    return {
+        "agent_name": "codex",
+        "session_id": path.stem[:36],
+        "cwd": cwd,
+        "project_name": os.path.basename(cwd.rstrip("/\\")) if cwd else "codex",
+        "model": model,
+        "last_ts": last_ts,
+        "turns": turns,
+        "recent_cmds": [],
+    }
+
+
+def _detect_output_repeat_loop(log_path: Path, threshold: int) -> Optional[Tuple[int, str]]:
+    """Detect runaway identical-line output flood inside a managed job log tail."""
+    if threshold <= 0 or not log_path.is_file():
+        return None
+    try:
+        sz = log_path.stat().st_size
+        if sz < threshold * 10:
+            return None
+        read_len = min(sz, 96 * 1024)
+        with open(log_path, "rb") as fh:
+            if sz > read_len:
+                fh.seek(sz - read_len)
+            tail = fh.read(read_len).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = tail.splitlines()
+    if len(lines) < threshold:
+        return None
+    window = lines[-max(threshold * 2, 300) :]
+    counts: Dict[str, int] = {}
+    samples: Dict[str, str] = {}
+    consec_norm = ""
+    consec_run = 0
+    best_count = 0
+    best_sample = ""
+    for raw_ln in window:
+        s = raw_ln.strip()
+        if len(s) < 12:
+            continue
+        # Ignore progress bars (mostly block chars / percent bars)
+        if s.count("█") > 4 or s.count("#") > 12 or s.count("=") > 12:
+            continue
+        norm = _LOOP_LINE_NUM_RE.sub("#", s)[:140]
+        if norm == consec_norm:
+            consec_run += 1
+        else:
+            consec_norm = norm
+            consec_run = 1
+        cnt = counts.get(norm, 0) + 1
+        counts[norm] = cnt
+        if norm not in samples:
+            samples[norm] = s[:120]
+        eff = max(consec_run, cnt)
+        if eff > best_count:
+            best_count = eff
+            best_sample = samples[norm]
+    if best_count >= threshold:
+        return (best_count, _redact_security_text(best_sample, 120))
+    return None
+
+
+def _discover_recent_session_files(now: float) -> List[Tuple[str, Path]]:
+    cutoff = now - 86400.0
+    home = Path.home()
+    found: List[Tuple[float, str, Path]] = []
+    # Claude Code transcripts (~/.claude/projects/*/*.jsonl)
+    claude_dir = home / ".claude" / "projects"
+    if claude_dir.is_dir():
+        try:
+            for proj in claude_dir.iterdir():
+                if not proj.is_dir():
+                    continue
+                try:
+                    for fp in proj.iterdir():
+                        if fp.suffix == ".jsonl" and fp.is_file():
+                            st = fp.stat()
+                            if st.st_mtime >= cutoff:
+                                found.append((st.st_mtime, "claude", fp))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    # Codex CLI sessions (~/.codex/sessions/YYYY/MM/DD/*.jsonl)
+    codex_dir = home / ".codex" / "sessions"
+    if codex_dir.is_dir():
+        try:
+            for fp in codex_dir.rglob("*.jsonl"):
+                try:
+                    st = fp.stat()
+                    if st.st_mtime >= cutoff:
+                        found.append((st.st_mtime, "codex", fp))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    found.sort(key=lambda x: x[0], reverse=True)
+    return [(kind, fp) for _, kind, fp in found[:40]]
+
+
+def scan_agent_usage_and_loops(
+    root: Path,
+    conn: sqlite3.Connection,
+    guard_cfg: Dict[str, Any],
+    detected_agents: List[Dict[str, Any]],
+    pre_snap: Tuple[Dict[int, Dict[str, Any]], Dict[int, List[int]]],
+) -> Dict[str, Any]:
+    """Scan local agent transcripts for Est. API cost & repeat loops; optionally auto-pause runaway agents."""
+    now = now_ts()
+    lt = time.localtime(now)
+    midnight_ts = now - (lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec)
+    hour_ago = now - 3600.0
+    ten_m_ago = now - 600.0
+    five_m_ago = now - 300.0
+    active_cutoff = now - 1800.0
+    win_sec = float(guard_cfg.get("repeat_window_sec") or 180)
+    max_repeat = int(guard_cfg.get("max_repeat_cmd") or 6)
+    sess_cap = float(guard_cfg.get("session_cost_usd") or 0.0)
+    hour_cap = float(guard_cfg.get("hourly_cost_usd") or 0.0)
+
+    today_cost = 0.0
+    hourly_cost = 0.0
+    today_tokens = 0
+    active_sessions: List[Dict[str, Any]] = []
+
+    # Map live CLI agents by normalized cwd_path so we can bind session cost/loop to exact live PID
+    agents_by_cwd: Dict[str, List[Dict[str, Any]]] = {}
+    for ag in detected_agents:
+        if ag.get("kind") != "cli":
+            continue
+        c = str(ag.get("cwd_path") or "").strip()
+        if c:
+            try:
+                rc = os.path.realpath(c)
+            except OSError:
+                rc = c
+            agents_by_cwd.setdefault(rc, []).append(ag)
+
+    files = _discover_recent_session_files(now)
+    # Trim stale cache entries
+    if len(_USAGE_FILE_CACHE) > 120:
+        _USAGE_FILE_CACHE.clear()
+
+    seen_session_keys: set = set()
+    for kind, fp in files:
+        try:
+            st = fp.stat()
+        except OSError:
+            continue
+        key = str(fp)
+        cached = _USAGE_FILE_CACHE.get(key)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            parsed = cached[2]
+        else:
+            parsed = _parse_claude_jsonl_usage(fp) if kind == "claude" else _parse_codex_jsonl_usage(fp)
+            _USAGE_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, parsed)
+        if not parsed:
+            continue
+        dedup_key = (str(parsed.get("agent_name") or kind), str(parsed.get("session_id") or fp.stem))
+        if dedup_key in seen_session_keys:
+            continue
+        seen_session_keys.add(dedup_key)
+
+        sess_cost = 0.0
+        sess_10m_cost = 0.0
+        sess_tokens = 0
+        turns_5m = 0
+        for t_ts, t_model, in_t, out_t, cw_t, cr_t in parsed.get("turns") or ():
+            c_usd = _estimate_model_cost_usd(t_model, in_t, out_t, cw_t, cr_t)
+            tot_t = in_t + out_t + cw_t + cr_t
+            sess_cost += c_usd
+            sess_tokens += tot_t
+            eff_ts = t_ts if t_ts > 0 else st.st_mtime
+            if eff_ts >= midnight_ts:
+                today_cost += c_usd
+                today_tokens += tot_t
+            if eff_ts >= hour_ago:
+                hourly_cost += c_usd
+            if eff_ts >= ten_m_ago:
+                sess_10m_cost += c_usd
+            if eff_ts >= five_m_ago:
+                turns_5m += 1
+
+        if st.st_mtime < active_cutoff and sess_10m_cost <= 0.0:
+            continue
+
+        # Detect repeated identical Bash commands inside recent window
+        cmd_counts: Dict[str, int] = {}
+        top_cmd = ""
+        top_hits = 0
+        for c_ts, c_str in parsed.get("recent_cmds") or ():
+            if (c_ts if c_ts > 0 else st.st_mtime) >= now - win_sec:
+                n = cmd_counts.get(c_str, 0) + 1
+                cmd_counts[c_str] = n
+                if n > top_hits:
+                    top_hits = n
+                    top_cmd = c_str
+
+        loop_risk = "ok"
+        loop_detail = ""
+        if guard_cfg.get("enabled", True):
+            if max_repeat > 1 and top_hits >= max_repeat:
+                loop_risk = "loop"
+                loop_detail = f"Same command repeated {top_hits}x in {int(win_sec)}s: {top_cmd[:60]}"
+            elif sess_cap > 0.0 and sess_cost >= sess_cap:
+                loop_risk = "cost_cap"
+                loop_detail = f"Session Est. API cost ${sess_cost:.2f} reached cap ${sess_cap:.2f}"
+            elif max_repeat > 2 and top_hits >= max_repeat - 1:
+                loop_risk = "warn"
+                loop_detail = f"Command repeated {top_hits}x in {int(win_sec)}s"
+            elif sess_cap > 0.0 and sess_cost >= sess_cap * 0.80:
+                loop_risk = "warn"
+                loop_detail = f"Session Est. API cost ${sess_cost:.2f} nearing cap ${sess_cap:.2f}"
+
+        raw_cwd = str(parsed.get("cwd") or "")
+        matched_ag: Optional[Dict[str, Any]] = None
+        if raw_cwd:
+            try:
+                rcwd = os.path.realpath(raw_cwd)
+            except OSError:
+                rcwd = raw_cwd
+            cands = agents_by_cwd.get(rcwd) or []
+            for cand in cands:
+                if cand.get("agent_name") == parsed.get("agent_name"):
+                    matched_ag = cand
+                    break
+            if matched_ag is None and cands:
+                matched_ag = cands[0]
+
+        matched_pid = int(matched_ag["pid"]) if matched_ag else 0
+        auto_paused = False
+        if matched_ag is not None:
+            matched_ag["est_cost_usd"] = round(sess_cost, 2)
+            matched_ag["session_turns_5m"] = turns_5m
+            if loop_risk != "ok":
+                matched_ag["loop_risk"] = loop_risk
+                matched_ag["loop_detail"] = loop_detail
+
+        if loop_risk in ("loop", "cost_cap") and guard_cfg.get("enabled", True):
+            alert_key = f"{parsed['session_id']}:{loop_risk}"
+            if now - _LOOP_ALERT_LOGGED.get(alert_key, 0.0) >= 300.0:
+                _LOOP_ALERT_LOGGED[alert_key] = now
+                try:
+                    log_security_event(
+                        conn,
+                        severity="alert",
+                        category="cost_cap" if loop_risk == "cost_cap" else "loop_detected",
+                        action="detected",
+                        source="loop_guard",
+                        agent_name=str(parsed.get("agent_name") or "agent"),
+                        pid=matched_pid or None,
+                        process_name=str(parsed.get("agent_name") or "agent"),
+                        cmdline=top_cmd or str(parsed.get("model") or ""),
+                        target=str(parsed.get("project_name") or parsed.get("session_id")),
+                        detail=loop_detail,
+                    )
+                except Exception:
+                    pass
+
+            # Opt-in Auto-Pause: freeze runaway agent (preserving full context!) with 10-min cooldown per session
+            if guard_cfg.get("auto_pause") and matched_ag is not None and not matched_ag.get("paused"):
+                pause_key = f"{matched_pid}:{parsed['session_id']}:{loop_risk}"
+                if now - _AUTO_PAUSED_SESSIONS.get(pause_key, 0.0) >= 600.0:
+                    _AUTO_PAUSED_SESSIONS[pause_key] = now
+                    try:
+                        res_p = action_control_agent(
+                            root,
+                            {
+                                "op": "pause",
+                                "pid": matched_pid,
+                                "proc_start_time": str(matched_ag.get("proc_start_time") or ""),
+                            },
+                        )
+                        if res_p.get("ok"):
+                            auto_paused = True
+                            matched_ag["paused"] = True
+                            log_security_event(
+                                conn,
+                                severity="blocked",
+                                category="cost_cap" if loop_risk == "cost_cap" else "loop_detected",
+                                action="blocked",
+                                source="loop_guard",
+                                agent_name=str(parsed.get("agent_name") or "agent"),
+                                pid=matched_pid,
+                                process_name=str(parsed.get("agent_name") or "agent"),
+                                cmdline=top_cmd or str(parsed.get("model") or ""),
+                                target=f"Auto-Paused PID {matched_pid}",
+                                detail=f"Auto-Paused (session context preserved): {loop_detail}",
+                            )
+                    except Exception:
+                        pass
+
+        active_sessions.append(
+            {
+                "session_id": parsed["session_id"],
+                "agent_name": parsed.get("agent_name") or "agent",
+                "model": parsed.get("model") or "",
+                "project_name": parsed.get("project_name") or "",
+                "cost_usd": round(sess_cost, 2),
+                "cost_10m_usd": round(sess_10m_cost, 2),
+                "tokens": sess_tokens,
+                "turns_5m": turns_5m,
+                "repeat_hits": top_hits,
+                "repeat_cmd": top_cmd,
+                "loop_risk": loop_risk,
+                "loop_detail": loop_detail,
+                "matched_pid": matched_pid,
+                "matched_start_time": str(matched_ag.get("proc_start_time") or "") if matched_ag else "",
+                "paused": bool(matched_ag.get("paused")) if matched_ag else auto_paused,
+                "last_ts": round(float(parsed.get("last_ts") or st.st_mtime), 2),
+            }
+        )
+
+    risk_order = {"loop": 0, "cost_cap": 1, "warn": 2, "ok": 3}
+    active_sessions.sort(key=lambda x: (risk_order.get(x["loop_risk"], 9), -float(x["cost_usd"])))
+    hourly_exceeded = bool(guard_cfg.get("enabled", True) and hour_cap > 0.0 and hourly_cost >= hour_cap)
+    loop_blocked_cnt = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM security_events WHERE source = 'loop_guard' OR category IN ('loop_detected', 'api_rate_loop', 'output_loop', 'cost_cap')"
+        ).fetchone()[0]
+    )
+    return {
+        "config": guard_cfg,
+        "today_cost_usd": round(today_cost, 2),
+        "hourly_cost_usd": round(hourly_cost, 2),
+        "today_tokens": int(today_tokens),
+        "hourly_cap_exceeded": hourly_exceeded,
+        "loop_blocked_count": loop_blocked_cnt,
+        "active_sessions": active_sessions[:12],
+        "at_risk_count": sum(1 for s in active_sessions if s["loop_risk"] in ("loop", "cost_cap")),
+    }
+
+
 def _sbpl_escape(path_str: str) -> str:
     return path_str.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -3718,6 +4321,7 @@ class _EgressGuardProxy:
         fallback_pid_fn: Any,
         bind_host: str = "127.0.0.1",
         proxy_auth_token: str = "",
+        max_llm_rpm: int = 0,
     ) -> None:
         self.root = root
         self.job_id = job_id
@@ -3727,6 +4331,8 @@ class _EgressGuardProxy:
         self.allow_hosts = list(allow_hosts or ())
         self.fallback_pid_fn = fallback_pid_fn
         self.proxy_auth_token = proxy_auth_token
+        self.max_llm_rpm = max(0, int(max_llm_rpm or 0))
+        self._llm_req_ts: List[float] = []
         self._expected_proxy_auth = (
             "Basic " + base64.b64encode(f"caprun:{proxy_auth_token}".encode("utf-8")).decode("ascii")
             if proxy_auth_token
@@ -3762,6 +4368,7 @@ class _EgressGuardProxy:
         category: str,
         target: str,
         detail: str,
+        source: str = "egress_proxy",
     ) -> None:
         with self._lock:
             self.blocked_count += 1
@@ -3780,7 +4387,7 @@ class _EgressGuardProxy:
                 severity="blocked",
                 category=category,
                 action="blocked",
-                source="egress_proxy",
+                source=source,
                 agent_name=self.agent_name,
                 job_id=self.job_id,
                 pid=pid,
@@ -3831,6 +4438,36 @@ class _EgressGuardProxy:
             self._handle_client(client, client_port)
         finally:
             self._conn_sem.release()
+
+    def _check_llm_rate_limit(self, host: str, port: int, client_port: int) -> Tuple[bool, str]:
+        """Throttle runaway LLM API request loops (req/min) through the Egress Guard Proxy."""
+        if self.max_llm_rpm <= 0:
+            return (True, "")
+        h = (host or "").strip().lower().rstrip(".")
+        is_llm_host = h in _LLM_API_HOSTS or any(h.endswith("." + x) for x in _LLM_API_HOSTS)
+        if not is_llm_host:
+            return (True, "")
+        now = time.time()
+        cutoff = now - 60.0
+        with self._lock:
+            self._llm_req_ts = [ts for ts in self._llm_req_ts if ts >= cutoff]
+            cur_cnt = len(self._llm_req_ts)
+            if cur_cnt >= self.max_llm_rpm:
+                over = True
+            else:
+                self._llm_req_ts.append(now)
+                over = False
+        if over:
+            reason = f"LLM API burst cap exceeded ({cur_cnt}/{self.max_llm_rpm} req/min to {h}) — possible runaway agent loop"
+            self._record_block(
+                client_port=client_port,
+                category="api_rate_loop",
+                target=f"{h}:{port}",
+                detail=reason,
+                source="loop_guard",
+            )
+            return (False, reason)
+        return (True, "")
 
     def _send_blocked(self, client: socket.socket, reason: str, *, status: str = "403 Forbidden") -> None:
         body = f"Blocked by caprun Security Shield: {reason}\n".encode("utf-8")
@@ -4035,6 +4672,10 @@ class _EgressGuardProxy:
                     self._record_block(client_port=client_port, category=cat, target=f"{host}:{port}", detail=reason)
                     self._send_blocked(client, reason)
                     return
+                ok_rpm, reason_rpm = self._check_llm_rate_limit(host, port, client_port)
+                if not ok_rpm:
+                    self._send_blocked(client, reason_rpm, status="429 Too Many Requests")
+                    return
                 ok_ip, cat_ip, reason_ip, chosen = self._resolve_and_vet_ip(host, port)
                 if not ok_ip:
                     self._record_block(client_port=client_port, category=cat_ip, target=f"{host}:{port}", detail=reason_ip)
@@ -4073,6 +4714,10 @@ class _EgressGuardProxy:
                     detail=reason,
                 )
                 self._send_blocked(client, reason)
+                return
+            ok_rpm, reason_rpm = self._check_llm_rate_limit(host, port, client_port)
+            if not ok_rpm:
+                self._send_blocked(client, reason_rpm, status="429 Too Many Requests")
                 return
 
             # Read request body up to 256KB for active Secret DLP inspection (BEFORE DNS lookup!)
@@ -5189,6 +5834,11 @@ def run_shim(job_dir: Path) -> int:
     redirect_to_file = bool(spec.get("shim_manages_log", False))
     active_child: List[Optional[subprocess.Popen]] = [None]
     term_received = [False]
+    loop_stopped = [False]
+    loop_reason = [""]
+    guard_enabled = bool(spec.get("guard_enabled", True))
+    max_llm_rpm = int(spec.get("max_llm_rpm") or 0) if guard_enabled else 0
+    max_output_repeat = int(spec.get("max_output_repeat") or 0) if guard_enabled else 0
     stop_flag_path = job_dir / "stop.flag"
     req_mem_bytes = int(spec.get("req_mem_bytes") or 0)
     win_job = _WinJobObject(mem_limit_bytes=req_mem_bytes, pinned_cpus=pinned_cpus) if (IS_WINDOWS and not is_container) else None
@@ -5216,6 +5866,7 @@ def run_shim(job_dir: Path) -> int:
                 fallback_pid_fn=lambda: (active_child[0].pid if active_child[0] is not None else os.getpid()),
                 bind_host=bind_host,
                 proxy_auth_token=proxy_auth_token,
+                max_llm_rpm=max_llm_rpm,
             )
             egress_proxy.start()
             proxy_port = egress_proxy.port
@@ -5308,30 +5959,66 @@ def run_shim(job_dir: Path) -> int:
 
     signal.signal(signal.SIGTERM, _on_sigterm)
 
+    def _terminate_active(proc: subprocess.Popen, exit_fallback: int = 143) -> int:
+        if is_container:
+            _kill_container_quiet(isolate_mode, str(spec["job_id"]))
+        if win_job is not None:
+            win_job.terminate(exit_fallback)
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            return proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                return proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                return exit_fallback
+
     def _wait_child(proc: subprocess.Popen) -> int:
-        if not IS_WINDOWS:
-            return proc.wait()
+        last_loop_chk = 0.0
         while True:
             rc_p = proc.poll()
             if rc_p is not None:
                 return rc_p
-            if stop_flag_path.exists():
+            if IS_WINDOWS and stop_flag_path.exists():
                 term_received[0] = True
-                if win_job is not None:
-                    win_job.terminate(143)
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                try:
-                    return proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
+                return _terminate_active(proc, 143)
+            if guard_enabled and max_output_repeat > 0 and (time.monotonic() - last_loop_chk) >= 0.45:
+                last_loop_chk = time.monotonic()
+                hit = _detect_output_repeat_loop(log_path, max_output_repeat)
+                if hit is not None:
+                    rep_cnt, sample_line = hit
+                    loop_stopped[0] = True
+                    loop_reason[0] = (
+                        f"Loop Guard stopped runaway output loop ({rep_cnt}x repeated line: {sample_line[:80]})"
+                    )
                     try:
-                        proc.kill()
-                    except OSError:
+                        c_lg = open_db(state_root_dir)
+                        log_security_event(
+                            c_lg,
+                            severity="blocked",
+                            category="output_loop",
+                            action="blocked",
+                            source="loop_guard",
+                            agent_name=job_agent_name,
+                            job_id=str(spec["job_id"]),
+                            pid=proc.pid,
+                            process_name=_strip_exe_name(job_cmd_display.split()[0]) if job_cmd_display else "job",
+                            cmdline=job_cmd_display,
+                            target=f"{rep_cnt}x identical output lines",
+                            detail=loop_reason[0],
+                        )
+                        c_lg.close()
+                    except Exception:
                         pass
-                    return 143
-            time.sleep(0.1)
+                    return _terminate_active(proc, 138)
+            time.sleep(0.12)
 
     def _wrap_shield_cmd(cmd_arg: Any, cwd_p: Path, shell: bool, pass_secrets: bool) -> Tuple[Any, bool, Dict[str, str]]:
         if is_container:
@@ -5529,7 +6216,10 @@ def run_shim(job_dir: Path) -> int:
     except Exception:
         pass
 
-    if term_received[0] and exit_code == 0:
+    if loop_stopped[0]:
+        exit_code = 138
+        error_detail = loop_reason[0] or "Stopped by caprun Loop Guard"
+    elif term_received[0] and exit_code == 0:
         exit_code = 143
         if not error_detail:
             error_detail = "Terminated by SIGTERM"
@@ -5539,6 +6229,8 @@ def run_shim(job_dir: Path) -> int:
         "peak_mem_bytes": int(peak_mem),
         "cgroup_oom_kills": int(oom_delta),
         "term_received": bool(term_received[0]),
+        "loop_stopped": bool(loop_stopped[0]),
+        "loop_reason": loop_reason[0],
         "started_at": started,
         "finished_at": now_ts(),
         "error_detail": error_detail,
@@ -5573,6 +6265,16 @@ def launch_job(
     artifacts_dir = job_dir / "artifacts"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
 
+    guard_conn = open_db(root)
+    try:
+        g_cfg = get_guard_config(guard_conn, root=root)
+    finally:
+        guard_conn.close()
+    is_loop_demo = str(job_row["preset"] or "") == "loop-demo"
+    eff_guard_en = True if is_loop_demo else bool(g_cfg.get("enabled", True))
+    eff_max_rpm = 3 if is_loop_demo else int(g_cfg.get("max_llm_rpm", 45))
+    eff_max_rep = 60 if is_loop_demo else int(g_cfg.get("max_output_repeat", 200))
+
     shim_spec = {
         "job_id": job_id,
         "state_dir": str(root),
@@ -5600,6 +6302,9 @@ def launch_job(
         "extra_deny_paths": json.loads(job_row["extra_deny_paths_json"] or "[]") if "extra_deny_paths_json" in job_row.keys() else [],
         "isolate_mode": str(job_row["isolate_mode"] or "host") if "isolate_mode" in job_row.keys() else "host",
         "container_image": str(job_row["container_image"] or "") if "container_image" in job_row.keys() else "",
+        "guard_enabled": eff_guard_en,
+        "max_llm_rpm": eff_max_rpm,
+        "max_output_repeat": eff_max_rep,
         "own_cgroup": (launcher == "systemd"),
         "shim_manages_log": (launcher != "systemd"),
     }
@@ -6230,6 +6935,24 @@ def _reconcile_one_live_job(
                     event_msg=(
                         f"{row['agent_name']} job {job_id[:8]} hit {cap_s} RAM cap "
                         f"and stopped — {others} other job(s) kept running"
+                    ),
+                    cur_boot=cur_boot,
+                )
+                return
+            if bool(res.get("loop_stopped", False)):
+                others = max(0, running_count - 1)
+                l_reason = str(res.get("loop_reason") or err_d or "Stopped by caprun Loop Guard")
+                _finalize_job(
+                    conn,
+                    root,
+                    job_id,
+                    final_state="loop_stopped",
+                    exit_code=138,
+                    peak_mem_bytes=pm,
+                    error_detail=l_reason,
+                    event_msg=(
+                        f"{row['agent_name']} job {job_id[:8]} stopped by Loop Guard "
+                        f"— {others} other job(s) kept running"
                     ),
                     cur_boot=cur_boot,
                 )
@@ -7536,6 +8259,8 @@ def build_status_snapshot(
 
     live_sec_alerts = detect_live_security_alerts(root, conn, detected_agents, pre_snap)
     shield_cfg = get_shield_config(conn)
+    guard_cfg = get_guard_config(conn, root=root)
+    guard_snap = scan_agent_usage_and_loops(root, conn, guard_cfg, detected_agents, pre_snap)
     sec_rows = conn.execute("SELECT * FROM security_events ORDER BY id DESC LIMIT 40").fetchall()
     sec_events = [
         {
@@ -7605,6 +8330,7 @@ def build_status_snapshot(
             "live_alerts": live_sec_alerts,
             "events": sec_events,
         },
+        "guard": guard_snap,
     }
 
 
@@ -8371,6 +9097,106 @@ def action_set_shield_config(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     return {"ok": True, "config": cfg, "enforcement": _detect_shield_enforcement()}
 
 
+def action_guard_status(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
+    conn = open_db(root)
+    try:
+        _ingest_hook_security_events(root, conn)
+        guard_cfg = get_guard_config(conn, root=root)
+        pre_snap = _snapshot_host_processes()
+        detected = detect_live_agents(pre_snap=pre_snap)
+        snap = scan_agent_usage_and_loops(root, conn, guard_cfg, detected, pre_snap)
+        rows = conn.execute(
+            """
+            SELECT * FROM security_events
+            WHERE source = 'loop_guard' OR category IN ('loop_detected', 'api_rate_loop', 'output_loop', 'cost_cap')
+            ORDER BY id DESC LIMIT 30
+            """
+        ).fetchall()
+        events = [
+            {
+                "id": int(r["id"]),
+                "ts": float(r["ts"]),
+                "severity": r["severity"],
+                "category": r["category"],
+                "action": r["action"],
+                "source": r["source"],
+                "agent_name": r["agent_name"],
+                "job_id": r["job_id"],
+                "pid": r["pid"],
+                "process_name": r["process_name"],
+                "cmdline": r["cmdline"],
+                "target": r["target"],
+                "detail": r["detail"],
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+    return {"ok": True, **snap, "events": events}
+
+
+def action_set_guard_config(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
+    conn = open_db(root)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if "enabled" in req and req["enabled"] is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('guard_enabled', ?)",
+                ("1" if bool(req["enabled"]) else "0",),
+            )
+        if "auto_pause" in req and req["auto_pause"] is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('guard_auto_pause', ?)",
+                ("1" if bool(req["auto_pause"]) else "0",),
+            )
+        int_fields = [
+            ("max_repeat_cmd", "guard_max_repeat_cmd", 2, 50),
+            ("max_llm_rpm", "guard_max_llm_rpm", 0, 600),
+            ("max_output_repeat", "guard_max_output_repeat", 0, 10000),
+        ]
+        for rk, mk, lo, hi in int_fields:
+            if rk in req and req[rk] is not None:
+                try:
+                    iv = max(lo, min(hi, int(req[rk])))
+                except (TypeError, ValueError):
+                    conn.execute("ROLLBACK")
+                    conn.close()
+                    return {"ok": False, "error": f"Invalid integer for {rk}"}
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (mk, str(iv)))
+        flt_fields = [
+            ("session_cost_usd", "guard_session_cost_usd", 0.0, 5000.0),
+            ("hourly_cost_usd", "guard_hourly_cost_usd", 0.0, 5000.0),
+        ]
+        for rk, mk, lo, hi in flt_fields:
+            if rk in req and req[rk] is not None:
+                try:
+                    fv = round(max(lo, min(hi, float(req[rk]))), 2)
+                except (TypeError, ValueError):
+                    conn.execute("ROLLBACK")
+                    conn.close()
+                    return {"ok": False, "error": f"Invalid number for {rk}"}
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (mk, f"{fv:.2f}"))
+        cfg = get_guard_config(conn)
+        _sync_guard_config_file(root, cfg)
+        log_event(
+            conn,
+            "guard_updated",
+            (
+                f"Loop & Cost Guard updated: {'on' if cfg['enabled'] else 'off'}, "
+                f"auto_pause={'on' if cfg['auto_pause'] else 'off'}, "
+                f"session_cap=${cfg['session_cost_usd']:.2f}, repeat={cfg['max_repeat_cmd']}x, rpm={cfg['max_llm_rpm']}"
+            ),
+            agent_name="human-ui",
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        conn.close()
+        raise
+    conn.close()
+    return {"ok": True, "config": cfg}
+
+
 def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:
     handlers = {
         "doctor": action_doctor,
@@ -8389,6 +9215,8 @@ def handle_rpc(action: str, req: Dict[str, Any], root: Path) -> Dict[str, Any]:
         "security_events": action_security_events,
         "clear_security_events": action_clear_security_events,
         "set_shield_config": action_set_shield_config,
+        "guard_status": action_guard_status,
+        "set_guard_config": action_set_guard_config,
         "gc": action_gc,
     }
     fn = handlers.get(action)

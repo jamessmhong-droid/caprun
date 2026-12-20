@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <b>Activity Monitor, OOM Seatbelt, and Security Shield for AI Coding Agents.</b><br>
-  Auto-detects every coding agent &amp; local LLM across your Mac, Windows PC, and remote Linux GPUs — stops runaway memory spikes before they freeze your machine, and blocks credential theft &amp; API key leaks with zero external dependencies.
+  <b>Activity Monitor, OOM Seatbelt, Security Shield &amp; Loop/Cost Guard for AI Coding Agents.</b><br>
+  Auto-detects every coding agent &amp; local LLM across your Mac, Windows PC, and remote Linux GPUs — stops runaway memory spikes, blocks credential/API key theft, and catches infinite retry loops &amp; API cost spikes with safe context-preserving Pause. Zero external dependencies.
 </p>
 
 <p align="center">
@@ -44,6 +44,7 @@ uv tool install --python 3.12 git+https://github.com/jamessmhong-droid/caprun
 
 caprun                # Open live local control tower (http://127.0.0.1:7421, EN / 한국어)
 caprun demo           # Watch a 5-second runaway OOM blocked while sibling agent finishes
+caprun guard demo     # Watch a 3-second infinite retry loop & LLM API burst (429) stopped
 caprun shield demo    # Watch simulated ~/.ssh read & API key exfil blocked with PID trace
 caprun setup          # 1-step wizard: wire Claude Code hook & save remote SSH machines
 caprun install-app    # Install native macOS app (--dock), Windows Start Menu, or Linux .desktop
@@ -66,17 +67,28 @@ Running 3–6 coding agents at once (**Claude Code, Codex, Gemini CLI, Cursor, W
 | **Live Control Tower** | Zero-config detection of coding agents & local LLM servers across **macOS, Windows 10/11, and SSH Linux boxes** — project folder, session uptime, filter/sort, 1-click native Terminal/iTerm2 tab jump (`↗ Focus`), `📁 Folder` opener, `+ New Agent` launcher, desktop alerts, and direct controls (`Pause/Resume`, `Stop Child`, `Queue Pause`, `Budget`, `Retry +RAM`). |
 | **OOM & GPU Seatbelt** | Real per-job CPU/RAM/GPU caps (**Linux rootless cgroup v2**, **Windows Win32 Job Objects**, **macOS POSIX watchdog**, **NVIDIA VRAM gate**). When one job spikes memory, only that job stops — sibling agents and resident local LLMs stay untouched. |
 | **Security Shield & Isolation** | 4-layer defense (**macOS Seatbelt / Linux Landlock credential vault**, **Egress Proxy + Secret DLP**, **Live Watchdog + Claude `PreToolUse` hook**, **pre-flight `caprun scan`**) plus 1-flag **`--isolate docker\|podman\|bwrap`** air-gapped sandboxes. |
+| **Loop & API Cost Guard** | Catches overnight infinite retry loops & API spend spikes across 4 layers: **`PreToolUse` identical-command repeat brake** (default 6×/3m), **Egress Proxy LLM API burst limiter** (`429`, default 45 req/min), **managed-job output-flood loop killer** (`loop_stopped`, exit 138), and **local session Est. API spend tracking** with opt-in **Safe Auto-Pause (`SIGSTOP` / Win32 suspend)** that freezes burn without losing session context. |
 | **Zero-Install Linux Offload** | Offload heavy tests/backtests over SSH with zero remote install — uploads a single stdlib worker (`Python >= 3.9`) and syncs your repo via shadow `GIT_DIR` into warm slots so `.venv`, `target/`, and `.pytest_cache/` stay hot. |
 
 ---
 
-## Security Shield & OOM Containment
+## Loop/Cost Guard, Security Shield & OOM Containment
 
-Every blocked credential read, webhook sink, API key leak, and runaway OOM kill is traced with exact attribution (**agent, process name, PID, redacted command, target path/host**) inside the live board:
+Every runaway retry loop, LLM API burst (`429`), blocked credential read, webhook sink, API key leak, and OOM kill is traced with exact attribution (**agent, process name, PID, redacted command, target path/host**) inside the live board:
 
 <p align="center">
-  <img src="docs/img/security-shield.png" alt="caprun Security Shield forensic block feed, Local LLM servers, and OOM containment cards" width="860">
+  <img src="docs/img/security-shield.png" alt="caprun Loop and API Cost Guard with Auto-Pause, Security Shield forensic block feed, and Local LLM servers" width="860">
 </p>
+
+```bash
+# Inspect Est. API spend, active session loop risks, or run the 3-second Loop & API Burst demo
+caprun guard
+caprun guard demo
+
+# Enable opt-in Safe Auto-Pause (freezes runaway sessions with SIGSTOP while keeping full context!)
+caprun guard policy --auto-pause --session-usd 15 --hourly-usd 25 --max-repeat 6 --max-rpm 45
+```
+*(Est. API spend is computed locally from Claude Code / Codex transcript token usage using published list rates — no prompt text is ever stored or transmitted, and subscription plans show estimated API-equivalent burn.)*
 
 | Layer | Default | What It Blocks / Traces |
 |---|---|---|
@@ -130,6 +142,7 @@ caprun shield policy --net allowlist
 |---|---|
 | `caprun` | Open the live AI Agent Control Tower in your browser (`127.0.0.1:7421`) |
 | `caprun demo [-t target]` | Run the 5-second side-by-side OOM containment demo |
+| `caprun guard [status\|demo\|policy]` | Inspect Est. API spend & loop risks, run 3s Loop/Burst demo, or configure Auto-Pause & caps |
 | `caprun shield [status\|demo\|policy]` | Inspect forensic security audit log, run 5s Shield Demo, or switch `monitor`/`allowlist`/`off` |
 | `caprun scan [path]` | Pre-flight scan of a folder/repo for install hooks, secret theft, & hidden prompt injections |
 | `caprun setup` | 1-step wizard to connect Claude Code hook & save remote SSH machines |
@@ -219,7 +232,7 @@ mode = "ro"                     # "ro" or "exclusive"
 | Code | Meaning |
 |---|---|
 | `0` | Job succeeded, or explicit `--detach` accepted |
-| `1..N` | Command exited non-zero (`137` on OOM/VRAM kill, `124` on timeout) |
+| `1..N` | Command exited non-zero (`137` on OOM/VRAM kill, `138` on Loop Guard stop, `124` on timeout) |
 | `2` | CLI usage, config, preset, or snapshot validation error |
 | `69` | Transport / SSH / remote host unavailable |
 | `75` | Job still active after `--wait` or `wait --timeout` (run `caprun wait <id>`) |

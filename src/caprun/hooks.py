@@ -11,12 +11,14 @@ corrupted by re-quoting). Rewrites only the heavy segment and prefixes `env` whe
 the segment begins with leading `VAR=val` assignments. Set CAPRUN_HOOK=off to bypass.
 """
 
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
 import sys
+import time
 
 HEAVY_SCRIPT_RE = re.compile(
     r"(^|[/_.-])(backtest|backtests|sweep|train|trainer|training|benchmark|bench)([._/-]|\.py$|$)",
@@ -67,6 +69,96 @@ _SHIELD_REDACT_SECRET_RE = re.compile(
 _SSH_CLIENT_EXES = frozenset({"ssh", "scp", "sftp", "ssh-add", "ssh-keygen"})
 _LOCAL_SEARCH_EXES = frozenset({"rg", "grep", "egrep", "fgrep", "ag", "fd"})
 _SAFE_GIT_READ_SUBCMDS = frozenset({"grep", "log", "show", "status", "commit", "tag"})
+_LOOP_BENIGN_EXES = frozenset({"ls", "pwd", "ps", "cat", "head", "tail", "echo", "date", "whoami", "which", "wc", "stat"})
+_LOOP_BENIGN_GIT = frozenset({"status", "diff", "log", "branch", "show", "rev-parse"})
+
+
+def _load_loop_guard_cfg() -> tuple:
+    """Return (enabled, max_repeat_cmd, window_sec) from state_dir/guard_config.json."""
+    if os.environ.get("CAPRUN_LOOP_GUARD", "").lower() in ("0", "off", "false"):
+        return (False, 6, 180)
+    try:
+        cfg_p = os.path.join(_caprun_state_dir(), "guard_config.json")
+        with open(cfg_p, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        en = bool(d.get("enabled", True))
+        mr = max(2, min(50, int(d.get("max_repeat_cmd", 6) or 6)))
+        win = max(30, min(1800, int(d.get("repeat_window_sec", 180) or 180)))
+        return (en, mr, win)
+    except Exception:
+        return (True, 6, 180)
+
+
+def _normalize_loop_cmd(cmd: str) -> str:
+    s = re.sub(r"\s+", " ", cmd.strip())
+    return s[:300]
+
+
+def _is_benign_loop_cmd(cmd: str, segments) -> bool:
+    segs = segments if segments else [(cmd, "")]
+    if len(segs) != 1:
+        return False
+    toks = _tokenize_segment(segs[0][0].strip())
+    argv, _ = _strip_wrappers(toks) if toks else ([], False)
+    if not argv:
+        return True
+    exe = _base_exe(argv[0])
+    if exe in _LOOP_BENIGN_EXES:
+        return True
+    if exe == "git" and len(argv) >= 2 and argv[1] in _LOOP_BENIGN_GIT:
+        return True
+    if exe == "caprun" and len(argv) >= 2 and argv[1] in ("status", "wait", "logs", "doctor", "guard", "shield"):
+        return True
+    return False
+
+
+def _check_repeat_loop(event: dict, cmd: str, segments):
+    """Detect rapid identical-command retry loops inside a session; return (count, window_sec) if blocked."""
+    enabled, max_repeat, window_sec = _load_loop_guard_cfg()
+    if not enabled or max_repeat <= 1:
+        return None
+    if _is_benign_loop_cmd(cmd, segments):
+        return None
+    norm = _normalize_loop_cmd(cmd)
+    if len(norm) < 4:
+        return None
+    sess_key = str(event.get("session_id") or event.get("cwd") or os.getcwd())[:120]
+    sig = hashlib.sha256(f"{sess_key}\n{norm}".encode("utf-8", errors="replace")).hexdigest()[:24]
+    now = time.time()
+    cutoff = now - float(window_sec)
+    st_dir = _caprun_state_dir()
+    hist_path = os.path.join(st_dir, "loop_guard_history.jsonl")
+    recent = []
+    same_count = 0
+    try:
+        os.makedirs(st_dir, mode=0o700, exist_ok=True)
+        if os.path.isfile(hist_path):
+            with open(hist_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh.read().splitlines()[-80:]:
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    ts = float(rec.get("ts") or 0)
+                    if ts >= cutoff:
+                        recent.append(rec)
+                        if rec.get("sig") == sig:
+                            same_count += 1
+        recent.append({"ts": round(now, 2), "sig": sig})
+        recent = recent[-60:]
+        tmp_path = hist_path + f".tmp.{os.getpid()}"
+        fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, ("\n".join(json.dumps(r, ensure_ascii=True) for r in recent) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, hist_path)
+    except OSError:
+        return None
+    total_hits = same_count + 1
+    if total_hits >= max_repeat:
+        return (total_hits, window_sec)
+    return None
 
 
 def _caprun_state_dir() -> str:
@@ -355,6 +447,25 @@ def main() -> int:
                     f"[caprun Security Shield] {reason} "
                     "This attempt was logged to caprun's Security Audit feed. "
                     "Ask the human operator to review before retrying."
+                ),
+            }
+        }
+        sys.stdout.write(json.dumps(out) + "\n")
+        return 0
+
+    # Loop Guard: stop infinite identical-command retry loops before they burn tokens/API budget
+    loop_hit = _check_repeat_loop(event, cmd, segments)
+    if loop_hit:
+        hits, win_s = loop_hit
+        detail = f"Identical command repeated {hits}x within {win_s}s — possible infinite retry loop"
+        _record_hook_block("loop_detected", _redact_cmd(cmd)[:120], detail, cmd)
+        out = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": (
+                    f"[caprun Loop Guard] {detail}. "
+                    "Stop retrying the exact same command; inspect the root error or pause and ask the human."
                 ),
             }
         }

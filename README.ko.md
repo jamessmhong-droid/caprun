@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <b>AI 코딩 에이전트를 위한 실시간 관제탑 · OOM 폭주 안전벨트 · 데이터 탈취 방어 실드.</b><br>
-  맥·윈도우·원격 리눅스 GPU 서버에 떠 있는 모든 코딩 에이전트와 로컬 LLM을 설정 없이 자동 감지하고, 메모리 폭주와 자격증명·API 키 유출을 외부 의존성 0개의 순수 Python 표준 라이브러리로 차단합니다.
+  <b>AI 코딩 에이전트를 위한 실시간 관제탑 · OOM 안전벨트 · 탈취 방어 실드 · 무한루프/API 비용 브레이크.</b><br>
+  맥·윈도우·원격 리눅스 GPU 서버의 모든 코딩 에이전트와 로컬 LLM을 자동 감지하고, 메모리 폭주·자격증명 탈취·무한 반복 루프와 API 비용 폭주를 외부 의존성 0개의 순수 Python 표준 라이브러리로 차단합니다.
 </p>
 
 <p align="center">
@@ -44,6 +44,7 @@ uv tool install --python 3.12 git+https://github.com/jamessmhong-droid/caprun
 
 caprun                # 실시간 로컬 관제 보드 열기 (http://127.0.0.1:7421, 한국어 / EN)
 caprun demo           # 5초 OOM 폭주 차단 체험 (폭주 작업만 중지, 정상 에이전트 생존)
+caprun guard demo     # 3초 무한루프·API 폭주(429) 차단 체험
 caprun shield demo    # 5초 보안 방어 체험 (~/.ssh 읽기·API 키 유출 차단 + PID 추적)
 caprun setup          # 1단계 마법사: Claude Code 훅 연결 & 원격 SSH 기기 등록
 caprun install-app    # 네이티브 앱 아이콘 설치 (macOS --dock, Windows 시작 메뉴, Linux .desktop)
@@ -66,17 +67,28 @@ caprun install-app    # 네이티브 앱 아이콘 설치 (macOS --dock, Windows
 | **실시간 관제탑** | **macOS · Windows 10/11 · SSH 원격 Linux**의 모든 코딩 에이전트와 로컬 LLM 서버를 설정 없이 자동 감지 — 프로젝트 폴더, 실행 경과 시간, 필터·정렬, 1클릭 네이티브 터미널/iTerm2 탭 점프(`↗ 창으로 이동`), `📁 폴더 열기`, `+ 새 에이전트` 런처, 완료·차단 데스크톱 알림, 직접 제어(`일시정지/재개`, `하위 작업 중지`, `큐 일시정지`, `예산 조정`, `RAM 늘려 재실행`). |
 | **OOM · GPU 안전벨트** | 작업별 CPU·RAM·GPU 상한 강제(**Linux 무권한 cgroup v2**, **Windows Win32 Job Objects**, **macOS POSIX 감시기**, **NVIDIA 여유 VRAM 게이트**). 한 작업이 메모리를 폭주시켜도 그 작업만 깔끔히 멈추고 형제 에이전트와 로컬 LLM은 그대로 살아남습니다. |
 | **보안 실드 & 격리** | 4중 방어(**macOS Seatbelt / Linux Landlock 커널 자격증명 금고**, **Egress 프록시 + 키 유출 DLP**, **상시 감시기 + Claude `PreToolUse` 훅**, **사전 스캐너 `caprun scan`**)와 1플래그 **`--isolate docker\|podman\|bwrap`** 에어갭 샌드박스. |
+| **무한루프 · API 비용 브레이크** | 자다가 터지는 무한 재시도·API 요금 폭주를 4중으로 제동: **`PreToolUse` 동일 명령 반복 차단**(기본 3분 내 6회), **Egress 프록시 LLM API 분당 폭주 차단**(`429`, 기본 45회/분), **관리 작업 반복 출력 폭주 자동 정지**(`loop_stopped`, exit 138), **로컬 세션 추정 API 비용 추적 + 선택형 자동 일시정지(`SIGSTOP`/Win32 suspend)** 로 세션 컨텍스트를 살린 채 요금만 멈춤. |
 | **무설치 원격 Linux 오프로드** | 원격 Linux 서버에 패키지나 데몬을 설치할 필요 없이 첫 실행 시 단일 stdlib 워커(`Python >= 3.9`)를 자동 업로드하고, 로컬 `.git`을 건드리지 않는 웜 슬롯 동기화로 `.venv`·`target/`·`.pytest_cache/` 캐시를 유지한 채 무거운 테스트·백테스트를 오프로드합니다. |
 
 ---
 
-## 데이터·API 탈취 방어 & OOM 차단 추적
+## 무한루프·API 비용 브레이크 & 데이터 탈취 방어
 
-차단된 자격증명 접근, 악성 웹훅 싱크, API 키 유출, 메모리 폭주 차단은 **에이전트 · 프로세스명 · PID · 마스킹된 명령어 · 대상 경로/도메인**까지 대시보드에 기록됩니다:
+무한 반복 루프, LLM API 요청 폭주(`429`), 차단된 자격증명 접근, 악성 웹훅 싱크, API 키 유출, 메모리 폭주 차단은 **에이전트 · 프로세스명 · PID · 마스킹된 명령어 · 대상 경로/도메인**까지 대시보드에 기록됩니다:
 
 <p align="center">
-  <img src="docs/img/security-shield.png" alt="caprun 보안 실드 포렌식 차단 로그, 로컬 LLM 서버 현황, OOM 폭주 방어 카드" width="860">
+  <img src="docs/img/security-shield.png" alt="caprun 무한루프·API 비용 브레이크(자동 일시정지), 보안 실드 포렌식 차단 로그, 로컬 LLM 서버 현황" width="860">
 </p>
+
+```bash
+# 오늘 추정 API 비용 · 활성 세션 루프 위험 확인 및 3초 무한루프 방어 체험
+caprun guard
+caprun guard demo
+
+# 자동 일시정지(Auto-Pause) 켜기 — 강제 종료(kill) 없이 세션 컨텍스트를 살린 채 요금만 멈춤!
+caprun guard policy --auto-pause --session-usd 15 --hourly-usd 25 --max-repeat 6 --max-rpm 45
+```
+*(추정 API 비용은 로컬 Claude Code / Codex 세션 로그의 숫자 토큰 사용량만 읽어 공시 단가로 계산합니다. 프롬프트 본문은 저장·전송하지 않으며, 구독제 사용자는 API 환산 추정치를 확인하는 용도로 쓸 수 있습니다.)*
 
 | 계층 | 기본값 | 실제 차단·추적 내용 |
 |---|---|---|
@@ -130,6 +142,7 @@ caprun shield policy --net allowlist
 |---|---|
 | `caprun` | 브라우저 실시간 AI 에이전트 관제 보드 열기 (`127.0.0.1:7421`) |
 | `caprun demo [-t 기기]` | 5초 OOM 폭주 차단 체험 실행 |
+| `caprun guard [status\|demo\|policy]` | 추정 API 비용·무한루프 위험 조회, 3초 무한루프 방어 체험, 자동 일시정지·상한 설정 |
 | `caprun shield [status\|demo\|policy]` | 보안 차단/감지 감사 로그 조회, 5초 보안 방어 체험, 네트워크 정책(`monitor`/`allowlist`/`off`) 전환 |
 | `caprun scan [폴더]` | 오픈소스 레포의 자동실행 훅·키 탈취·숨김 프롬프트 인젝션 사전 스캔 |
 | `caprun setup` | Claude Code 자동 안전벨트+탈취 차단 훅 연결 및 원격 SSH 기기 등록 마법사 |
@@ -218,7 +231,7 @@ mode = "ro"                     # "ro" 또는 "exclusive" (공유 락으로 직�
 | 코드 | 의미 |
 |---|---|
 | `0` | 작업 성공, 또는 `--detach` 접수 완료 |
-| `1..N` | 명령 비정상 종료 (`137`: OOM/VRAM 차단, `124`: 시간 초과) |
+| `1..N` | 명령 비정상 종료 (`137`: OOM/VRAM 차단, `138`: 무한루프 차단, `124`: 시간 초과) |
 | `2` | CLI 옵션, 설정, 프리셋 또는 스냅샷 검증 오류 |
 | `69` | SSH 전송 또는 원격 호스트 연결 실패 |
 | `75` | `--wait` 시간 초과 후에도 작업 실행 중 (`caprun wait <id>`로 이어서 대기) |

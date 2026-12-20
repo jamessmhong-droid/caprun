@@ -113,6 +113,24 @@ DEMO_SHIELD_CODE = (
     "    s.close()\n"
     "print('[shield-demo] Complete — inspect Security Shield audit log!', flush=True)\n"
 )
+DEMO_LOOP_CODE = (
+    "import time, urllib.error, urllib.request\n"
+    "print('[loop-demo] Simulating runaway agent API burst + infinite retry loop...', flush=True)\n"
+    "for n in range(1, 6):\n"
+    "    try:\n"
+    "        req = urllib.request.Request('http://api.anthropic.com/v1/messages', method='HEAD')\n"
+    "        urllib.request.urlopen(req, timeout=1.2)\n"
+    "    except urllib.error.HTTPError as e:\n"
+    "        if e.code == 429:\n"
+    "            print(f'[loop-demo] BLOCKED API burst #{n} (429): {e.read().decode(errors=\"replace\").strip()}', flush=True)\n"
+    "            break\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "for i in range(1, 500):\n"
+    "    print(f'[loop-demo] Retry #{i}: AssertionError: test_checkout failed identically — retrying same command...', flush=True)\n"
+    "    time.sleep(0.015)\n"
+    "print('[loop-demo] SHOULD_NOT_REACH', flush=True)\n"
+)
 
 
 class TargetHub:
@@ -706,6 +724,80 @@ class TargetHub:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def launch_loop_demo(self, target_alias: str) -> Dict[str, Any]:
+        """Launch fixed, safe 3-second infinite-loop & API-burst containment demo."""
+        with self._lock:
+            alias = target_alias or (self.targets[0][0] if self.targets else "local")
+            tr = self.transports.get(alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {alias}"}
+        try:
+            if tr.is_remote:
+                tr._ensure_remote_worker()
+            py_cmd = tr.remote_python if tr.is_remote else sys.executable
+            res = tr.call(
+                "submit",
+                {
+                    "job_id": uuid.uuid4().hex[:12],
+                    "command": [py_cmd, "-c", DEMO_LOOP_CODE],
+                    "cwd": "",
+                    "project_name": "caprun-loop-demo",
+                    "use_slot": False,
+                    "cpu": 1,
+                    "mem": "128M",
+                    "timeout": "20s",
+                    "preset": "loop-demo",
+                    "shield_enabled": True,
+                    "net_policy": "monitor",
+                    "is_local": (not tr.is_remote),
+                    "wait_s": 0,
+                    "agent_name": "loop-demo",
+                    "agent_id": "loop-demo-agent",
+                    "owner_key": "ui:loop-demo",
+                },
+                timeout=15.0,
+            )
+            if not res.get("ok"):
+                return {"ok": False, "error": res.get("error") or "Loop demo submit failed"}
+            return {"ok": True, "target": alias, "job_id": res.get("job_id")}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def set_guard_policy(
+        self,
+        target_alias: str,
+        *,
+        enabled: Optional[bool] = None,
+        auto_pause: Optional[bool] = None,
+        session_cost_usd: Optional[float] = None,
+        hourly_cost_usd: Optional[float] = None,
+        max_repeat_cmd: Optional[int] = None,
+        max_llm_rpm: Optional[int] = None,
+        max_output_repeat: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        tr = self._get_transport(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        req: Dict[str, Any] = {}
+        if enabled is not None:
+            req["enabled"] = bool(enabled)
+        if auto_pause is not None:
+            req["auto_pause"] = bool(auto_pause)
+        if session_cost_usd is not None:
+            req["session_cost_usd"] = float(session_cost_usd)
+        if hourly_cost_usd is not None:
+            req["hourly_cost_usd"] = float(hourly_cost_usd)
+        if max_repeat_cmd is not None:
+            req["max_repeat_cmd"] = int(max_repeat_cmd)
+        if max_llm_rpm is not None:
+            req["max_llm_rpm"] = int(max_llm_rpm)
+        if max_output_repeat is not None:
+            req["max_output_repeat"] = int(max_output_repeat)
+        try:
+            return tr.call("set_guard_config", req, timeout=15.0)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
 
 def make_handler(
     hub: TargetHub,
@@ -824,6 +916,8 @@ def make_handler(
                 "/api/action/shield_policy",
                 "/api/action/shield_clear",
                 "/api/action/scan_repo",
+                "/api/action/guard_policy",
+                "/api/action/guard_demo",
             }
             if parsed.path not in allowed_post:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
@@ -1071,6 +1165,39 @@ def make_handler(
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing folder path"})
                     return
                 res = scan_directory(scan_path)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/guard_demo":
+                target = str(payload.get("target") or "").strip()
+                res = hub.launch_loop_demo(target)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/guard_policy":
+                target = str(payload.get("target") or "").strip()
+                if not target:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing target"})
+                    return
+                try:
+                    s_usd = float(payload["session_cost_usd"]) if payload.get("session_cost_usd") is not None else None
+                    h_usd = float(payload["hourly_cost_usd"]) if payload.get("hourly_cost_usd") is not None else None
+                    m_rep = int(payload["max_repeat_cmd"]) if payload.get("max_repeat_cmd") is not None else None
+                    m_rpm = int(payload["max_llm_rpm"]) if payload.get("max_llm_rpm") is not None else None
+                    m_out = int(payload["max_output_repeat"]) if payload.get("max_output_repeat") is not None else None
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid numeric guard threshold"})
+                    return
+                res = hub.set_guard_policy(
+                    target,
+                    enabled=bool(payload["enabled"]) if payload.get("enabled") is not None else None,
+                    auto_pause=bool(payload["auto_pause"]) if payload.get("auto_pause") is not None else None,
+                    session_cost_usd=s_usd,
+                    hourly_cost_usd=h_usd,
+                    max_repeat_cmd=m_rep,
+                    max_llm_rpm=m_rpm,
+                    max_output_repeat=m_out,
+                )
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 

@@ -1115,6 +1115,127 @@ def cmd_shield(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_guard(args: argparse.Namespace) -> int:
+    _, cfg = load_effective_config(Path.cwd())
+    target_alias, target_uri = resolve_target(args.target, cfg)
+    tr = TargetTransport(target_uri, state_dir=args.state_dir)
+    action = args.guard_action or "status"
+
+    if action == "policy":
+        req: Dict[str, Any] = {}
+        if args.enable:
+            req["enabled"] = True
+        elif args.disable:
+            req["enabled"] = False
+        if args.auto_pause:
+            req["auto_pause"] = True
+        elif args.alert_only:
+            req["auto_pause"] = False
+        if args.session_usd is not None:
+            req["session_cost_usd"] = float(args.session_usd)
+        if args.hourly_usd is not None:
+            req["hourly_cost_usd"] = float(args.hourly_usd)
+        if args.max_repeat is not None:
+            req["max_repeat_cmd"] = int(args.max_repeat)
+        if args.max_rpm is not None:
+            req["max_llm_rpm"] = int(args.max_rpm)
+        if args.max_output_repeat is not None:
+            req["max_output_repeat"] = int(args.max_output_repeat)
+        res = tr.call("set_guard_config", req, timeout=15.0)
+        if args.json:
+            _print_json(res)
+        elif res.get("ok"):
+            c = res.get("config") or {}
+            print(
+                f"[caprun guard] target={target_alias} updated: "
+                f"enabled={'on' if c.get('enabled') else 'off'}, "
+                f"auto_pause={'on' if c.get('auto_pause') else 'off'}, "
+                f"session_cap=${float(c.get('session_cost_usd') or 0):.2f}, "
+                f"hourly_cap=${float(c.get('hourly_cost_usd') or 0):.2f}, "
+                f"max_repeat={c.get('max_repeat_cmd')}x, max_rpm={c.get('max_llm_rpm')}/m"
+            )
+        else:
+            sys.stderr.write(f"[caprun guard] error: {res.get('error')}\n")
+        return 0 if res.get("ok") else 1
+
+    if action == "demo":
+        from .ui_server import DEMO_LOOP_CODE
+
+        if tr.is_remote:
+            tr._ensure_remote_worker()
+        py_cmd = tr.remote_python if tr.is_remote else sys.executable
+        print(f"[caprun guard demo] Simulating runaway LLM API burst + infinite retry loop on {target_alias}...")
+        sub = tr.call(
+            "submit",
+            {
+                "job_id": uuid.uuid4().hex[:12],
+                "command": [py_cmd, "-c", DEMO_LOOP_CODE],
+                "cwd": "",
+                "project_name": "caprun-loop-demo",
+                "use_slot": False,
+                "cpu": 1,
+                "mem": "128M",
+                "timeout": "20s",
+                "preset": "loop-demo",
+                "shield_enabled": True,
+                "net_policy": "monitor",
+                "is_local": (target_uri == "local"),
+                "wait_s": 10.0,
+                "agent_name": "loop-demo",
+                "agent_id": "loop-demo-agent",
+                "owner_key": "cli:loop-demo",
+            },
+            timeout=25.0,
+        )
+        if args.json:
+            _print_json(sub)
+        else:
+            _print_job_summary(sub, target_alias)
+        return 0 if sub.get("ok") else 1
+
+    res = tr.call("guard_status", {}, timeout=15.0)
+    if args.json:
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        sys.stderr.write(f"[caprun guard] error: {res.get('error')}\n")
+        return 1
+    c = res.get("config") or {}
+    print(f"caprun guard — target={target_alias} [{'ON' if c.get('enabled') else 'OFF'}]")
+    print(
+        f"  mode={'auto-pause (SIGSTOP)' if c.get('auto_pause') else 'alert + hook/job brake'}  "
+        f"session_cap=${float(c.get('session_cost_usd') or 0):.2f}  "
+        f"hourly_cap=${float(c.get('hourly_cost_usd') or 0):.2f}  "
+        f"max_repeat={c.get('max_repeat_cmd')}x  max_rpm={c.get('max_llm_rpm')}/m"
+    )
+    print(
+        f"  Est. API spend: today=${float(res.get('today_cost_usd') or 0):.2f}  "
+        f"last_1h=${float(res.get('hourly_cost_usd') or 0):.2f}  "
+        f"tokens_today={int(res.get('today_tokens') or 0):,}"
+    )
+    sessions = res.get("active_sessions") or []
+    if sessions:
+        print(f"\nACTIVE SESSIONS ({len(sessions)}):")
+        for s in sessions[:10]:
+            flag = f" [{str(s.get('loop_risk')).upper()}]" if s.get("loop_risk") != "ok" else ""
+            p_tag = " [PAUSED]" if s.get("paused") else ""
+            print(
+                f"  - {s.get('agent_name')} ({s.get('project_name') or '-'})  "
+                f"est=${float(s.get('cost_usd') or 0):.2f}  10m=${float(s.get('cost_10m_usd') or 0):.2f}  "
+                f"repeat={s.get('repeat_hits', 0)}x{flag}{p_tag}"
+            )
+            if s.get("loop_detail"):
+                print(f"      {s['loop_detail']}")
+    evs = res.get("events") or []
+    if evs:
+        print(f"\nLOOP & COST GUARD EVENTS ({len(evs)}):")
+        for e in evs[:10]:
+            ts_s = time.strftime("%H:%M:%S", time.localtime(float(e.get("ts") or 0)))
+            print(f"  [{ts_s}] {str(e.get('action', '')).upper():8s} {e.get('agent_name') or '?'} -> {e.get('target')}")
+            print(f"             {e.get('detail')}")
+    return 0
+
+
 def cmd_hook(args: argparse.Namespace) -> int:
     from .hooks import AGENTS_SNIPPET, HOOK_SCRIPT
 
@@ -1321,6 +1442,22 @@ def build_parser() -> argparse.ArgumentParser:
     psh.add_argument("--limit", type=int, default=30)
     psh.add_argument("--json", action="store_true")
     psh.set_defaults(func=cmd_shield)
+
+    # guard (infinite loop & API cost spike guard + auto-pause)
+    pgd = sub.add_parser("guard", parents=[common], help="Inspect or configure Loop & API Cost Guard (auto-pause & burst caps)")
+    pgd.add_argument("guard_action", nargs="?", choices=["status", "policy", "demo"], default="status")
+    pgd.add_argument("-t", "--target", default=None)
+    pgd.add_argument("--enable", action="store_true")
+    pgd.add_argument("--disable", action="store_true")
+    pgd.add_argument("--auto-pause", action="store_true", help="Auto-pause (SIGSTOP/suspend) runaway sessions preserving context")
+    pgd.add_argument("--alert-only", action="store_true", help="Alert + hook/job brake only without auto-pausing live sessions")
+    pgd.add_argument("--session-usd", type=float, default=None, help="Per-session Est. API cost cap in USD (0=unlimited)")
+    pgd.add_argument("--hourly-usd", type=float, default=None, help="Rolling 1-hour Est. API cost cap in USD (0=unlimited)")
+    pgd.add_argument("--max-repeat", type=int, default=None, help="Block identical Bash command repeated Nx within 3m")
+    pgd.add_argument("--max-rpm", type=int, default=None, help="Max LLM API requests/min per shielded job via Egress Proxy")
+    pgd.add_argument("--max-output-repeat", type=int, default=None, help="Stop managed job after N repeated identical output lines")
+    pgd.add_argument("--json", action="store_true")
+    pgd.set_defaults(func=cmd_guard)
 
     # hook
     ph = sub.add_parser("hook", parents=[common], help="Print PreToolUse hook script or AGENTS.md/CLAUDE.md snippet")
