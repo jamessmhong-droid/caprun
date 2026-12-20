@@ -9,8 +9,8 @@ Claude Code, Codex, Gemini CLI, Cursor, Windsurf, Antigravity, OpenClaw, Pi, Gro
 - **겪게 되는 문제**: 어떤 에이전트가 일하는 중인지, 대기 중인지, 멈춰 있는지 보려면 터미널 창을 6개씩 클릭해야 합니다. 그러다 두 에이전트가 동시에 `pytest`, 빌드, 백테스트를 돌리는 순간 CPU·RAM·GPU를 서로 빼앗아 PC가 멈추거나(로컬 LLM과 충돌), 3시간 돌던 다른 에이전트 작업이 OOM으로 날아가 버립니다.
 - **`caprun`이 5초 만에 해결해 주는 것**:
   1. **`caprun` 한 번 입력** (설정 0) → 로컬 브라우저(`127.0.0.1`)에 실시간 제어판이 열리며, 맥·윈도우·원격 리눅스 서버에 떠 있는 **모든 AI 코딩 에이전트와 로컬 LLM 서버**(`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`, `SGLang`, `oMLX`/`MLX-LM`, `Basalt`, `ComfyUI`)를 자동 감지합니다. 프로젝트 폴더, **실행 경과 시간(오래 방치된 세션 식별)**, 상태/RAM/오래된 순 필터·정렬, **1클릭 정확한 터미널 탭·앱 점프(`↗ 창으로 이동`)**, **`📁 폴더 열기`**, **`+ 새 에이전트` 네이티브 터미널 런처**, CPU·RAM·GPU 스택 그래프, **완료·차단 데스크톱 알림(`🔔 알림`)**, **브라우저 원클릭 설정(`⚙️ 설정`)**, **초보자 명령어 조립기**, **기기 진단(`🩺 진단`) / 완료 기록 정리(`🧹`)**, 그리고 **직접 제어**(`에이전트 일시정지/재개`, `하위 작업만 중지`, `큐 일시정지`, `예산 조정`, `RAM 늘려 재실행`)까지 바로 쓸 수 있습니다.
-  2. **`▶ 5초 OOM 방어 체험` 클릭** (또는 `caprun demo`) → 메모리 폭주 작업이 상한선에서 즉시 차단되는 동안, 옆에서 돌던 정상 에이전트는 끝까지 안전하게 완주하는 모습을 눈으로 확인할 수 있습니다.
-  3. **브라우저 `⚙️ 설정` 버튼 클릭** (또는 `caprun setup`) → 버튼 한 번으로 Claude Code 자동 안전벨트 훅을 켜고 끌 수 있고, `~/.ssh/config`의 원격 리눅스 서버를 **재시작 없이 즉시 추가/제거**할 수 있습니다. 한 번 연결해 두면 복잡한 CLI 옵션을 외울 필요가 없습니다.
+  2. **`▶ 5초 OOM 방어 체험` · `🛡️ 5초 보안 방어 체험` 클릭** (또는 `caprun demo` / `caprun shield demo`) → 메모리 폭주 작업만 상한에서 차단되는 장면과, 가짜 악성 패키지의 `~/.ssh` 읽기·API 키 유출·우회 소켓 시도가 차단되고 **시도 주체(프로세스·PID·대상)** 가 기록되는 장면을 바로 확인할 수 있습니다.
+  3. **브라우저 `⚙️ 설정` 버튼 클릭** (또는 `caprun setup`) → 버튼 한 번으로 Claude Code 안전벨트+탈취 차단 훅을 켜고 끌 수 있고, `~/.ssh/config`의 원격 Linux/Windows 서버를 **재시작 없이 즉시 추가/제거**하며, 3기기 `+ 새 에이전트` 런처와 오픈소스 사전 스캐너(`caprun scan`)까지 바로 쓸 수 있습니다.
 
 외부 패키지 의존성 0개. 순수 Python 표준 라이브러리만 사용합니다. **macOS, Windows 10/11, Linux** 모두 네이티브로 동작합니다.
 
@@ -56,17 +56,54 @@ caprun demo
 
 ---
 
+## 데이터·API 탈취 방어 & 컨테이너 격리 (정직한 보안 범위)
+
+출처가 불분명한 깃허브 오픈소스, `npm`/`pip` 패키지, 또는 프롬프트 인젝션에 노출된 코딩 에이전트를 실행할 때를 위해 **4중 방어 + 선택형 강력 격리(`--isolate docker|podman|bwrap`)** 를 제공합니다. 차단·감지된 모든 시도는 대시보드 **🛡️ 데이터·API 탈취 방어 & 추적** 카드에 **에이전트·프로세스명·PID·마스킹된 명령어·대상 경로/도메인**까지 기록됩니다.
+
+| 계층 | 기본값 | 실제 차단·추적 내용 |
+|---|---|---|
+| **1. 커널 자격증명 금고** | **기본 ON** (`--no-shield`로 해제) | **macOS Seatbelt (`sandbox-exec`)** · **Linux Landlock LSM**(순수 `ctypes`, 루트 불필요)으로 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, macOS Keychain, Chrome/Arc/Safari/Edge/Firefox 쿠키·로그인 DB 읽기를 커널 차단 + 호스트 API 키 환경변수 기본 미전달. |
+| **2. Egress 프록시 + 키 유출 DLP** | `monitor` (옵션: `--net allowlist` / `--net off`) | 기본 `monitor`는 악성 유출 싱크(`webhook.site`, `pastebin`, `ngrok`, Discord/Telegram 웹훅)와 평문 HTTP 요청의 API 키/개인키 패턴(`sk-ant-...`, `sk-...`, `AIza...`, `ghp_...`, `AKIA...`, `BEGIN PRIVATE KEY`)을 차단(정상 클라우드 AI API는 허용). `--net allowlist`는 허용 도메인만 통과 + raw TCP 우회 커널 차단(macOS/Linux); `--net off`는 완전 오프라인 에어갭. |
+| **3. 상시 유출 감시기 & Claude 훅** | **기본 ON** | macOS(`lsof`)·Linux(`/proc/net/tcp`)·Windows(`GetExtendedTcpTable`)로 실행 중인 에이전트 하위 프로세스의 이상 접속·탈취 명령을 추적(정상 클라우드 AI API 오탐 억제). Claude Code `PreToolUse` 훅은 `~/.ssh` 읽기·`env \| curl`·`curl \| bash` 등을 **실행 전에 차단**해 대시보드에 기록. |
+| **4. 사전 스캐너 & 컨테이너/네임스페이스 격리** | 선택 실행 (`caprun scan`, `--isolate`) | `caprun scan <폴더>`가 `package.json` 자동실행 훅, `.vscode/tasks.json` `folderOpen`, 활성 `.git/hooks`, `setup.py` 코드 실행, `README.md`/`CLAUDE.md` 숨김 유니코드·HTML 프롬프트 인젝션을 실행 전에 탐지. 완전 비신뢰 레포는 **`--isolate docker`**(또는 `podman` / Linux 무권한 **`bwrap`** / `auto`)로 호스트 `$HOME`이 전혀 보이지 않는 읽기 전용·`--cap-drop ALL`·`--network none` 격리 환경에서 실행. |
+
+```bash
+# 출처가 불확실한 깃허브 레포를 실행 전에 스캔
+caprun scan ./some-github-repo
+
+# 비신뢰 레포를 완전 격리 컨테이너(Docker) 또는 무권한 Linux Bubblewrap에서 실행
+caprun run --isolate docker -- python untrusted.py
+caprun run --isolate bwrap -- python untrusted.py
+caprun run --isolate auto --net allowlist -- pytest -q
+
+# 5초 보안 방어 체험 / 기본 네트워크 정책을 엄격 화이트리스트로 변경
+caprun shield demo
+caprun shield policy --net allowlist
+```
+
+### `caprun`이 막지 못하는 것 (명확한 한계)
+`caprun`은 **만능 백신/EDR이나 OS 전체 방화벽이 아닙니다**:
+- **허용 도메인으로의 암호화(HTTPS) 본문 유출**: `--net allowlist`에서 `github.com`이나 클라우드 API를 허용한 상태라면, 악성코드가 TLS 암호화 본문 안에 데이터를 숨겨 공격자 계정으로 전송하는 것까지는 복호화해 막지 못합니다(TLS MITM 인증서 미설치). 인터넷이 필요 없는 비신뢰 코드는 **`--net off`(에어갭)** 를 사용하세요.
+- **`caprun` 외부 침입 · OS/커널 취약점**: 이미 감염된 호스트 악성코드, 커널 익스플로잇, `caprun` 밖에서 직접 실행한 명령은 막을 수 없습니다.
+- **0.1초 단발성 탈취(비관리 일반 에이전트)**: `caprun run`을 거치지 않은 에이전트의 자식 프로세스 감시는 1~2초 주기이므로, 순식간에 훔쳐 전송하고 종료하는 스크립트는 사전 차단하지 못할 수 있습니다.
+- **Windows 비관리자 raw 소켓 우회**: Windows는 macOS Seatbelt·Linux Landlock 같은 비관리자 커널 샌드박스가 없어 프록시 환경변수 + Win32 TCP 감시 수준입니다(강력 격리 시 Docker Desktop + `--isolate docker` 권장).
+- **완전 비신뢰 바이너리** 실행에는 `--isolate docker --net off` 또는 전용 VM(Firecracker · Lima · OrbStack) 사용을 권장합니다.
+
+---
+
 ## 자주 쓰는 명령어
 
 | 명령어 | 설명 |
 |---|---|
 | `caprun` | 브라우저 실시간 AI 에이전트 작업 관리자 열기 (`127.0.0.1:7421`) |
 | `caprun demo [-t 기기]` | 5초 OOM 폭주 차단 체험 실행 |
-| `caprun setup` | Claude Code 자동 안전벨트 훅 연결 및 원격 SSH 기기 등록 마법사 |
+| `caprun shield [status\|demo\|policy]` | 보안 차단/감지 감사 로그 조회, 5초 보안 방어 체험, 네트워크 정책(`monitor`/`allowlist`/`off`) 전환 |
+| `caprun scan [폴더]` | 오픈소스 레포의 자동실행 훅·키 탈취·숨김 프롬프트 인젝션 사전 스캔 |
+| `caprun setup` | Claude Code 자동 안전벨트+탈취 차단 훅 연결 및 원격 SSH 기기 등록 마법사 |
 | `caprun install-app` | 터미널 없이 바로 여는 데스크톱 앱 아이콘 설치 (macOS `~/Applications/caprun.app` + `--dock` 자동 고정, Windows 시작 메뉴, Linux `.desktop`) |
 | `caprun status [-w]` | 터미널에서 감지된 에이전트·로컬 LLM·리소스·보호 작업 확인 |
-| `caprun run -- <명령어>` | 격리된 스냅샷 복사본에서 CPU/RAM/GPU 제한을 걸어 명령 실행 |
-| `caprun doctor [-t 기기]` | OS 보호 강도(cgroup v2 / Win32 Job Object / soft), RAM, GPU 상태 진단 |
+| `caprun run [--isolate docker\|bwrap] [--net allowlist\|off] -- <명령어>` | CPU/RAM/GPU 상한 + 자격증명 금고(또는 Docker/bwrap 컨테이너 격리)로 명령 실행 |
+| `caprun doctor [-t 기기]` | OS 보호 강도(cgroup v2 / Win32 Job Object / Seatbelt / Landlock / Docker / bwrap), RAM, GPU 진단 |
 
 ---
 
@@ -134,9 +171,10 @@ mode = "ro"                     # "ro" 또는 "exclusive" (공유 락으로 직�
 ```
 
 ### 웹 UI 보안 설계
-- `127.0.0.1` 루프백에만 바인딩하며, 엄격한 `Host`, `Origin`, `Sec-Fetch-Site` 검사 및 요청별 CSP nonce(`default-src 'self'`, `frame-ancestors 'none'`)를 강제합니다.
-- 모든 제어 API는 엄격한 화이트리스트(관리 작업 중지/재실행, 큐 일시정지, 예산 조정, 동일 사용자 검증 코딩 에이전트 제어, Claude 훅 토글, 검증된 SSH 기기 추가/제거, 완료 기록 정리, 고정 5초 데모)만 허용하며 임의 셸 명령 실행을 제공하지 않습니다. 또한 세션별 256비트 `X-Caprun-Token`을 필수로 요구합니다.
-- `caprun ui --read-only`를 사용하면 모든 `POST` 요청을 `405`로 차단합니다.
+- `127.0.0.1` 루프백에만 바인딩하며, 엄격한 `Host`, `Origin`, `Sec-Fetch-Site` 검사, 요청별 CSP nonce(`default-src 'self'`, `frame-ancestors 'none'`), 그리고 **모든 경로(`GET /`·`/api/*`·SSE·`POST`)에 256비트 `HttpOnly; SameSite=Strict` 세션 쿠키·`X-Caprun-Token` 인증**을 강제합니다(공유 호스트의 타 OS 사용자 차단; Dock 아이콘과 `caprun ui`는 `?token=` 1회 자동 교환 후 즉시 `/`로 이동).
+- 비신뢰 저장소의 `caprun.toml`은 `CAPRUN_TRUST_REPO=1` 없이 `[targets]`·`[agents]`·`[shield]`를 주입하거나 원격 SSH로 `env.passthrough` 비밀키를 보낼 수 없습니다.
+- 모든 제어 API는 엄격한 화이트리스트(관리 작업 중지/재실행, 큐 일시정지, 예산 조정, 동일 사용자 검증 코딩 에이전트 제어, 보안 방패 정책/체험/레포 스캔, Claude 훅 토글, 검증된 SSH 기기 추가/제거, 완료 기록 정리, 고정 5초 데모)만 허용하며 임의 셸 명령 실행을 제공하지 않습니다.
+- `caprun ui --read-only`를 사용하면 모든 변경 API·폴더 조회·`POST` 요청을 `405`로 차단합니다.
 
 ### 종료 코드 (Exit Codes)
 | 코드 | 의미 |

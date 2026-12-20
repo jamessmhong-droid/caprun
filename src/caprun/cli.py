@@ -71,6 +71,8 @@ CAPRUN_RUN_FLAGS = frozenset(
         "--no-shield",
         "--net",
         "--allow-host",
+        "--isolate",
+        "--image",
         "--json",
     }
 )
@@ -432,6 +434,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         shield_enabled = shield_pol["enabled"]
     net_policy = getattr(args, "net", None) or shield_pol["net"]
+    isolate_mode = getattr(args, "isolate", None) or shield_pol["isolate"] or "host"
+    container_image = getattr(args, "image", None) or shield_pol["docker_image"] or ""
     allow_hosts = list(shield_pol["allow_hosts"]) + [str(h).strip().lower() for h in (getattr(args, "allow_host", None) or []) if str(h).strip()]
 
     payload: Dict[str, Any] = {
@@ -465,6 +469,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         "net_policy": net_policy or "",
         "net_allow_hosts": allow_hosts,
         "extra_deny_paths": list(shield_pol["extra_deny_paths"]),
+        "isolate_mode": isolate_mode,
+        "container_image": container_image,
         "is_local": (target_uri == "local"),
         "clamp_cpu": bool(args.preset and args.cpu is None),
         "clamp_mem": bool(args.preset and args.mem is None),
@@ -695,6 +701,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             f"  shield:      {sh_info.get('label')} "
             f"(vault={'on' if sh_cfg.get('enabled', True) else 'off'}, default_net={sh_cfg.get('net_policy', 'monitor')})"
         )
+    iso_rt = res.get("isolation_runtimes") or {}
+    if iso_rt:
+        bits = []
+        for k in ("docker", "podman", "bwrap"):
+            ri = iso_rt.get(k) or {}
+            if ri.get("ready"):
+                bits.append(f"{k}=ready({ri.get('version') or 'ok'})")
+            elif ri.get("installed"):
+                bits.append(f"{k}=unavailable")
+            else:
+                bits.append(f"{k}=no")
+        print(f"  isolation:   {'  '.join(bits)}  [recommended={iso_rt.get('recommended', 'host')}]")
     sd = res.get("systemd") or {}
     if res.get("os") == "linux":
         print(f"  systemd:     available={sd.get('available')} controllers={sd.get('controllers')} linger={sd.get('linger')}")
@@ -1177,6 +1195,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Outbound network policy: monitor (default DLP+exfil block), allowlist (strict), off (air-gap), open",
     )
     pr.add_argument("--allow-host", action="append", default=None, help="Extra allowed host for --net allowlist")
+    pr.add_argument(
+        "--isolate",
+        choices=["host", "auto", "container", "docker", "podman", "bwrap"],
+        default=None,
+        help="Execution isolation sandbox: host (Seatbelt/Landlock), docker, podman, container, bwrap (Linux), or auto",
+    )
+    pr.add_argument("--image", default=None, help="OCI container image for --isolate docker/podman (default: auto python/node)")
     pr.add_argument("--json", action="store_true", help="Output structured JSON")
     pr.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (put after --)")
     pr.set_defaults(func=cmd_run)

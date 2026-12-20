@@ -88,6 +88,15 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "enum": ["monitor", "allowlist", "off"],
                     "description": "Optional outbound network policy (monitor, strict allowlist, or offline air-gap)",
                 },
+                "isolate": {
+                    "type": "string",
+                    "enum": ["host", "auto", "container", "docker", "podman", "bwrap"],
+                    "description": "Optional strong isolation runtime (docker/podman container, Linux bwrap, or auto)",
+                },
+                "image": {
+                    "type": "string",
+                    "description": "Optional OCI container image when isolate is docker/podman/container",
+                },
             },
             "required": ["command", "cwd"],
         },
@@ -392,6 +401,12 @@ def handle_tool_call(
         eff_net = req_net or shield_pol["net"] or ""
         if shield_pol["net"] == "off" or (shield_pol["net"] == "allowlist" and eff_net == "monitor"):
             eff_net = shield_pol["net"]
+        req_iso = str(arguments.get("isolate") or "").strip().lower()
+        if req_iso not in ("host", "auto", "container", "docker", "podman", "bwrap"):
+            req_iso = ""
+        # Never allow an agent to downgrade a user-enforced container/bwrap default back to host
+        eff_iso = shield_pol["isolate"] if (shield_pol["isolate"] and shield_pol["isolate"] != "host" and req_iso in ("", "host")) else (req_iso or shield_pol["isolate"] or "host")
+        eff_img = str(arguments.get("image") or shield_pol["docker_image"] or "").strip()
         payload = {
             "job_id": client_job_id,
             "command": cmd_val,
@@ -422,6 +437,8 @@ def handle_tool_call(
             "net_policy": eff_net,
             "net_allow_hosts": list(shield_pol["allow_hosts"]),
             "extra_deny_paths": list(shield_pol["extra_deny_paths"]),
+            "isolate_mode": eff_iso,
+            "container_image": eff_img,
             "is_local": (target_uri == "local"),
             "clamp_cpu": bool(preset_name and arg_cpu is None),
             "clamp_mem": bool(preset_name and arg_mem is None),

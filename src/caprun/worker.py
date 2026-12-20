@@ -13,6 +13,7 @@ import base64
 import ctypes
 import fnmatch
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
@@ -45,8 +46,8 @@ if IS_WINDOWS:
 else:
     import fcntl
 
-WORKER_PROTOCOL_VERSION = 3
-SCHEMA_VERSION = 3
+WORKER_PROTOCOL_VERSION = 4
+SCHEMA_VERSION = 4
 DISPATCH_IDLE_GRACE_S = 20.0
 STARVATION_HEAD_WAIT_S = 30.0
 DEFAULT_RAM_RESERVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety headroom
@@ -2369,6 +2370,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     net_policy TEXT NOT NULL DEFAULT 'monitor',
     net_allow_hosts_json TEXT NOT NULL DEFAULT '[]',
     extra_deny_paths_json TEXT NOT NULL DEFAULT '[]',
+    isolate_mode TEXT NOT NULL DEFAULT 'host',
+    container_image TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL
@@ -2440,6 +2443,8 @@ MIGRATE_V2_COLUMNS = [
     ("net_policy", "TEXT NOT NULL DEFAULT 'monitor'"),
     ("net_allow_hosts_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("extra_deny_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("isolate_mode", "TEXT NOT NULL DEFAULT 'host'"),
+    ("container_image", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -2503,6 +2508,9 @@ def get_host_budget(conn: sqlite3.Connection, total_cpu: int, total_ram: int) ->
 # ---------------------------------------------------------------------------
 
 VALID_NET_POLICIES = frozenset({"monitor", "allowlist", "off", "open"})
+VALID_ISOLATE_MODES = frozenset({"host", "auto", "container", "docker", "podman", "bwrap"})
+_CONTAINER_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$")
+_ISOLATION_CACHE: Tuple[float, Dict[str, Any]] = (0.0, {})
 
 _SECRET_DLP_PATTERNS: Tuple[Tuple[str, Any], ...] = (
     ("Anthropic API key", re.compile(r"sk-ant-[A-Za-z0-9_-]{12,}")),
@@ -2884,6 +2892,346 @@ def _detect_shield_enforcement() -> Dict[str, Any]:
     }
 
 
+def _bwrap_sys_mount_args() -> List[str]:
+    """Return read-only OS runtime mounts + merged-/usr symlinks shared by bwrap probe & launcher."""
+    args: List[str] = []
+    for sys_dir in ("/usr", "/etc", "/opt"):
+        if os.path.isdir(sys_dir) and not os.path.islink(sys_dir):
+            args.extend(["--ro-bind", sys_dir, sys_dir])
+    for link_dir in ("/bin", "/sbin", "/lib", "/lib64", "/lib32"):
+        if os.path.islink(link_dir):
+            args.extend(["--symlink", os.readlink(link_dir), link_dir])
+        elif os.path.isdir(link_dir):
+            args.extend(["--ro-bind", link_dir, link_dir])
+    return args
+
+
+def _detect_isolation_runtimes(*, use_cache: bool = True) -> Dict[str, Any]:
+    """Detect available strong-isolation runtimes (Docker, Podman, Linux Bubblewrap)."""
+    global _ISOLATION_CACHE
+    now_m = time.monotonic()
+    if use_cache and _ISOLATION_CACHE[1] and (now_m - _ISOLATION_CACHE[0]) < 20.0:
+        return dict(_ISOLATION_CACHE[1])
+
+    def _probe_oci(bin_name: str) -> Dict[str, Any]:
+        exe = shutil.which(bin_name)
+        if not exe:
+            return {"installed": False, "ready": False, "version": "", "reason": f"{bin_name} not installed"}
+        rc, out, err = _run_cmd([exe, "info", "--format", "{{.ServerVersion}}"], env=_c_locale_env(), timeout=3.5)
+        if rc == 0 and out.strip():
+            return {"installed": True, "ready": True, "version": out.strip().splitlines()[0][:40], "reason": ""}
+        msg = (err or out or "daemon unavailable").strip().splitlines()[0][:140]
+        return {"installed": True, "ready": False, "version": "", "reason": msg}
+
+    docker_info = _probe_oci("docker")
+    podman_info = _probe_oci("podman")
+    bwrap_info: Dict[str, Any] = {"installed": False, "ready": False, "version": "", "reason": "Linux only"}
+    if sys.platform == "linux":
+        bw = shutil.which("bwrap")
+        if not bw:
+            bwrap_info = {"installed": False, "ready": False, "version": "", "reason": "bubblewrap (bwrap) not installed"}
+        else:
+            rc_b, out_b, err_b = _run_cmd([bw, "--version"], env=_c_locale_env(), timeout=2.0)
+            true_bin = shutil.which("true") or "/usr/bin/true"
+            probe_cmd = (
+                [bw]
+                + _bwrap_sys_mount_args()
+                + [
+                    "--proc",
+                    "/proc",
+                    "--dev",
+                    "/dev",
+                    "--unshare-pid",
+                    "--unshare-ipc",
+                    "--unshare-uts",
+                    "--unshare-net",
+                    "--",
+                    true_bin,
+                ]
+            )
+            rc_t, _, err_t = _run_cmd(probe_cmd, env=_c_locale_env(), timeout=3.0)
+            if rc_t == 0:
+                bwrap_info = {
+                    "installed": True,
+                    "ready": True,
+                    "version": (out_b.strip() if rc_b == 0 else "bwrap")[:40],
+                    "reason": "",
+                }
+            else:
+                bwrap_info = {
+                    "installed": True,
+                    "ready": False,
+                    "version": "",
+                    "reason": (err_t or "unprivileged user namespaces blocked").strip()[:140],
+                }
+
+    best = "host"
+    if docker_info["ready"]:
+        best = "docker"
+    elif podman_info["ready"]:
+        best = "podman"
+    elif bwrap_info["ready"]:
+        best = "bwrap"
+
+    res = {
+        "docker": docker_info,
+        "podman": podman_info,
+        "bwrap": bwrap_info,
+        "recommended": best,
+    }
+    _ISOLATION_CACHE = (now_m, res)
+    return dict(res)
+
+
+def _resolve_isolate_runtime(requested: str, *, runtimes: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+    """Resolve isolate_mode -> (effective_mode, error_msg). effective_mode in {'host','docker','podman','bwrap'}."""
+    mode = str(requested or "host").strip().lower()
+    if mode not in VALID_ISOLATE_MODES:
+        return ("", f"Invalid isolate mode {mode!r}; expected one of {sorted(VALID_ISOLATE_MODES)}")
+    if mode == "host":
+        return ("host", "")
+    rt = runtimes if runtimes is not None else _detect_isolation_runtimes(use_cache=False)
+    if mode == "auto":
+        return (str(rt.get("recommended") or "host"), "")
+    if mode == "container":
+        if rt["docker"]["ready"]:
+            return ("docker", "")
+        if rt["podman"]["ready"]:
+            return ("podman", "")
+        hint = rt["docker"]["reason"] or rt["podman"]["reason"] or "neither docker nor podman daemon is running"
+        extra = " (Tip: on Linux you can use `--isolate bwrap` without Docker!)" if rt["bwrap"]["ready"] else ""
+        return ("", f"Container isolation unavailable: {hint}.{extra}")
+    if mode == "docker":
+        if rt["docker"]["ready"]:
+            return ("docker", "")
+        hint = rt["docker"]["reason"] or "docker daemon is not reachable"
+        extra = (
+            " Start Docker Desktop / OrbStack / Colima, or use `--isolate bwrap` on Linux."
+            if rt["bwrap"]["ready"]
+            else " Start Docker Desktop / OrbStack / Colima (or add your user to the `docker` group on Linux)."
+        )
+        return ("", f"Docker isolation unavailable: {hint}.{extra}")
+    if mode == "podman":
+        if rt["podman"]["ready"]:
+            return ("podman", "")
+        return ("", f"Podman isolation unavailable: {rt['podman']['reason'] or 'podman is not ready'}.")
+    if mode == "bwrap":
+        if rt["bwrap"]["ready"]:
+            return ("bwrap", "")
+        return ("", f"Bubblewrap (--isolate bwrap) unavailable: {rt['bwrap']['reason']}.")
+    return ("host", "")
+
+
+def _default_container_image(cmd_val: Any) -> str:
+    first = ""
+    if isinstance(cmd_val, list) and cmd_val:
+        first = _strip_exe_name(str(cmd_val[0]))
+    elif isinstance(cmd_val, str) and cmd_val.strip():
+        first = _strip_exe_name(cmd_val.strip().split()[0])
+    if first in ("node", "npm", "npx", "pnpm", "yarn", "bun", "vitest", "jest", "tsx"):
+        return "node:22-slim"
+    if first in ("cargo", "rustc"):
+        return "rust:slim"
+    if first in ("go",):
+        return "golang:1.23-bookworm"
+    return "python:3.12-slim"
+
+
+def _detect_docker_bridge_ip(runtime: str) -> str:
+    if sys.platform != "linux":
+        return "127.0.0.1"
+    exe = shutil.which(runtime)
+    if not exe:
+        return "127.0.0.1"
+    rc, out, _ = _run_cmd(
+        [exe, "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"],
+        env=_c_locale_env(),
+        timeout=3.0,
+    )
+    gw = out.strip()
+    if rc == 0 and gw:
+        try:
+            ipaddress.ip_address(gw)
+            return gw
+        except ValueError:
+            pass
+    return "127.0.0.1"
+
+
+def _build_container_argv(
+    *,
+    runtime: str,
+    job_id: str,
+    image: str,
+    exec_cwd: Path,
+    artifacts_dir: Path,
+    cmd_arg: Any,
+    shell: bool,
+    req_cpu: int,
+    req_mem_bytes: int,
+    net_policy: str,
+    proxy_port: int,
+    proxy_auth_token: str,
+    secret_env_keys: Sequence[str],
+) -> Tuple[List[str], Dict[str, str]]:
+    """Build hardened ephemeral docker/podman CLI argv + extra env for safe `-e KEY` secret forwarding."""
+    exe = shutil.which(runtime) or runtime
+    cname = f"caprun-{job_id}"
+    cwd_real = os.path.realpath(str(exec_cwd))
+    art_real = os.path.realpath(str(artifacts_dir))
+
+    argv: List[str] = [
+        exe,
+        "run",
+        "--rm",
+        "--init",
+        "--name",
+        cname,
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,nosuid,size=512m",
+        "--tmpfs",
+        "/home/caprun:rw,nosuid,size=128m",
+        "--pids-limit",
+        "256",
+        "--cpus",
+        str(max(1, int(req_cpu))),
+    ]
+    if req_mem_bytes > 0:
+        argv.extend(["--memory", str(int(req_mem_bytes)), "--memory-swap", str(int(req_mem_bytes))])
+    if not IS_WINDOWS and hasattr(os, "getuid") and runtime == "docker":
+        uid_i, gid_i = os.getuid(), os.getgid()
+        if uid_i > 0:
+            argv.extend(["--user", f"{uid_i}:{gid_i}"])
+
+    if net_policy == "off":
+        argv.extend(["--network", "none"])
+    elif net_policy in ("allowlist", "monitor") and proxy_port > 0:
+        if sys.platform == "linux" and runtime == "docker":
+            argv.extend(["--add-host", "host.docker.internal:host-gateway"])
+        p_host = "host.containers.internal" if runtime == "podman" else "host.docker.internal"
+        auth_prefix = f"caprun:{proxy_auth_token}@" if proxy_auth_token else ""
+        p_url = f"http://{auth_prefix}{p_host}:{int(proxy_port)}"
+        for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            argv.extend(["-e", f"{pk}={p_url}"])
+        argv.extend(["-e", "NO_PROXY=localhost,127.0.0.1,::1", "-e", "no_proxy=localhost,127.0.0.1,::1"])
+
+    argv.extend(
+        [
+            "-v",
+            f"{cwd_real}:/workspace:rw",
+            "-w",
+            "/workspace",
+            "-v",
+            f"{art_real}:/caprun-artifacts:rw",
+            "-e",
+            "HOME=/home/caprun",
+            "-e",
+            f"CAPRUN_JOB_ID={job_id}",
+            "-e",
+            "CAPRUN_ARTIFACTS=/caprun-artifacts",
+            "-e",
+            f"CAPRUN_ISOLATE={runtime}",
+            "-e",
+            "PYTHONUNBUFFERED=1",
+        ]
+    )
+    # Forward explicit secret env vars via `-e KEY` (value stays in child env, NEVER visible in argv/ps!)
+    for sk in secret_env_keys:
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(sk)):
+            argv.extend(["-e", str(sk)])
+
+    argv.append(image)
+    if shell:
+        argv.extend(["/bin/sh", "-c", str(cmd_arg)])
+    else:
+        argv.extend([str(c) for c in cmd_arg])
+    return (argv, {})
+
+
+def _build_bwrap_argv(
+    *,
+    exec_cwd: Path,
+    artifacts_dir: Path,
+    cmd_arg: Any,
+    shell: bool,
+    net_policy: str,
+) -> List[str]:
+    """Build unprivileged Linux Bubblewrap rootfs + mount/PID/IPC/UTS/(optional net) namespace argv."""
+    bw = shutil.which("bwrap") or "/usr/bin/bwrap"
+    cwd_real = os.path.realpath(str(exec_cwd))
+    art_real = os.path.realpath(str(artifacts_dir))
+    argv: List[str] = [bw] + _bwrap_sys_mount_args()
+
+    # Mount read-only toolchain path ONLY if executable lives under user's ~/.local (NEVER mounts $HOME or .ssh!)
+    home_real = os.path.realpath(str(Path.home()))
+    first_exe = ""
+    if not shell and isinstance(cmd_arg, list) and cmd_arg:
+        first_exe = str(cmd_arg[0])
+    if first_exe and os.path.isabs(first_exe):
+        exe_real = os.path.realpath(first_exe)
+        local_prefix = os.path.join(home_real, ".local")
+        if exe_real.startswith(local_prefix + "/"):
+            argv.extend(["--ro-bind", local_prefix, local_prefix])
+
+    argv.extend(
+        [
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/home",
+            "--dir",
+            "/home/sandbox",
+            "--setenv",
+            "HOME",
+            "/home/sandbox",
+            "--bind",
+            cwd_real,
+            "/workspace",
+            "--chdir",
+            "/workspace",
+            "--bind",
+            art_real,
+            "/caprun-artifacts",
+            "--setenv",
+            "CAPRUN_ARTIFACTS",
+            "/caprun-artifacts",
+            "--setenv",
+            "CAPRUN_ISOLATE",
+            "bwrap",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--die-with-parent",
+        ]
+    )
+    if net_policy == "off":
+        argv.append("--unshare-net")
+    argv.append("--")
+    if shell:
+        argv.extend(["/bin/sh", "-c", str(cmd_arg)])
+    else:
+        argv.extend([str(c) for c in cmd_arg])
+    return argv
+
+
+def _kill_container_quiet(runtime: str, job_id: str) -> None:
+    if runtime not in ("docker", "podman") or not JOB_ID_RE.fullmatch(str(job_id or "")):
+        return
+    exe = shutil.which(runtime)
+    if not exe:
+        return
+    _run_cmd([exe, "rm", "-f", f"caprun-{job_id}"], env=_c_locale_env(), timeout=5.0)
+
+
 def _redact_security_text(text: str, max_len: int = 240) -> str:
     s = " ".join(str(text or "").strip().split())
     if not s:
@@ -3178,6 +3526,8 @@ class _EgressGuardProxy:
         net_policy: str,
         allow_hosts: Sequence[str],
         fallback_pid_fn: Any,
+        bind_host: str = "127.0.0.1",
+        proxy_auth_token: str = "",
     ) -> None:
         self.root = root
         self.job_id = job_id
@@ -3186,9 +3536,15 @@ class _EgressGuardProxy:
         self.net_policy = net_policy
         self.allow_hosts = list(allow_hosts or ())
         self.fallback_pid_fn = fallback_pid_fn
+        self.proxy_auth_token = proxy_auth_token
+        self._expected_proxy_auth = (
+            "Basic " + base64.b64encode(f"caprun:{proxy_auth_token}".encode("utf-8")).decode("ascii")
+            if proxy_auth_token
+            else ""
+        )
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._sock.bind(("127.0.0.1", 0))
+        self._sock.bind((bind_host or "127.0.0.1", 0))
         self._sock.listen(32)
         self._sock.settimeout(0.5)
         self.port = int(self._sock.getsockname()[1])
@@ -3348,6 +3704,19 @@ class _EgressGuardProxy:
                     k, v = hl.split(":", 1)
                     headers.append((k.strip(), v.strip()))
                     hdr_map[k.strip().lower()] = v.strip()
+
+            if self._expected_proxy_auth:
+                got_auth = hdr_map.get("proxy-authorization", "")
+                if not got_auth or not hmac.compare_digest(got_auth, self._expected_proxy_auth):
+                    try:
+                        client.sendall(
+                            b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                            b"Proxy-Authenticate: Basic realm=\"caprun\"\r\n"
+                            b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    except OSError:
+                        pass
+                    return
 
             if method == "CONNECT":
                 if ":" in target_uri:
@@ -4371,6 +4740,11 @@ def run_shim(job_dir: Path) -> int:
     deny_paths = _shield_sensitive_paths(spec.get("extra_deny_paths") or ())
     job_agent_name = str(spec.get("agent_name") or "human")
     job_cmd_display = str(spec.get("command_display") or "")
+    isolate_mode = str(spec.get("isolate_mode") or "host").strip().lower()
+    if isolate_mode not in ("host", "docker", "podman", "bwrap"):
+        isolate_mode = "host"
+    container_image = str(spec.get("container_image") or "").strip() or _default_container_image(spec.get("command"))
+    is_container = isolate_mode in ("docker", "podman")
 
     exit_code = 0
     error_detail = ""
@@ -4380,12 +4754,21 @@ def run_shim(job_dir: Path) -> int:
     term_received = [False]
     stop_flag_path = job_dir / "stop.flag"
     req_mem_bytes = int(spec.get("req_mem_bytes") or 0)
-    win_job = _WinJobObject(mem_limit_bytes=req_mem_bytes, pinned_cpus=pinned_cpus) if IS_WINDOWS else None
+    win_job = _WinJobObject(mem_limit_bytes=req_mem_bytes, pinned_cpus=pinned_cpus) if (IS_WINDOWS and not is_container) else None
 
     egress_proxy: Optional[_EgressGuardProxy] = None
     proxy_port = 0
-    if net_policy in ("monitor", "allowlist", "off"):
+    proxy_auth_token = ""
+    need_proxy = (net_policy in ("monitor", "allowlist", "off") and not is_container) or (
+        is_container and net_policy in ("monitor", "allowlist")
+    )
+    if need_proxy:
         try:
+            bind_host = "127.0.0.1"
+            if is_container:
+                proxy_auth_token = uuid.uuid4().hex
+                if sys.platform == "linux":
+                    bind_host = _detect_docker_bridge_ip(isolate_mode)
             egress_proxy = _EgressGuardProxy(
                 root=state_root_dir,
                 job_id=str(spec["job_id"]),
@@ -4394,21 +4777,24 @@ def run_shim(job_dir: Path) -> int:
                 net_policy=net_policy,
                 allow_hosts=net_allow_hosts,
                 fallback_pid_fn=lambda: (active_child[0].pid if active_child[0] is not None else os.getpid()),
+                bind_host=bind_host,
+                proxy_auth_token=proxy_auth_token,
             )
             egress_proxy.start()
             proxy_port = egress_proxy.port
-            proxy_url = f"http://127.0.0.1:{proxy_port}"
-            for env_d in (base_env, main_env):
-                env_d["HTTP_PROXY"] = proxy_url
-                env_d["HTTPS_PROXY"] = proxy_url
-                env_d["ALL_PROXY"] = proxy_url
-                env_d["http_proxy"] = proxy_url
-                env_d["https_proxy"] = proxy_url
-                env_d["all_proxy"] = proxy_url
-                env_d["NO_PROXY"] = "localhost,127.0.0.1,::1"
-                env_d["no_proxy"] = "localhost,127.0.0.1,::1"
-                env_d["CAPRUN_SHIELD"] = "1" if shield_enabled else "0"
-                env_d["CAPRUN_NET_POLICY"] = net_policy
+            if not is_container:
+                proxy_url = f"http://127.0.0.1:{proxy_port}"
+                for env_d in (base_env, main_env):
+                    env_d["HTTP_PROXY"] = proxy_url
+                    env_d["HTTPS_PROXY"] = proxy_url
+                    env_d["ALL_PROXY"] = proxy_url
+                    env_d["http_proxy"] = proxy_url
+                    env_d["https_proxy"] = proxy_url
+                    env_d["all_proxy"] = proxy_url
+                    env_d["NO_PROXY"] = "localhost,127.0.0.1,::1"
+                    env_d["no_proxy"] = "localhost,127.0.0.1,::1"
+                    env_d["CAPRUN_SHIELD"] = "1" if shield_enabled else "0"
+                    env_d["CAPRUN_NET_POLICY"] = net_policy
         except OSError:
             egress_proxy = None
             proxy_port = 0
@@ -4416,7 +4802,7 @@ def run_shim(job_dir: Path) -> int:
     sb_profile_path: Optional[Path] = None
     ll_spec_path: Optional[Path] = None
     linux_use_unshare = False
-    if sys.platform == "darwin" and (shield_enabled or net_policy in ("allowlist", "off")):
+    if isolate_mode == "host" and sys.platform == "darwin" and (shield_enabled or net_policy in ("allowlist", "off")):
         if Path("/usr/bin/sandbox-exec").is_file():
             sb_profile_path = job_dir / "seatbelt.sb"
             sb_txt = _build_macos_seatbelt_profile(
@@ -4427,7 +4813,7 @@ def run_shim(job_dir: Path) -> int:
             )
             sb_profile_path.write_text(sb_txt, encoding="utf-8")
             _chmod_safe(sb_profile_path, 0o600)
-    elif sys.platform == "linux" and (shield_enabled or net_policy in ("allowlist", "off")):
+    elif isolate_mode == "host" and sys.platform == "linux" and (shield_enabled or net_policy in ("allowlist", "off")):
         abi_ll = _detect_linux_landlock_abi()
         if abi_ll > 0 and (shield_enabled or (abi_ll >= 4 and net_policy in ("allowlist", "off"))):
             ll_spec_path = job_dir / "landlock_spec.json"
@@ -4446,9 +4832,27 @@ def run_shim(job_dir: Path) -> int:
         if net_policy == "off" and shutil.which("unshare"):
             rc_u, _, _ = _run_cmd(["unshare", "--user", "--net", "true"], timeout=3.0)
             linux_use_unshare = rc_u == 0
+    elif isolate_mode == "bwrap" and sys.platform == "linux" and net_policy == "allowlist" and proxy_port > 0:
+        # Combine bwrap mount/PID/IPC/UTS isolation WITH Landlock v4+ TCP port restriction to proxy!
+        if _detect_linux_landlock_abi() >= 4:
+            ll_spec_path = job_dir / "landlock_spec.json"
+            _atomic_write_json(
+                ll_spec_path,
+                {
+                    "deny_paths": [],
+                    "exec_cwd": str(exec_cwd),
+                    "job_dir": str(job_dir),
+                    "shield_enabled": False,
+                    "net_policy": "allowlist",
+                    "proxy_port": proxy_port,
+                },
+                mode=0o600,
+            )
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         term_received[0] = True
+        if is_container:
+            _kill_container_quiet(isolate_mode, str(spec["job_id"]))
         if win_job is not None:
             win_job.terminate(143)
         ch = active_child[0]
@@ -4485,7 +4889,41 @@ def run_shim(job_dir: Path) -> int:
                     return 143
             time.sleep(0.1)
 
-    def _wrap_shield_cmd(cmd_arg: Any, shell: bool) -> Tuple[Any, bool]:
+    def _wrap_shield_cmd(cmd_arg: Any, cwd_p: Path, shell: bool, pass_secrets: bool) -> Tuple[Any, bool]:
+        if is_container:
+            c_argv, _ = _build_container_argv(
+                runtime=isolate_mode,
+                job_id=str(spec["job_id"]),
+                image=container_image,
+                exec_cwd=cwd_p,
+                artifacts_dir=artifacts_dir,
+                cmd_arg=cmd_arg,
+                shell=shell,
+                req_cpu=req_cpu,
+                req_mem_bytes=req_mem_bytes,
+                net_policy=net_policy,
+                proxy_port=proxy_port,
+                proxy_auth_token=proxy_auth_token,
+                secret_env_keys=list(secret_env.keys()) if pass_secrets else (),
+            )
+            return (c_argv, False)
+        if isolate_mode == "bwrap":
+            b_argv = _build_bwrap_argv(
+                exec_cwd=cwd_p,
+                artifacts_dir=artifacts_dir,
+                cmd_arg=cmd_arg,
+                shell=shell,
+                net_policy=net_policy,
+            )
+            if ll_spec_path is not None:
+                b_argv = [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "_landlock_exec",
+                    str(ll_spec_path),
+                    "--",
+                ] + b_argv
+            return (b_argv, False)
         if sb_profile_path is not None:
             inner = ["/bin/sh", "-c", str(cmd_arg)] if shell else [str(c) for c in cmd_arg]
             return (["/usr/bin/sandbox-exec", "-f", str(sb_profile_path)] + inner, False)
@@ -4505,8 +4943,8 @@ def run_shim(job_dir: Path) -> int:
             return (wrapped, False)
         return (cmd_arg, shell)
 
-    def _exec_step(cmd_arg: Any, cwd_p: Path, step_env: Dict[str, str], shell: bool = False) -> int:
-        run_cmd, run_shell = _wrap_shield_cmd(cmd_arg, shell)
+    def _exec_step(cmd_arg: Any, cwd_p: Path, step_env: Dict[str, str], shell: bool = False, pass_secrets: bool = False) -> int:
+        run_cmd, run_shell = _wrap_shield_cmd(cmd_arg, cwd_p, shell, pass_secrets)
         log_off_before = log_path.stat().st_size if log_path.is_file() else 0
         popen_extra: Dict[str, Any] = {}
         if IS_WINDOWS:
@@ -4591,14 +5029,16 @@ def run_shim(job_dir: Path) -> int:
         if exit_code == 0 and not term_received[0]:
             cmd = spec["command"]
             if isinstance(cmd, str):
-                rc_m = _exec_step(cmd, exec_cwd, main_env, shell=True)
+                rc_m = _exec_step(cmd, exec_cwd, main_env, shell=True, pass_secrets=True)
             else:
-                rc_m = _exec_step([str(c) for c in cmd], exec_cwd, main_env, shell=False)
+                rc_m = _exec_step([str(c) for c in cmd], exec_cwd, main_env, shell=False, pass_secrets=True)
             exit_code = 128 + abs(rc_m) if rc_m < 0 else rc_m
     except Exception as exc:
         exit_code = 1
         error_detail = f"shim exception: {exc}"
     finally:
+        if is_container and term_received[0]:
+            _kill_container_quiet(isolate_mode, str(spec["job_id"]))
         if egress_proxy is not None:
             egress_proxy.stop()
         if sb_profile_path is not None:
@@ -4705,6 +5145,8 @@ def launch_job(
         "net_policy": str(job_row["net_policy"] or "monitor") if "net_policy" in job_row.keys() else "monitor",
         "net_allow_hosts": json.loads(job_row["net_allow_hosts_json"] or "[]") if "net_allow_hosts_json" in job_row.keys() else [],
         "extra_deny_paths": json.loads(job_row["extra_deny_paths_json"] or "[]") if "extra_deny_paths_json" in job_row.keys() else [],
+        "isolate_mode": str(job_row["isolate_mode"] or "host") if "isolate_mode" in job_row.keys() else "host",
+        "container_image": str(job_row["container_image"] or "") if "container_image" in job_row.keys() else "",
         "own_cgroup": (launcher == "systemd"),
         "shim_manages_log": (launcher != "systemd"),
     }
@@ -4824,6 +5266,9 @@ def _classify_posix_pgid(
 
 def stop_running_job(job_row: sqlite3.Row, *, cur_boot: str, escalate_kill: bool = False) -> bool:
     """Stop a running job and return True ONLY when confirmed gone."""
+    iso_m = str(job_row["isolate_mode"] or "host") if "isolate_mode" in job_row.keys() else "host"
+    if iso_m in ("docker", "podman"):
+        _kill_container_quiet(iso_m, str(job_row["job_id"] or ""))
     launcher = job_row["launcher"]
     if launcher == "windows" or IS_WINDOWS:
         pid = job_row["pid"]
@@ -4997,6 +5442,8 @@ def _row_to_job_dict(row: sqlite3.Row, *, public: bool = False) -> Dict[str, Any
         "launcher": row["launcher"],
         "shield_enabled": bool(int(row["shield_enabled"])) if "shield_enabled" in row.keys() else True,
         "net_policy": str(row["net_policy"] or "monitor") if "net_policy" in row.keys() else "monitor",
+        "isolate_mode": str(row["isolate_mode"] or "host") if "isolate_mode" in row.keys() else "host",
+        "container_image": str(row["container_image"] or "") if "container_image" in row.keys() else "",
         "state": row["state"],
         "cancel_requested": bool(row["cancel_requested"]),
         "wait_reason": row["wait_reason"],
@@ -5954,6 +6401,7 @@ def action_doctor(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
     shield_cfg = get_shield_config(conn)
     conn.close()
     shield_info = _detect_shield_enforcement()
+    iso_runtimes = _detect_isolation_runtimes(use_cache=False)
     warnings: List[str] = []
     if sys.platform == "linux":
         if not sd["available"]:
@@ -5988,6 +6436,7 @@ def action_doctor(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
         ),
         "shield": shield_info,
         "shield_config": shield_cfg,
+        "isolation_runtimes": iso_runtimes,
         "systemd": sd,
         "cpu_logical": total_cpu,
         "cpu_physical_groups": len(cpu_groups),
@@ -6160,8 +6609,25 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
 
     shield_cfg = get_shield_config(conn)
     shield_enabled = bool(req["shield_enabled"]) if req.get("shield_enabled") is not None else bool(shield_cfg["enabled"])
+    req_iso = str(req.get("isolate_mode") or "host").strip().lower()
+    eff_iso, iso_err = _resolve_isolate_runtime(req_iso)
+    if iso_err:
+        conn.close()
+        return {"ok": False, "error": iso_err}
+    req_img = str(req.get("container_image") or "").strip()
+    if req_img and not _CONTAINER_IMAGE_RE.fullmatch(req_img):
+        conn.close()
+        return {"ok": False, "error": f"Invalid container image reference: {req_img!r}"}
+    eff_img = req_img if eff_iso in ("docker", "podman") else ""
+
     raw_net_pol = str(req.get("net_policy") or "").strip().lower()
-    net_policy = raw_net_pol if raw_net_pol in VALID_NET_POLICIES else str(shield_cfg["net_policy"])
+    if raw_net_pol in VALID_NET_POLICIES:
+        net_policy = raw_net_pol
+    elif eff_iso in ("docker", "podman", "bwrap"):
+        # Strong isolation defaults to air-gapped (--net off) unless caller explicitly opens or allowlists network!
+        net_policy = "off"
+    else:
+        net_policy = str(shield_cfg["net_policy"])
     req_allow = req.get("net_allow_hosts") or []
     merged_allow: List[str] = []
     for h_item in list(shield_cfg["allow_hosts"]) + (list(req_allow) if isinstance(req_allow, list) else []):
@@ -6190,6 +6656,7 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 artifacts_globs_json, req_cpu, req_mem_bytes, req_gpu_count,
                 req_gpu_mem_bytes, req_gpu_indices_json, timeout_s, launcher,
                 shield_enabled, net_policy, net_allow_hosts_json, extra_deny_paths_json,
+                isolate_mode, container_image,
                 state, created_at
             ) VALUES (
                 ?, ?, ?, ?, ?,
@@ -6200,6 +6667,7 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?, ?,
+                ?, ?,
                 'queued', ?
             )
             """,
@@ -6238,6 +6706,8 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 net_policy,
                 json.dumps(merged_allow),
                 json.dumps(extra_deny_paths),
+                eff_iso,
+                eff_img,
                 now_ts(),
             ),
         )
@@ -6624,6 +7094,7 @@ def build_status_snapshot(
         "events": events,
         "security": {
             "enforcement": _detect_shield_enforcement(),
+            "isolation_runtimes": _detect_isolation_runtimes(use_cache=True),
             "default_shield": bool(shield_cfg["enabled"]),
             "default_net_policy": str(shield_cfg["net_policy"]),
             "allow_hosts": list(shield_cfg["allow_hosts"]),
@@ -6887,6 +7358,8 @@ def action_retry_job(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         "net_policy": str(row["net_policy"] or "monitor") if "net_policy" in row.keys() else "monitor",
         "net_allow_hosts": json.loads(row["net_allow_hosts_json"] or "[]") if "net_allow_hosts_json" in row.keys() else [],
         "extra_deny_paths": json.loads(row["extra_deny_paths_json"] or "[]") if "extra_deny_paths_json" in row.keys() else [],
+        "isolate_mode": str(row["isolate_mode"] or "host") if "isolate_mode" in row.keys() else "host",
+        "container_image": str(row["container_image"] or "") if "container_image" in row.keys() else "",
         "wait_s": 0,
         "allow_no_linger": True,
         "agent_name": str(row["agent_name"] or "human"),

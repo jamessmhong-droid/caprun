@@ -189,13 +189,23 @@ def get_custom_agents(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
 
 
 def get_shield_policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Parse user-only `[shield]` config (enabled, net policy, allow_hosts, extra_deny_paths)."""
+    """Parse user-only `[shield]` config (enabled, net policy, isolate, docker_image, allow_hosts, extra_deny_paths)."""
     raw = cfg.get("shield")
     if not isinstance(raw, dict):
-        return {"enabled": None, "net": None, "allow_hosts": [], "extra_deny_paths": []}
+        return {
+            "enabled": None,
+            "net": None,
+            "isolate": None,
+            "docker_image": "",
+            "allow_hosts": [],
+            "extra_deny_paths": [],
+        }
     enabled = bool(raw["enabled"]) if "enabled" in raw and raw["enabled"] is not None else None
     net_raw = str(raw.get("net") or "").strip().lower()
     net = net_raw if net_raw in ("monitor", "allowlist", "off", "open") else None
+    iso_raw = str(raw.get("isolate") or "").strip().lower()
+    iso = iso_raw if iso_raw in ("host", "auto", "container", "docker", "podman", "bwrap") else None
+    docker_img = str(raw.get("docker_image") or "").strip()
     allow_hosts = (
         [str(x).strip().lower() for x in raw.get("allow_hosts", []) if isinstance(x, str) and x.strip()]
         if isinstance(raw.get("allow_hosts"), list)
@@ -206,7 +216,14 @@ def get_shield_policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(raw.get("extra_deny_paths"), list)
         else []
     )
-    return {"enabled": enabled, "net": net, "allow_hosts": allow_hosts, "extra_deny_paths": extra_deny}
+    return {
+        "enabled": enabled,
+        "net": net,
+        "isolate": iso,
+        "docker_image": docker_img,
+        "allow_hosts": allow_hosts,
+        "extra_deny_paths": extra_deny,
+    }
 
 
 def resolve_shared_links(

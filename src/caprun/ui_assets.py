@@ -1233,6 +1233,11 @@ UI_HTML = r"""<!DOCTYPE html>
       scanPickBtn: "+ Pick Folder",
       scanClean: "✓ Clean — no install hooks, secret theft, or hidden prompt-injection patterns found.",
       builderNetLbl: "Network Shield",
+      builderIsoLbl: "Isolation Sandbox",
+      isoHost: "Host Shield (Default · Seatbelt / Landlock)",
+      isoAuto: "Auto Strongest (--isolate auto)",
+      isoDocker: "Docker Container (--isolate docker · Air-Gap)",
+      isoBwrap: "Linux Bubblewrap (--isolate bwrap · Rootless)",
       recentTitle: "Recent Protected Runs",
       recentSub: "Click any card to view output logs",
       recentEmpty: "No completed protected jobs yet.",
@@ -1408,6 +1413,11 @@ UI_HTML = r"""<!DOCTYPE html>
       scanPickBtn: "+ 폴더 선택",
       scanClean: "✓ 안전 — 자동 실행 훅, 키 탈취 코드, 숨김 유니코드 프롬프트 인젝션이 발견되지 않았습니다.",
       builderNetLbl: "네트워크 방패",
+      builderIsoLbl: "강력 격리 샌드박스",
+      isoHost: "호스트 방패 (기본 · Seatbelt / Landlock)",
+      isoAuto: "자동 최강 격리 (--isolate auto)",
+      isoDocker: "Docker 컨테이너 (--isolate docker · 완전 격리)",
+      isoBwrap: "Linux Bubblewrap (--isolate bwrap · 무권한 격리)",
       recentTitle: "최근 완료 · 차단 기록",
       recentSub: "카드를 클릭하면 출력 로그가 열립니다",
       recentEmpty: "아직 완료된 보호 작업이 없습니다.",
@@ -1715,7 +1725,7 @@ UI_HTML = r"""<!DOCTYPE html>
     favFolders[target] = list.filter(x => x !== fp);
     saveFavFolders();
   }
-  let builderState = { target: "local", preset: "test", net: "monitor", cpu: "4", mem: "8G", cmd: "pytest -q" };
+  let builderState = { target: "local", preset: "test", net: "monitor", isolate: "host", cpu: "4", mem: "8G", cmd: "pytest -q" };
   let notifyEnabled = (() => {
     try { return localStorage.getItem("caprun_notify") === "1"; } catch (_) { return false; }
   })();
@@ -2316,6 +2326,9 @@ UI_HTML = r"""<!DOCTYPE html>
     if (builderState.net && builderState.net !== "monitor") {
       parts.push("--net", builderState.net);
     }
+    if (builderState.isolate && builderState.isolate !== "host") {
+      parts.push("--isolate", builderState.isolate);
+    }
     parts.push("--", (builderState.cmd || "pytest -q").trim() || "pytest -q");
     return parts.join(" ");
   }
@@ -2617,6 +2630,20 @@ UI_HTML = r"""<!DOCTYPE html>
     rNet.appendChild(nSel);
     bCard.appendChild(rNet);
 
+    const rIso = el("div", "form-row");
+    rIso.appendChild(el("span", "field-label", t("builderIsoLbl")));
+    const iSel = document.createElement("select");
+    iSel.className = "select-input";
+    for (const [iv, il] of [["host", t("isoHost")], ["auto", t("isoAuto")], ["docker", t("isoDocker")], ["bwrap", t("isoBwrap")]]) {
+      const opt = document.createElement("option");
+      opt.value = iv; opt.textContent = il;
+      if (iv === builderState.isolate) opt.selected = true;
+      iSel.appendChild(opt);
+    }
+    iSel.addEventListener("change", () => { builderState.isolate = iSel.value; refreshPreview(); });
+    rIso.appendChild(iSel);
+    bCard.appendChild(rIso);
+
     const rCmd = el("div", "form-row");
     rCmd.appendChild(el("span", "field-label", t("builderCmdLbl")));
     const cmdIn = document.createElement("input");
@@ -2902,6 +2929,9 @@ UI_HTML = r"""<!DOCTYPE html>
     head.appendChild(titleWrap);
 
     const right = el("div", "job-head-right");
+    if (job.isolate_mode && job.isolate_mode !== "host") {
+      right.appendChild(el("span", "pill pill-cap", "📦 " + job.isolate_mode));
+    }
     const stLbl = (t("stateLabels") && t("stateLabels")[job.state]) || job.state;
     right.appendChild(el("span", "pill pill-" + job.state, stLbl));
     if (isActive && !READ_ONLY && SESSION_TOKEN) {
@@ -3406,9 +3436,12 @@ UI_HTML = r"""<!DOCTYPE html>
     const tgt = activeShieldTarget(targetMap);
     const activeSec = (targetMap[tgt] && targetMap[tgt].security) || {};
     const enf = activeSec.enforcement || {};
-    const isHard = enf.level === "hard";
+    const isoRt = activeSec.isolation_runtimes || {};
+    const readyIsos = ["docker", "podman", "bwrap"].filter(k => isoRt[k] && isoRt[k].ready);
+    const isoTag = readyIsos.length ? (" · 📦 " + readyIsos.join("/")) : "";
+    const isHard = enf.level === "hard" || readyIsos.length > 0;
     tb.enfPill.className = "pill " + (isHard ? "pill-cap" : "pill-muted");
-    tb.enfPill.textContent = (isHard ? "🔒 " : "⚡ ") + tgt + ": " + (enf.label || "proxy+watchdog");
+    tb.enfPill.textContent = (isHard ? "🔒 " : "⚡ ") + tgt + ": " + (enf.label || "proxy+watchdog") + isoTag;
 
     tb.netOpts.monitor.textContent = t("shieldNetMonitor");
     tb.netOpts.allowlist.textContent = t("shieldNetAllowlist");
