@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 104" width="540" height="104" role="img" aria-label="caprun — AI Agent Control Tower, Seatbelt &amp; Security Shield">
+  <defs>
+    <linearGradient id="caprunIconGradDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="52%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#4338ca"/>
+    </linearGradient>
+    <linearGradient id="caprunShieldInnerDark" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#dbeafe" stop-opacity="0.88"/>
+    </linearGradient>
+    <filter id="caprunGlowDark" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#4f46e5" flood-opacity="0.42"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle emblem -->
+  <g transform="translate(14, 14)" filter="url(#caprunGlowDark)">
+    <rect x="0" y="0" width="76" height="76" rx="19" fill="url(#caprunIconGradDark)"/>
+    <rect x="1" y="1" width="74" height="74" rx="18" fill="none" stroke="#ffffff" stroke-opacity="0.24" stroke-width="1.5"/>
+    <!-- Shield silhouette -->
+    <path d="M38 14 L57 21.5 V37.5 C57 49.5 48.6 58.6 38 62.5 C27.4 58.6 19 49.5 19 37.5 V21.5 Z" fill="#0b1120" fill-opacity="0.34" stroke="url(#caprunShieldInnerDark)" stroke-width="3" stroke-linejoin="round"/>
+    <!-- Cap ceiling bar + terminal chevron -->
+    <line x1="27" y1="29" x2="49" y2="29" stroke="#38bdf8" stroke-width="3.2" stroke-linecap="round"/>
+    <polyline points="28,39 35.5,44.5 28,50" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="39" y1="49.5" x2="48" y2="49.5" stroke="#4ade80" stroke-width="3.2" stroke-linecap="round"/>
+  </g>
+
+  <!-- Wordmark + tagline -->
+  <text x="110" y="60" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.6">caprun</text>
+  <rect x="284" y="29" width="60" height="22" rx="11" fill="#6366f1" fill-opacity="0.22" stroke="#818cf8" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="314" y="44" fill="#c7d2fe" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700">v0.1</text>
+  <text x="112" y="83" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" letter-spacing="1.15">AI AGENT TASK MANAGER · SEATBELT · SECURITY SHIELD</text>
+</svg>

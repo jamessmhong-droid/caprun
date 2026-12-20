@@ -1,73 +1,89 @@
-# caprun
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/caprun-lockup-dark.svg">
+    <img src="assets/caprun-lockup-light.svg" alt="caprun — AI Agent Control Tower &amp; Seatbelt" width="460">
+  </picture>
+</p>
 
-> 🌐 **English** · [한국어 README](README.ko.md)
+<p align="center">
+  <img src="https://img.shields.io/badge/python-3.11%2B-3b82f6?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/dependencies-zero%20(stdlib)-10b981?style=flat-square" alt="Zero Dependencies">
+  <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-6366f1?style=flat-square" alt="macOS Windows Linux">
+  <img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License">
+</p>
 
-**Activity Monitor + Automatic Seatbelt for AI Coding Agents.**
+<p align="center">
+  <b>English</b> &nbsp;&middot;&nbsp; <a href="README.ko.md">한국어 README</a>
+</p>
 
-Running 3–6 coding agents at once (Claude Code, Codex, Gemini CLI, Cursor, Windsurf, Antigravity, OpenClaw, Pi, Grok, Hermes, Aider)?
+<p align="center">
+  <b>Activity Monitor, OOM Seatbelt, and Security Shield for AI Coding Agents.</b><br>
+  Auto-detects every coding agent &amp; local LLM across your Mac, Windows PC, and remote Linux GPUs — stops runaway memory spikes before they freeze your machine, and blocks credential theft &amp; API key leaks with zero external dependencies.
+</p>
 
-- **The pain**: You have to click through 6 terminals to know which agent is busy, idle, or stuck — and the moment two agents run `pytest`, a build, or a backtest at the same time, they fight over CPU/RAM/GPU (or collide with your local LLMs), freeze your laptop, or OOM-kill another agent's 3-hour run.
-- **What `caprun` gives you in 5 seconds**:
-  1. **Type `caprun`** (zero setup) → opens a live local browser control board (`127.0.0.1`) that **automatically detects every AI coding agent AND local LLM server** (`Ollama`, `LM Studio`, `llama.cpp`, `vLLM`, `SGLang`, `oMLX`/`MLX-LM`, `Basalt`, `ComfyUI`) across your Mac, Windows PC, and remote Linux boxes — with project folder, **session uptime**, filter/sort (`All` / `Working` / `Idle`, `RAM ↓` / `Oldest ↓`), **1-click native Terminal/iTerm2 tab jump (`↗ Focus`)**, **`📁 Folder` opener**, **`+ New Agent` native launcher**, RAM/CPU/GPU bars, **desktop alerts** (`🔔 Alerts`), **in-browser 1-click setup & live SSH machine manager** (`⚙️ Setup`), **command builder**, **machine doctor / log cleanup**, and **direct controls** (`Pause/Resume` agent, `Stop Child Task`, `Queue Pause`, `Budget`, and `Retry with More RAM`).
-  2. **Click "Try 5s OOM Demo" or "🛡️ Try Shield Demo"** (or `caprun demo` / `caprun shield demo`) → watch `caprun` stop a runaway job at its RAM cap while siblings stay untouched, AND watch it block simulated `~/.ssh` reads, API key leaks, and unauthorized network bypasses with exact process/PID attribution.
-  3. **Click `⚙️ Setup` in the browser** (or run `caprun setup`) → 1-click Claude Code seatbelt + exfil-blocking hook toggle, 1-click hot-add for `~/.ssh/config` remote Linux/Windows workstations (zero restart), 3-machine `+ New Agent` launcher, pre-flight GitHub repo scanner (`caprun scan`), and a visual command builder. After that, you never have to memorize CLI flags.
-
-Zero external dependencies. Pure Python standard library. Works natively on **macOS, Windows 10/11, and Linux**.
-
----
-
-## Try It in 30 Seconds
-
-```bash
-git clone https://github.com/jamessmhong-droid/caprun.git
-cd caprun
-uv tool install --python 3.12 .
-# or: pip install -e .
-```
-
-### 1. Open the Live AI Agent Task Manager (zero config)
-```bash
-caprun
-```
-Immediately shows every live coding agent on your machine (and any saved remote Linux boxes), stacked CPU/RAM/GPU health bars (including other apps & resident local LLMs), protected jobs, and a **▶ Try 5s OOM Demo** button. Supports **English & 한국어** (auto-detected, 1-click toggle).
-
-### 2. Watch OOM containment in your terminal (5 seconds)
-```bash
-caprun demo
-```
-Runs two real jobs concurrently (`codex` with a 64M cap trying to allocate 150M vs. `claude` with a 128M cap doing healthy work) and shows the runaway job stopped cleanly while the sibling finishes `exit=0`.
-
-### 3. Wire automatic protection once
-```bash
-caprun setup
-```
-- Auto-detects installed agents (Claude Code, Codex, Gemini CLI, Cursor) and `~/.ssh/config` hosts.
-- Safely installs the Claude Code `PreToolUse` seatbelt hook (backs up `~/.claude/settings.json` first; uninstall cleanly anytime with `caprun setup --remove`).
-- Optionally saves remote Linux SSH machines to `~/.config/caprun/config.toml` so plain `caprun` monitors all of your machines at once.
+<p align="center">
+  <img src="docs/img/dashboard.png" alt="caprun live AI agent control tower dashboard showing protected Docker/bwrap jobs, auto-detected agents, and multi-machine CPU/RAM/GPU bars" width="860">
+</p>
 
 ---
 
-## How Enforcement Works (Honest Guarantees)
+## Quick Start (10 Seconds)
 
-| Platform | Mechanism | Enforcement | CPU Pinning | Memory Cap |
-|---|---|---|---|---|
-| **Linux** (user systemd + cgroup v2) | Rootless `systemd-run --user` | **Hard (kernel cgroup v2)** | `sched_setaffinity` + worker env | Hard `MemoryMax` + `MemorySwapMax=0` (survives SSH drop with `linger`) |
-| **Windows 10/11** (native, no admin) | Win32 Job Objects (`ctypes`) | **Hard (Win32 Job Object)** | `JOB_OBJECT_LIMIT_AFFINITY` + env | Hard `JOB_OBJECT_LIMIT_JOB_MEMORY` + kill-on-close process-tree cleanup |
-| **macOS** / non-systemd Linux | Process-group queue + watchdog | **Soft (queue + RSS watchdog)** | Worker count env vars | Soft RSS watchdog (3-tick; macOS has no kernel cgroups) |
-| **NVIDIA GPU** (Linux / Windows) | `nvidia-smi` live free VRAM gate | **Live gate + per-GPU watchdog** | — | Respects resident local LLMs (`external` VRAM); stops only offending job |
+Run straight from GitHub with [`uvx`](https://docs.astral.sh/uv/) (zero setup, zero third-party packages):
+
+```bash
+uvx --from git+https://github.com/jamessmhong-droid/caprun caprun
+```
+
+Or install permanently (`caprun` + optional 1-click desktop/Dock app):
+
+```bash
+uv tool install --python 3.12 git+https://github.com/jamessmhong-droid/caprun
+# or from a local clone:
+# git clone https://github.com/jamessmhong-droid/caprun.git && cd caprun && pip install -e .
+
+caprun                # Open live local control tower (http://127.0.0.1:7421, EN / 한국어)
+caprun demo           # Watch a 5-second runaway OOM blocked while sibling agent finishes
+caprun shield demo    # Watch simulated ~/.ssh read & API key exfil blocked with PID trace
+caprun setup          # 1-step wizard: wire Claude Code hook & save remote SSH machines
+caprun install-app    # Install native macOS app (--dock), Windows Start Menu, or Linux .desktop
+```
 
 ---
 
-## Security Shield & Container Isolation (Honest Threat Model)
+## Why `caprun`?
 
-Running untrusted GitHub repos, `npm`/`pip` packages, or prompt-injection-exposed agents carries supply-chain risk. `caprun` adds **4 practical defense layers** plus optional **hard container / namespace isolation** — with full forensic attribution (agent, process name, PID, redacted command, target path/host) in the live **🛡️ Security Shield** board:
+Running 3–6 coding agents at once (**Claude Code, Codex, Gemini CLI, Cursor, Windsurf, Antigravity, OpenCode, OpenClaw, Pi, Grok, Hermes, Aider**) breaks down in three predictable ways:
+
+1. **Tab blindness** — Clicking through 6 terminal windows to see which agent is working, idle for 2 hours, or stuck on a child process.
+2. **Resource collisions & OOM freezes** — Two agents run `pytest`, a build, or a backtest simultaneously and fight over CPU/RAM/GPU (or collide with local **Ollama / vLLM / llama.cpp / SGLang / LM Studio / MLX / Basalt / ComfyUI** servers), freezing your laptop or killing another agent's 3-hour job.
+3. **Supply-chain & prompt-injection leaks** — An untrusted GitHub repo, `setup.py` / `postinstall` script, or prompt-injected tool tries to read `~/.ssh` / `~/.aws` / `.env` or exfiltrate your API keys.
+
+`caprun` fixes all three from a single loopback web board (`127.0.0.1`) and CLI:
+
+| Area | What you get out of the box |
+|---|---|
+| **Live Control Tower** | Zero-config detection of coding agents & local LLM servers across **macOS, Windows 10/11, and SSH Linux boxes** — project folder, session uptime, filter/sort, 1-click native Terminal/iTerm2 tab jump (`↗ Focus`), `📁 Folder` opener, `+ New Agent` launcher, desktop alerts, and direct controls (`Pause/Resume`, `Stop Child`, `Queue Pause`, `Budget`, `Retry +RAM`). |
+| **OOM & GPU Seatbelt** | Real per-job CPU/RAM/GPU caps (**Linux rootless cgroup v2**, **Windows Win32 Job Objects**, **macOS POSIX watchdog**, **NVIDIA VRAM gate**). When one job spikes memory, only that job stops — sibling agents and resident local LLMs stay untouched. |
+| **Security Shield & Isolation** | 4-layer defense (**macOS Seatbelt / Linux Landlock credential vault**, **Egress Proxy + Secret DLP**, **Live Watchdog + Claude `PreToolUse` hook**, **pre-flight `caprun scan`**) plus 1-flag **`--isolate docker\|podman\|bwrap`** air-gapped sandboxes. |
+| **Zero-Install Linux Offload** | Offload heavy tests/backtests over SSH with zero remote install — uploads a single stdlib worker (`Python >= 3.9`) and syncs your repo via shadow `GIT_DIR` into warm slots so `.venv`, `target/`, and `.pytest_cache/` stay hot. |
+
+---
+
+## Security Shield & OOM Containment
+
+Every blocked credential read, webhook sink, API key leak, and runaway OOM kill is traced with exact attribution (**agent, process name, PID, redacted command, target path/host**) inside the live board:
+
+<p align="center">
+  <img src="docs/img/security-shield.png" alt="caprun Security Shield forensic block feed, Local LLM servers, and OOM containment cards" width="860">
+</p>
 
 | Layer | Default | What It Blocks / Traces |
 |---|---|---|
-| **1. Kernel Credential Vault** | **ON** (`--no-shield` to opt out) | Blocks reading & writing `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `caprun` state/tokens, container sockets, macOS Keychain DB + `/usr/bin/security`, and browser Cookies/Login Data via **macOS Seatbelt** or **Linux Landlock LSM** (pure `ctypes`, fail-closed, no root), plus strips host API key env vars by default (including ignoring untrusted repo `env.passthrough`). *(Note: blocking `~/.docker`/`~/.kube`/`~/.npmrc` disables those CLIs inside shielded jobs; pass `--no-shield` when intentionally running them.)* |
-| **2. Egress Proxy + Secret DLP** | `monitor` (options: `--net allowlist` / `--net off`) | Default `monitor` blocks known exfil/webhook/tunnel sinks (`webhook.site`, `pastebin`, `ngrok`, plain-HTTP Discord webhooks, Telegram bots), host loopback/IMDS SSRF (`127.0.0.1`, `169.254.169.254`), and provider-mismatched API keys or private keys in outbound plain HTTP (including chunked bodies) while allowing normal Cloud AI APIs. `--net allowlist` restricts proxy traffic to allowed domains (default allowlist includes common registries/AI APIs; see boundaries below) + kernel raw-TCP lockdown on macOS Seatbelt and Linux Landlock v4+ (including `bwrap`). `--net off` disables outbound IP networking (or `--network none` / `--unshare-net` under `--isolate`). |
+| **1. Kernel Credential Vault** | **ON** (`--no-shield` to opt out) | Blocks reading & writing `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `caprun` state/tokens, container sockets, macOS Keychain DB + `/usr/bin/security`, and browser Cookies/Login Data via **macOS Seatbelt** or **Linux Landlock LSM** (pure `ctypes`, fail-closed, no root), plus strips host API key env vars by default (including ignoring untrusted repo `env.passthrough`). *(Blocking `~/.docker`/`~/.kube`/`~/.npmrc` disables those CLIs inside shielded jobs; pass `--no-shield` when intentionally running them.)* |
+| **2. Egress Proxy + Secret DLP** | `monitor` (options: `--net allowlist` / `--net off`) | Default `monitor` blocks known exfil/webhook/tunnel sinks (`webhook.site`, `pastebin`, `ngrok`, plain-HTTP Discord webhooks, Telegram bots), host loopback/IMDS SSRF (`127.0.0.1`, `169.254.169.254`), and provider-mismatched API keys or private keys in outbound plain HTTP (including chunked bodies) while allowing normal Cloud AI APIs. `--net allowlist` restricts proxy traffic to allowed domains + kernel raw-TCP lockdown on macOS Seatbelt and Linux Landlock v4+ (including `bwrap`). `--net off` disables outbound IP networking (or `--network none` / `--unshare-net` under `--isolate`). |
 | **3. Live Watchdog & PreToolUse Hook** | **ON** | Watches child processes of live AI agents across macOS (`lsof`), Linux (`/proc/net/tcp`), and Windows (`GetExtendedTcpTable`) without spamming alerts for normal Cloud LLM APIs. The Claude Code `PreToolUse` Bash hook blocks secret-theft & `curl \| bash` commands **before execution** (including inside heredocs) and logs redacted attempts to the dashboard. |
-| **4. Pre-Flight Repo Scanner & Strong Isolation** | On-demand (`caprun scan`, `--isolate`) | `caprun scan <dir>` catches `package.json` install hooks, `.vscode/tasks.json` `folderOpen`, `.git/hooks` & `.git/config` exec keys, `.claude/settings.json` hooks, `.mcp.json`, `setup.py` exec, and invisible Unicode / HTML prompt injections before you run anything. For untrusted repos, add **`--isolate docker`** (or `podman` / Linux rootless **`bwrap`** / `auto`) to run inside an ephemeral read-only, `--cap-drop ALL`, `--pull never`, `--network none` sandbox with zero host `$HOME` mounted and warm-slot `.git` stored outside the workspace. |
+| **4. Pre-Flight Scanner & Strong Isolation** | On-demand (`caprun scan`, `--isolate`) | `caprun scan <dir>` catches `package.json` install hooks, `.vscode/tasks.json` `folderOpen`, `.git/hooks` & `.git/config` exec keys, `.claude/settings.json` hooks, `.mcp.json`, `setup.py` exec, and invisible Unicode / HTML prompt injections before you run anything. For untrusted repos, add **`--isolate docker`** (or `podman` / Linux rootless **`bwrap`** / `auto`) to run inside an ephemeral read-only, `--cap-drop ALL`, `--pull never`, `--network none` sandbox with zero host `$HOME` mounted and warm-slot `.git` stored outside the workspace. |
 
 ```bash
 # Scan an untrusted cloned GitHub repo BEFORE running it
@@ -86,6 +102,7 @@ caprun shield policy --net allowlist
 ```
 
 ### What `caprun` Does NOT Stop (Honest Boundaries)
+
 `caprun` is **not an antivirus, EDR, or full host firewall**:
 - **Host-mode Shield vs. `--isolate` containment**: Host-mode macOS Seatbelt and Linux Landlock act as a practical guard against accidental/opportunistic credential reads and raw TCP bypasses, but host-mode processes can still reach non-TCP host IPC (e.g. macOS Mach/XPC, Linux D-Bus, UDP/DNS if `unshare --net` is unavailable). **For truly untrusted repos or binaries, use `--isolate docker` (default `--net off` = `--network none` air-gap), `--isolate bwrap`, or a dedicated VM (Firecracker / Lima / OrbStack).**
 - **Docker `--net allowlist|monitor` uses the default bridge**: When you explicitly override `--isolate docker`'s air-gap default with `--net allowlist` or `--net monitor`, proxy-aware clients are filtered by `caprun`'s authenticated DLP proxy, but raw sockets inside the Docker bridge are not blocked by host iptables. Use default `--net off` (`--network none`) for true Docker network air-gap, or `--isolate bwrap --net allowlist` on Linux (Landlock v4+).
@@ -96,11 +113,22 @@ caprun shield policy --net allowlist
 
 ---
 
+## How OS Resource Enforcement Works
+
+| Platform | Mechanism | Enforcement | CPU Pinning | Memory Cap |
+|---|---|---|---|---|
+| **Linux** (user systemd + cgroup v2) | Rootless `systemd-run --user` | **Hard (kernel cgroup v2)** | `sched_setaffinity` + worker env | Hard `MemoryMax` + `MemorySwapMax=0` (survives SSH drop with `linger`) |
+| **Windows 10/11** (native, no admin) | Win32 Job Objects (`ctypes`) | **Hard (Win32 Job Object)** | `JOB_OBJECT_LIMIT_AFFINITY` + env | Hard `JOB_OBJECT_LIMIT_JOB_MEMORY` + kill-on-close process-tree cleanup |
+| **macOS** / non-systemd Linux | Process-group queue + watchdog | **Soft (queue + RSS watchdog)** | Worker count env vars | Soft RSS watchdog (3-tick; macOS has no kernel cgroups) |
+| **NVIDIA GPU** (Linux / Windows) | `nvidia-smi` live free VRAM gate | **Live gate + per-GPU watchdog** | — | Respects resident local LLMs (`external` VRAM); stops only offending job |
+
+---
+
 ## Everyday Commands
 
 | Command | What it does |
 |---|---|
-| `caprun` | Open the live AI Agent Task Manager board in your browser (`127.0.0.1:7421`) |
+| `caprun` | Open the live AI Agent Control Tower in your browser (`127.0.0.1:7421`) |
 | `caprun demo [-t target]` | Run the 5-second side-by-side OOM containment demo |
 | `caprun shield [status\|demo\|policy]` | Inspect forensic security audit log, run 5s Shield Demo, or switch `monitor`/`allowlist`/`off` |
 | `caprun scan [path]` | Pre-flight scan of a folder/repo for install hooks, secret theft, & hidden prompt injections |
@@ -115,6 +143,7 @@ caprun shield policy --net allowlist
 ## Advanced: Remote Linux Offload, Warm Slots & MCP
 
 ### Offload Heavy Tests/Backtests to a Linux Box (Zero Remote Install)
+
 No daemon or package installation is needed on the remote Linux server — `caprun` atomically uploads its single-file stdlib worker (`>=3.9`) over SSH on first use and syncs your repo non-destructively (via a shadow `GIT_DIR`, never mutating `.git`) into reusable warm slots so `.venv`, `target/`, and `.pytest_cache/` stay hot.
 
 ```bash
@@ -130,6 +159,7 @@ caprun pull <job_id> -o ./pulled-reports
 *(Enable linger once on the remote Linux box so detached jobs survive SSH disconnects: `loginctl enable-linger $(whoami)`.)*
 
 ### MCP Server (`run_job`, `wait_job`, `get_logs`, `get_status`, `cancel_job`)
+
 ```bash
 # Claude Code
 claude mcp add caprun -- caprun mcp
@@ -141,6 +171,7 @@ claude mcp add caprun -- caprun mcp
 - Matches both `Content-Length` and newline-delimited JSON-RPC stdio framing.
 
 ### Per-Repo Config (`caprun.toml`)
+
 Run `caprun init` to customize presets, environment setup, or shared read-only datasets:
 
 ```toml
@@ -177,12 +208,14 @@ mode = "ro"                     # "ro" or "exclusive"
 ```
 
 ### UI Security Model
-- Binds strictly to `127.0.0.1` with strict `Host`, `Origin`, and `Sec-Fetch-Site` validation, per-request CSP nonces (`default-src 'self'`, `frame-ancestors 'none'`), and **mandatory 256-bit `HttpOnly; SameSite=Strict` session cookie / `X-Caprun-Token` authentication on all routes** (blocking other local users on shared hosts; the Dock icon and `caprun ui` exchange `?token=...` once automatically).
-- Untrusted repository `caprun.toml` files cannot inject `[targets]`, `[agents]`, `[shield]` overrides, or forward `env.passthrough` secrets to remote SSH hosts unless `CAPRUN_TRUST_REPO=1`.
+
+- Binds strictly to `127.0.0.1` with strict `Host`, `Origin`, and `Sec-Fetch-Site` validation, per-request CSP nonces (`default-src 'self'`, `frame-ancestors 'none'`, `form-action 'none'`), `Referrer-Policy: no-referrer`, and **mandatory 256-bit port-scoped `HttpOnly; SameSite=Strict` session cookie / `X-Caprun-Token` authentication on all routes** (blocking other local users on shared hosts; the Dock icon and `caprun ui` exchange `?token=...` once automatically).
+- Untrusted repository `caprun.toml` files cannot inject `[targets]`, `[agents]`, `[shield]` overrides, or forward `env.passthrough` secrets (locally or over SSH) unless `CAPRUN_TRUST_REPO=1`.
 - Interactive controls are strictly allowlisted (Stop/Retry managed job, Queue Pause, Budget ceiling, Pause/Resume/Stop-Child/End verified same-user coding agents, Shield policy/demo/repo scan, Claude hook toggle, validated SSH target add/remove, finished-log cleanup, and fixed demos — never arbitrary commands or OS/LLM processes).
 - Pass `caprun ui --read-only` to disable all mutations, directory browsing, and `POST` endpoints (`405`).
 
 ### Exit Codes
+
 | Code | Meaning |
 |---|---|
 | `0` | Job succeeded, or explicit `--detach` accepted |

@@ -22,44 +22,49 @@ UI_HTML = r"""<!DOCTYPE html>
 <title>caprun — AI Agent Task Manager &amp; Seatbelt</title>
 <style nonce="__CSP_NONCE__">
   :root {
-    --bg: #090d16;
-    --panel: #111827;
-    --panel-2: #172033;
-    --panel-3: #1c2840;
-    --border: #24324a;
-    --border-hi: #364b70;
-    --text: #eef4fc;
-    --muted: #8ea0bc;
+    --bg: #070b12;
+    --panel: #0e1421;
+    --panel-2: #141c2d;
+    --panel-3: #1b253b;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-hi: rgba(148, 163, 184, 0.28);
+    --text: #f1f5f9;
+    --muted: #8b9db8;
     --ok: #22c55e;
-    --ok-soft: rgba(34, 197, 94, 0.14);
+    --ok-soft: rgba(34, 197, 94, 0.13);
     --warn: #f59e0b;
-    --warn-soft: rgba(245, 158, 11, 0.14);
+    --warn-soft: rgba(245, 158, 11, 0.13);
     --err: #ef4444;
     --err-soft: rgba(239, 68, 68, 0.14);
-    --accent: #3b82f6;
-    --accent-soft: rgba(59, 130, 246, 0.16);
+    --accent: #6366f1;
+    --accent-soft: rgba(99, 102, 241, 0.16);
     --ext: #475569;
-    --free: #1a2438;
+    --free: #172133;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Segoe UI", Roboto, sans-serif;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Segoe UI", Roboto, sans-serif;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    background: radial-gradient(1200px 600px at 15% -10%, rgba(59,130,246,0.10), transparent 60%), var(--bg);
+    background:
+      radial-gradient(900px 460px at 10% -8%, rgba(99, 102, 241, 0.12), transparent 58%),
+      radial-gradient(760px 420px at 90% -10%, rgba(56, 189, 248, 0.08), transparent 55%),
+      var(--bg);
     color: var(--text);
     font-family: var(--sans);
-    font-size: 14px;
+    font-size: 13.5px;
     line-height: 1.5;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
   }
   body.disconnected main { opacity: 0.68; }
   header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 12px 22px;
-    background: rgba(17, 24, 39, 0.92);
-    backdrop-filter: blur(10px);
+    padding: 11px 24px;
+    background: rgba(10, 15, 25, 0.84);
+    backdrop-filter: blur(14px);
     border-bottom: 1px solid var(--border);
     position: sticky;
     top: 0;
@@ -70,42 +75,42 @@ UI_HTML = r"""<!DOCTYPE html>
   .brand-wrap {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 11px;
   }
   .brand {
     font-weight: 800;
     font-size: 17px;
-    letter-spacing: -0.03em;
+    letter-spacing: -0.035em;
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 9px;
   }
   .brand-dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 3px;
-    background: linear-gradient(135deg, #38bdf8, #3b82f6);
-    display: inline-block;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, #38bdf8 0%, #6366f1 100%);
+    box-shadow: 0 2px 10px rgba(99, 102, 241, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    color: #fff;
   }
   .brand-sub {
     font-size: 12px;
     color: var(--muted);
     border-left: 1px solid var(--border);
-    padding-left: 10px;
+    padding-left: 11px;
+    font-weight: 500;
   }
   .headline {
-    font-size: 13.5px;
-    font-weight: 600;
-    color: var(--text);
-    background: var(--panel-2);
-    border: 1px solid var(--border);
-    padding: 5px 12px;
-    border-radius: 999px;
+    display: none;
   }
   .header-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     flex-wrap: wrap;
   }
   .btn {
@@ -113,23 +118,23 @@ UI_HTML = r"""<!DOCTYPE html>
     background: var(--panel-2);
     color: var(--text);
     border-radius: 8px;
-    padding: 6px 12px;
-    font-size: 12.5px;
+    padding: 6px 11px;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
     font-family: var(--sans);
     transition: background 0.15s, border-color 0.15s, transform 0.08s;
   }
-  .btn:hover { background: var(--panel-3); border-color: #4f6b99; }
+  .btn:hover { background: var(--panel-3); border-color: rgba(148, 163, 184, 0.42); }
   .btn:active { transform: translateY(1px); }
   .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn-primary {
-    background: linear-gradient(135deg, #2563eb, #1d4ed8);
-    border-color: #3b82f6;
+    background: linear-gradient(135deg, #4f46e5, #2563eb);
+    border-color: rgba(129, 140, 248, 0.55);
     color: #fff;
-    box-shadow: 0 2px 10px rgba(37, 99, 235, 0.28);
+    box-shadow: 0 2px 12px rgba(79, 70, 229, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.18);
   }
-  .btn-primary:hover { background: linear-gradient(135deg, #3b82f6, #2563eb); border-color: #60a5fa; }
+  .btn-primary:hover { background: linear-gradient(135deg, #6366f1, #3b82f6); border-color: #818cf8; }
   .btn-danger {
     background: rgba(239, 68, 68, 0.14);
     border-color: rgba(239, 68, 68, 0.45);
@@ -227,6 +232,49 @@ UI_HTML = r"""<!DOCTYPE html>
     color: #93c5fd;
   }
 
+  /* Top 4-card KPI summary strip */
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 900px) { .kpi-strip { grid-template-columns: repeat(2, 1fr); } }
+  .kpi-card {
+    background: linear-gradient(180deg, rgba(20, 28, 45, 0.92), rgba(14, 20, 33, 0.96));
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 15px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 4px 16px rgba(0, 0, 0, 0.18);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .kpi-val {
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    line-height: 1.25;
+  }
+  .kpi-val.ok { color: #4ade80; }
+  .kpi-val.err { color: #f87171; }
+  .kpi-val.accent { color: #93c5fd; }
+  .kpi-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   /* Machine filter pills */
   .filter-bar {
     display: flex;
@@ -261,6 +309,7 @@ UI_HTML = r"""<!DOCTYPE html>
     border: 1px solid var(--border);
     border-radius: 13px;
     padding: 16px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 6px 24px rgba(0, 0, 0, 0.22);
   }
   .section-head {
     display: flex;
@@ -288,7 +337,7 @@ UI_HTML = r"""<!DOCTYPE html>
   /* Detected live AI agents grid */
   .agent-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(275px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
     gap: 10px;
   }
   .agent-tile {
@@ -306,14 +355,19 @@ UI_HTML = r"""<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
+    flex-wrap: nowrap;
   }
   .agent-name-row {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     font-weight: 700;
     font-size: 13.5px;
+    white-space: nowrap;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .agent-folder {
     font-size: 12px;
@@ -393,11 +447,15 @@ UI_HTML = r"""<!DOCTYPE html>
     align-items: flex-start;
     justify-content: space-between;
     gap: 10px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+  }
+  .job-title-wrap {
+    min-width: 0;
+    flex: 1;
   }
   .job-title {
     font-weight: 700;
-    font-size: 14px;
+    font-size: 13.5px;
     color: var(--text);
   }
   .job-cmd-raw {
@@ -405,6 +463,19 @@ UI_HTML = r"""<!DOCTYPE html>
     font-size: 11.5px;
     color: var(--muted);
     margin-top: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+  }
+  .drawer-cmd {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: #93c5fd;
+    background: #080d18;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 8px;
     word-break: break-all;
   }
   .job-head-right {
@@ -448,7 +519,7 @@ UI_HTML = r"""<!DOCTYPE html>
   .pill-warn, .pill-queued, .pill-stopping { background: var(--warn-soft); color: #fbbf24; }
   .pill-err, .pill-failed, .pill-oom_killed, .pill-vram_killed, .pill-timed_out { background: var(--err-soft); color: #f87171; }
   .pill-muted, .pill-succeeded, .pill-canceled { background: rgba(148,163,184,0.14); color: #cbd5e1; }
-  .pill-nocap { background: rgba(245, 158, 11, 0.12); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.25); }
+  .pill-nocap { background: rgba(148, 163, 184, 0.10); color: #7d90ad; border: 1px solid rgba(148, 163, 184, 0.18); font-weight: 600; }
   .pill-cap { background: rgba(34, 197, 94, 0.14); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.28); }
 
   .wait-box {
@@ -960,13 +1031,13 @@ UI_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <div class="brand-wrap">
-    <div class="brand"><span class="brand-dot"></span><span>caprun</span></div>
-    <span id="brandSub" class="brand-sub">AI Agent Task Manager &amp; Seatbelt</span>
+    <div class="brand"><span class="brand-dot">🛡</span><span>caprun</span></div>
+    <span id="brandSub" class="brand-sub">AI Agent Control Tower &amp; Security Shield</span>
   </div>
   <div id="headline" class="headline">Connecting...</div>
   <div class="header-actions">
-    <button id="demoBtn" class="btn btn-primary hidden" type="button">Try 5s OOM Demo</button>
-    <button id="launchBtn" class="btn btn-ok hidden" type="button">+ New Agent</button>
+    <button id="launchBtn" class="btn btn-primary hidden" type="button">+ New Agent</button>
+    <button id="demoBtn" class="btn btn-ghost hidden" type="button">▶ 5s OOM Demo</button>
     <button id="notifyBtn" class="btn btn-ghost" type="button">🔔 Alerts</button>
     <button id="setupBtn" class="btn btn-ghost" type="button">⚙️ Setup</button>
     <button id="langBtn" class="btn btn-ghost" type="button">한국어</button>
@@ -981,6 +1052,7 @@ UI_HTML = r"""<!DOCTYPE html>
 <div id="errorBanner" class="toast toast-err hidden"></div>
 
 <div class="shell">
+  <section id="kpiStrip" class="kpi-strip"></section>
   <section id="valueStrip" class="value-strip hidden">
     <div class="value-tile">
       <div id="vt1Head" class="value-tile-head"></div>
@@ -2904,6 +2976,26 @@ UI_HTML = r"""<!DOCTYPE html>
     return grp;
   }
 
+  function compactJobCmd(job) {
+    const raw = String(job.command_display || "").trim();
+    if (raw.includes("[shield-demo]")) {
+      return lang === "ko"
+        ? "4계층 방어 시뮬레이션 (~/.ssh · webhook.site · API키 DLP · raw TCP)"
+        : "4-layer defense probe (~/.ssh · exfil sink · secret DLP · raw TCP)";
+    }
+    if (raw.includes("[demo] Runaway agent")) {
+      return lang === "ko"
+        ? "메모리 폭주 시뮬레이션 (64M 상한 → 150M 할당 시도)"
+        : "runaway memory spike probe (64M cap -> 150M allocation)";
+    }
+    if (raw.includes("[demo] Healthy sibling")) {
+      return lang === "ko"
+        ? "정상 이웃 에이전트 생존 검증 (128M 상한 · 4.8s 실행)"
+        : "healthy sibling workload (128M cap · 4.8s run)";
+    }
+    return raw.length > 110 ? (raw.slice(0, 108) + "…") : raw;
+  }
+
   function renderJobCard(job, targetAlias, nowTs) {
     const key = targetAlias + ":" + job.job_id;
     const isSel = selectedKey === key;
@@ -2923,11 +3015,13 @@ UI_HTML = r"""<!DOCTYPE html>
     });
 
     const head = el("div", "job-head");
-    const titleWrap = el("div");
+    const titleWrap = el("div", "job-title-wrap");
     titleWrap.appendChild(el("div", "job-title", humanTaskLabel(job)));
     const ctxBits = [job.agent_id || job.agent_name, targetAlias];
     if (job.project_name) ctxBits.push("📁 " + job.project_name + (job.git_branch ? " (" + job.git_branch + ")" : ""));
-    titleWrap.appendChild(el("div", "job-cmd-raw", ctxBits.join(" · ") + " — " + job.command_display));
+    const cmdLine = el("div", "job-cmd-raw", ctxBits.join(" · ") + " — " + compactJobCmd(job));
+    cmdLine.title = String(job.command_display || "");
+    titleWrap.appendChild(cmdLine);
     head.appendChild(titleWrap);
 
     const right = el("div", "job-head-right");
@@ -2997,6 +3091,9 @@ UI_HTML = r"""<!DOCTYPE html>
     if (isSel) {
       const dr = el("div", "job-drawer");
       dr.appendChild(el("div", "drawer-meta", "job=" + job.job_id + " · launcher=" + (job.launcher || "-") + (job.slot_id != null ? " · slot=" + job.slot_id : "")));
+      if (job.command_display) {
+        dr.appendChild(el("div", "drawer-cmd", "$ " + job.command_display));
+      }
       if (cachedLogs.key === key && cachedLogs.error) {
         dr.appendChild(el("div", "err-box", cachedLogs.error));
       } else {
@@ -3120,7 +3217,7 @@ UI_HTML = r"""<!DOCTYPE html>
           if (isStaleIdle) {
             pills.appendChild(el("span", "pill pill-warn", t("longIdleTag")));
           }
-          pills.appendChild(el("span", "pill pill-nocap", "⚠️ " + t("noCap")));
+          pills.appendChild(el("span", "pill pill-nocap", t("noCap")));
           top.appendChild(pills);
           tile.appendChild(top);
 
@@ -3928,6 +4025,88 @@ UI_HTML = r"""<!DOCTYPE html>
     } catch (_) { return false; }
   }
 
+  function renderKpiStrip(targetMap, detectedEntries, activeJobs, recentJobs) {
+    const box = document.getElementById("kpiStrip");
+    if (!box) return;
+    let workingCnt = 0;
+    for (const item of detectedEntries) {
+      if (item.agent && item.agent.activity === "working") workingCnt++;
+    }
+    let blockedTotal = 0;
+    let alertTotal = 0;
+    let freeRam = 0;
+    let totalRam = 0;
+    let freeVram = 0;
+    let totalVram = 0;
+    let gpuCnt = 0;
+    let machineCnt = 0;
+    let readyIsos = new Set();
+    for (const [alias, snap] of Object.entries(targetMap || {})) {
+      if (selectedTargetFilter !== "ALL" && selectedTargetFilter !== alias) continue;
+      if (!snap || !snap.ok) continue;
+      machineCnt++;
+      const h = snap.host || {};
+      freeRam += Number(h.ram_available_bytes != null ? h.ram_available_bytes : (h.ram_avail_bytes || 0));
+      totalRam += Number(h.ram_total_bytes || 0);
+      for (const g of (h.gpus || snap.gpus || [])) {
+        gpuCnt++;
+        freeVram += Number(g.free_bytes != null ? g.free_bytes : (g.free_vram_bytes || 0));
+        totalVram += Number(g.total_bytes != null ? g.total_bytes : (g.total_vram_bytes || 0));
+      }
+      const sec = snap.security || {};
+      blockedTotal += Number(sec.blocked_count || 0);
+      alertTotal += Number(sec.alert_count || (sec.live_alerts || []).length || 0);
+      const isoRt = sec.isolation_runtimes || {};
+      for (const k of ["docker", "podman", "bwrap"]) {
+        if (isoRt[k] && isoRt[k].ready) readyIsos.add(k);
+      }
+    }
+    const oomSaved = recentJobs.filter(x => x.job && (x.job.state === "oom_killed" || x.job.state === "vram_killed")).length;
+    const isKo = lang === "ko";
+    const cards = [
+      {
+        label: isKo ? "실시간 에이전트" : "Live Agents",
+        val: String(detectedEntries.length),
+        cls: workingCnt > 0 ? "ok" : "",
+        sub: isKo ? (workingCnt + "개 작업 중 · " + machineCnt + "대 기기") : (workingCnt + " working · " + machineCnt + (machineCnt === 1 ? " machine" : " machines")),
+      },
+      {
+        label: isKo ? "안전벨트 보호 작업" : "Protected Jobs",
+        val: activeJobs.length > 0 ? String(activeJobs.length) : (isKo ? "대기 중" : "Standby"),
+        cls: activeJobs.length > 0 ? "accent" : "",
+        sub: oomSaved > 0
+          ? (isKo ? ("OOM 폭주 " + oomSaved + "건 차단 완료") : (oomSaved + " runaway OOM" + (oomSaved === 1 ? "" : "s") + " contained"))
+          : (isKo ? ("최근 완료 " + recentJobs.length + "건") : (recentJobs.length + " recent runs")),
+      },
+      {
+        label: isKo ? "데이터·API 방어 실드" : "Security Shield",
+        val: blockedTotal > 0
+          ? (isKo ? (blockedTotal + "건 차단") : (blockedTotal + " Blocked"))
+          : (isKo ? "정상 방어 중" : "Armed"),
+        cls: (blockedTotal > 0 || alertTotal > 0) ? "err" : "ok",
+        sub: readyIsos.size > 0
+          ? ((isKo ? "격리 가용: " : "Isolation ready: ") + Array.from(readyIsos).join(", "))
+          : (isKo ? "자격증명 금고 · DLP 활성" : "Credential Vault · Secret DLP"),
+      },
+      {
+        label: isKo ? "가용 리소스 여유" : "Cluster Headroom",
+        val: totalRam > 0 ? (fmtBytes(freeRam) + " RAM") : "—",
+        cls: "",
+        sub: gpuCnt > 0
+          ? (fmtBytes(freeVram) + " / " + fmtBytes(totalVram) + " VRAM (" + gpuCnt + " GPU)")
+          : (totalRam > 0 ? (fmtBytes(totalRam) + (isKo ? " 전체 RAM" : " total RAM")) : ""),
+      },
+    ];
+    box.replaceChildren();
+    for (const c of cards) {
+      const k = el("div", "kpi-card");
+      k.appendChild(el("div", "kpi-label", c.label));
+      k.appendChild(el("div", "kpi-val" + (c.cls ? " " + c.cls : ""), c.val));
+      k.appendChild(el("div", "kpi-sub", c.sub));
+      box.appendChild(k);
+    }
+  }
+
   function renderAll(payload) {
     latestPayload = payload;
     checkNotifications(payload);
@@ -3958,6 +4137,7 @@ UI_HTML = r"""<!DOCTYPE html>
     }
 
     document.getElementById("headline").textContent = t("headline")(detectedEntries.length, runningCnt, queuedCnt);
+    renderKpiStrip(targetMap, detectedEntries, activeJobs, recentJobs);
 
     // Show clean 3-tile value explainer when user hasn't run any protected jobs yet
     const strip = document.getElementById("valueStrip");
