@@ -3464,6 +3464,140 @@ _USAGE_FILE_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
 _AUTO_PAUSED_SESSIONS: Dict[str, float] = {}
 _LOOP_ALERT_LOGGED: Dict[str, float] = {}
 _LOOP_LINE_NUM_RE = re.compile(r"(?:0x[0-9a-fA-F]+|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b|\b\d+\b)")
+_ERR_SIGNAL_RE = re.compile(
+    r"(?:Traceback \(most recent call last\)|AssertionError|SyntaxError|TypeError|ValueError|KeyError|AttributeError|"
+    r"ModuleNotFoundError|ImportError|NameError|RuntimeError|PermissionError|FileNotFoundError|ConnectionRefusedError|"
+    r"Cannot find module|error\[E\d+\]|\bFAILED\b|\bERROR:|Exception:|Exit code [1-9])",
+    re.IGNORECASE,
+)
+_ERR_TEMP_PATH_RE = re.compile(r"(?:/tmp/|/var/folders/|C:\\Users\\[^\\]+\\AppData\\Local\\Temp\\)[^\s:'\"]+")
+_LOOP_RISK_STATES = frozenset({"loop", "cycle", "edit_thrash", "error_loop", "cost_cap"})
+
+
+def _extract_tool_result_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content[:12]:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def _extract_error_signature(text: str, is_error: bool) -> Optional[Tuple[str, str]]:
+    """Extract canonical (hash, redacted_sample) for a failed tool result, or None if not an error."""
+    if not text:
+        return None
+    sample_txt = text[-4096:]
+    if not is_error and not _ERR_SIGNAL_RE.search(sample_txt):
+        return None
+    lines = [ln.strip() for ln in sample_txt.splitlines() if len(ln.strip()) >= 8]
+    if not lines:
+        return None
+    chosen = ""
+    for ln in reversed(lines):
+        if _ERR_SIGNAL_RE.search(ln):
+            chosen = ln
+            break
+    if not chosen and is_error:
+        chosen = lines[-1]
+    if not chosen:
+        return None
+    norm = _ERR_TEMP_PATH_RE.sub("<tmp>", chosen)
+    norm = _LOOP_LINE_NUM_RE.sub("#", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()[:160]
+    if len(norm) < 8:
+        return None
+    sig = hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:20]
+    return (sig, _redact_security_text(chosen, 100))
+
+
+def _detect_periodic_cycle_worker(items: Sequence[Tuple[str, str]], min_cycles: int = 3) -> Optional[Tuple[int, int, str]]:
+    """Detect A<->B (period 2) or A->B->C (period 3) repeating cycles in (sig, label) pairs."""
+    n = len(items)
+    for period in (2, 3):
+        need = period * min_cycles
+        if n < need:
+            continue
+        tail = items[-need:]
+        sigs = [x[0] for x in tail]
+        if len(set(sigs[:period])) < 2:
+            continue
+        if all(sigs[i] == sigs[i % period] for i in range(need)):
+            labels = [tail[i][1][:28] for i in range(period)]
+            return (period, min_cycles, " <-> ".join(labels))
+    return None
+
+
+def _detect_edit_thrash_worker(
+    edits: Sequence[Tuple[float, str, str, str, str]],
+    cutoff: float,
+    min_revisits: int = 2,
+) -> Optional[Tuple[str, int]]:
+    """Detect A->B->A content revert oscillation per file within cutoff window."""
+    by_file: Dict[str, List[Tuple[str, str, str]]] = {}
+    for e_ts, fname, fhash, old_h, new_h in edits:
+        if e_ts >= cutoff and new_h:
+            by_file.setdefault(fhash, []).append((fname, old_h, new_h))
+    best_file = ""
+    best_revisits = 0
+    for _fh, seq in by_file.items():
+        if len(seq) < 2:
+            continue
+        seen_states: set = set()
+        seen_patches: set = set()
+        revisits = 0
+        same_patch_hits = 0
+        fname = seq[-1][0]
+        for _fn, old_h, new_h in seq:
+            if old_h:
+                seen_states.add(old_h)
+            if new_h in seen_states:
+                revisits += 1
+            seen_states.add(new_h)
+            if old_h:
+                pk = (old_h, new_h)
+                if pk in seen_patches:
+                    same_patch_hits += 1
+                seen_patches.add(pk)
+        eff = max(revisits, same_patch_hits + 1 if same_patch_hits >= 1 else 0)
+        if (revisits >= min_revisits or same_patch_hits >= 1) and eff > best_revisits:
+            best_revisits = eff
+            best_file = fname
+    if best_file:
+        return (best_file, best_revisits)
+    return None
+
+
+def _detect_repeated_error_worker(
+    errors: Sequence[Tuple[float, str, str]],
+    cutoff: float,
+    threshold: int = 5,
+) -> Optional[Tuple[int, str]]:
+    """Detect same normalized error recurring across tool_results even when commands differ."""
+    if threshold <= 1:
+        return None
+    counts: Dict[str, int] = {}
+    samples: Dict[str, str] = {}
+    best_cnt = 0
+    best_sample = ""
+    for e_ts, sig, sample in errors:
+        if e_ts < cutoff:
+            continue
+        c = counts.get(sig, 0) + 1
+        counts[sig] = c
+        if sig not in samples:
+            samples[sig] = sample
+        if c > best_cnt:
+            best_cnt = c
+            best_sample = samples[sig]
+    if best_cnt >= threshold:
+        return (best_cnt, best_sample)
+    return None
 
 
 def _sync_guard_config_file(root: Path, cfg: Dict[str, Any]) -> None:
@@ -3480,7 +3614,8 @@ def get_guard_config(conn: sqlite3.Connection, root: Optional[Path] = None) -> D
         WHERE key IN (
             'guard_enabled', 'guard_auto_pause', 'guard_max_repeat_cmd',
             'guard_session_cost_usd', 'guard_hourly_cost_usd',
-            'guard_max_llm_rpm', 'guard_max_output_repeat'
+            'guard_max_llm_rpm', 'guard_max_output_repeat',
+            'guard_max_error_repeat', 'guard_edit_thrash_revisits'
         )
         """
     ).fetchall()
@@ -3509,6 +3644,8 @@ def get_guard_config(conn: sqlite3.Connection, root: Optional[Path] = None) -> D
         "hourly_cost_usd": _flt("guard_hourly_cost_usd", 25.0, 0.0, 5000.0),
         "max_llm_rpm": _int("guard_max_llm_rpm", 45, 0, 600),
         "max_output_repeat": _int("guard_max_output_repeat", 200, 0, 10000),
+        "max_error_repeat": _int("guard_max_error_repeat", 5, 2, 30),
+        "edit_thrash_revisits": _int("guard_edit_thrash_revisits", 2, 2, 10),
     }
     if root is not None and not (root / "guard_config.json").is_file():
         _sync_guard_config_file(root, cfg)
@@ -3584,9 +3721,12 @@ def _is_benign_guard_cmd(cmd: str) -> bool:
 
 
 def _parse_claude_jsonl_usage(path: Path) -> Dict[str, Any]:
-    """Parse ONLY numeric token usage, model, cwd, and repeated Bash signatures (never stores prompts)."""
+    """Parse ONLY numeric usage, model, cwd, and hashed tool/edit/error loop signatures (never stores prompts)."""
     req_usage: Dict[str, Tuple[float, str, int, int, int, int]] = {}
     recent_cmds: List[Tuple[float, str]] = []
+    recent_tools: List[Tuple[float, str, str]] = []
+    recent_edits: List[Tuple[float, str, str, str, str]] = []
+    recent_errors: List[Tuple[float, str, str]] = []
     cwd = ""
     session_id = path.stem
     last_model = ""
@@ -3605,7 +3745,7 @@ def _parse_claude_jsonl_usage(path: Path) -> Dict[str, Any]:
     for line in raw.splitlines():
         if not line or line[0] != "{":
             continue
-        if '"usage"' not in line and '"tool_use"' not in line and '"cwd"' not in line:
+        if '"usage"' not in line and '"tool_use"' not in line and '"tool_result"' not in line and '"cwd"' not in line:
             continue
         try:
             obj = json.loads(line)
@@ -3620,6 +3760,7 @@ def _parse_claude_jsonl_usage(path: Path) -> Dict[str, Any]:
         ts = _parse_iso_ts(obj.get("timestamp"))
         if ts > last_ts:
             last_ts = ts
+        eff_ts = ts or last_ts
         msg = obj.get("message")
         if not isinstance(msg, dict):
             continue
@@ -3635,18 +3776,45 @@ def _parse_claude_jsonl_usage(path: Path) -> Dict[str, Any]:
             cr_t = int(usage.get("cache_read_input_tokens") or 0)
             prev = req_usage.get(req_id)
             if prev is None or (in_t + out_t + cw_t + cr_t) >= (prev[2] + prev[3] + prev[4] + prev[5]):
-                req_usage[req_id] = (ts or last_ts, model, in_t, out_t, cw_t, cr_t)
+                req_usage[req_id] = (eff_ts, model, in_t, out_t, cw_t, cr_t)
         content = msg.get("content")
         if isinstance(content, list):
             for blk in content:
-                if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                if not isinstance(blk, dict):
                     continue
-                tname = str(blk.get("name") or "")
-                tinp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
-                if tname == "Bash" and isinstance(tinp.get("command"), str):
-                    nc = re.sub(r"\s+", " ", tinp["command"].strip())[:200]
-                    if nc and not _is_benign_guard_cmd(nc):
-                        recent_cmds.append((ts or last_ts, _redact_security_text(nc, 120)))
+                btype = blk.get("type")
+                if btype == "tool_use":
+                    tname = str(blk.get("name") or "")
+                    tinp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                    if tname == "Bash" and isinstance(tinp.get("command"), str):
+                        nc = re.sub(r"\s+", " ", tinp["command"].strip())[:200]
+                        if nc and not _is_benign_guard_cmd(nc):
+                            red = _redact_security_text(nc, 120)
+                            recent_cmds.append((eff_ts, red))
+                            sig = hashlib.sha256(f"Bash:{nc}".encode("utf-8", errors="replace")).hexdigest()[:20]
+                            recent_tools.append((eff_ts, sig, red[:40]))
+                    elif tname in ("Edit", "Write", "MultiEdit"):
+                        fpath = str(tinp.get("file_path") or tinp.get("path") or "").strip()
+                        if fpath:
+                            fname = os.path.basename(fpath.rstrip("/\\"))[:64]
+                            fhash = hashlib.sha256(fpath.encode("utf-8", errors="replace")).hexdigest()[:16]
+                            if tname == "MultiEdit" and isinstance(tinp.get("edits"), list):
+                                old_s = "\n".join(str(e.get("old_string") or "") for e in tinp["edits"] if isinstance(e, dict))
+                                new_s = "\n".join(str(e.get("new_string") or "") for e in tinp["edits"] if isinstance(e, dict))
+                            else:
+                                old_s = str(tinp.get("old_string") or "")
+                                new_s = str(tinp.get("new_string") if "new_string" in tinp else (tinp.get("content") or ""))
+                            old_h = hashlib.sha256(re.sub(r"\s+", " ", old_s.strip()).encode("utf-8", errors="replace")).hexdigest()[:16] if old_s.strip() else ""
+                            new_h = hashlib.sha256(re.sub(r"\s+", " ", new_s.strip()).encode("utf-8", errors="replace")).hexdigest()[:16] if new_s.strip() else ""
+                            if new_h:
+                                recent_edits.append((eff_ts, fname, fhash, old_h, new_h))
+                                tsig = hashlib.sha256(f"{tname}:{fhash}:{new_h}".encode("utf-8")).hexdigest()[:20]
+                                recent_tools.append((eff_ts, tsig, f"{tname}({fname})"))
+                elif btype == "tool_result":
+                    r_txt = _extract_tool_result_text(blk.get("content"))
+                    err_sig = _extract_error_signature(r_txt, bool(blk.get("is_error")))
+                    if err_sig is not None:
+                        recent_errors.append((eff_ts, err_sig[0], err_sig[1]))
 
     return {
         "agent_name": "claude",
@@ -3657,6 +3825,9 @@ def _parse_claude_jsonl_usage(path: Path) -> Dict[str, Any]:
         "last_ts": last_ts,
         "turns": list(req_usage.values()),
         "recent_cmds": recent_cmds[-24:],
+        "recent_tools": recent_tools[-32:],
+        "recent_edits": recent_edits[-40:],
+        "recent_errors": recent_errors[-32:],
     }
 
 
@@ -3894,7 +4065,8 @@ def scan_agent_usage_and_loops(
         if st.st_mtime < active_cutoff and sess_10m_cost <= 0.0:
             continue
 
-        # Detect repeated identical Bash commands inside recent window
+        # Detect (1) repeated identical Bash commands, (2) A<->B / A->B->C periodic cycles,
+        # (3) A->B->A file Edit Thrash, and (4) repeated identical error signatures across tool_results
         cmd_counts: Dict[str, int] = {}
         top_cmd = ""
         top_hits = 0
@@ -3906,12 +4078,38 @@ def scan_agent_usage_and_loops(
                     top_hits = n
                     top_cmd = c_str
 
+        win_tools = [
+            (sig, lbl)
+            for t_ts, sig, lbl in (parsed.get("recent_tools") or ())
+            if (t_ts if t_ts > 0 else st.st_mtime) >= now - win_sec
+        ]
+        cyc_hit = _detect_periodic_cycle_worker(win_tools, min_cycles=3)
+        thrash_hit = _detect_edit_thrash_worker(
+            parsed.get("recent_edits") or (),
+            cutoff=now - 600.0,
+            min_revisits=int(guard_cfg.get("edit_thrash_revisits") or 2),
+        )
+        err_hit = _detect_repeated_error_worker(
+            parsed.get("recent_errors") or (),
+            cutoff=now - 300.0,
+            threshold=int(guard_cfg.get("max_error_repeat") or 5),
+        )
+
         loop_risk = "ok"
         loop_detail = ""
         if guard_cfg.get("enabled", True):
             if max_repeat > 1 and top_hits >= max_repeat:
                 loop_risk = "loop"
                 loop_detail = f"Same command repeated {top_hits}x in {int(win_sec)}s: {top_cmd[:60]}"
+            elif cyc_hit is not None:
+                loop_risk = "cycle"
+                loop_detail = f"Alternating cycle ({cyc_hit[2]}) repeated {cyc_hit[1]}x in {int(win_sec)}s"
+            elif thrash_hit is not None:
+                loop_risk = "edit_thrash"
+                loop_detail = f"Edit thrash on {thrash_hit[0]} (reverted to previous state {thrash_hit[1]}x in 10m)"
+            elif err_hit is not None:
+                loop_risk = "error_loop"
+                loop_detail = f"Same error repeated {err_hit[0]}x in 5m: {err_hit[1][:65]}"
             elif sess_cap > 0.0 and sess_cost >= sess_cap:
                 loop_risk = "cost_cap"
                 loop_detail = f"Session Est. API cost ${sess_cost:.2f} reached cap ${sess_cap:.2f}"
@@ -3946,7 +4144,13 @@ def scan_agent_usage_and_loops(
                 matched_ag["loop_risk"] = loop_risk
                 matched_ag["loop_detail"] = loop_detail
 
-        if loop_risk in ("loop", "cost_cap") and guard_cfg.get("enabled", True):
+        if loop_risk in _LOOP_RISK_STATES and guard_cfg.get("enabled", True):
+            risk_cat = {
+                "cost_cap": "cost_cap",
+                "cycle": "loop_cycle",
+                "edit_thrash": "edit_thrash",
+                "error_loop": "error_loop",
+            }.get(loop_risk, "loop_detected")
             alert_key = f"{parsed['session_id']}:{loop_risk}"
             if now - _LOOP_ALERT_LOGGED.get(alert_key, 0.0) >= 300.0:
                 _LOOP_ALERT_LOGGED[alert_key] = now
@@ -3954,7 +4158,7 @@ def scan_agent_usage_and_loops(
                     log_security_event(
                         conn,
                         severity="alert",
-                        category="cost_cap" if loop_risk == "cost_cap" else "loop_detected",
+                        category=risk_cat,
                         action="detected",
                         source="loop_guard",
                         agent_name=str(parsed.get("agent_name") or "agent"),
@@ -3987,7 +4191,7 @@ def scan_agent_usage_and_loops(
                             log_security_event(
                                 conn,
                                 severity="blocked",
-                                category="cost_cap" if loop_risk == "cost_cap" else "loop_detected",
+                                category=risk_cat,
                                 action="blocked",
                                 source="loop_guard",
                                 agent_name=str(parsed.get("agent_name") or "agent"),
@@ -4021,12 +4225,16 @@ def scan_agent_usage_and_loops(
             }
         )
 
-    risk_order = {"loop": 0, "cost_cap": 1, "warn": 2, "ok": 3}
+    risk_order = {"loop": 0, "cycle": 0, "edit_thrash": 0, "error_loop": 0, "cost_cap": 1, "warn": 2, "ok": 3}
     active_sessions.sort(key=lambda x: (risk_order.get(x["loop_risk"], 9), -float(x["cost_usd"])))
     hourly_exceeded = bool(guard_cfg.get("enabled", True) and hour_cap > 0.0 and hourly_cost >= hour_cap)
     loop_blocked_cnt = int(
         conn.execute(
-            "SELECT COUNT(*) FROM security_events WHERE source = 'loop_guard' OR category IN ('loop_detected', 'api_rate_loop', 'output_loop', 'cost_cap')"
+            """
+            SELECT COUNT(*) FROM security_events
+            WHERE source = 'loop_guard'
+               OR category IN ('loop_detected', 'loop_cycle', 'edit_thrash', 'error_loop', 'api_rate_loop', 'output_loop', 'cost_cap')
+            """
         ).fetchone()[0]
     )
     return {
@@ -4037,7 +4245,7 @@ def scan_agent_usage_and_loops(
         "hourly_cap_exceeded": hourly_exceeded,
         "loop_blocked_count": loop_blocked_cnt,
         "active_sessions": active_sessions[:12],
-        "at_risk_count": sum(1 for s in active_sessions if s["loop_risk"] in ("loop", "cost_cap")),
+        "at_risk_count": sum(1 for s in active_sessions if s["loop_risk"] in _LOOP_RISK_STATES),
     }
 
 
@@ -9108,7 +9316,8 @@ def action_guard_status(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
         rows = conn.execute(
             """
             SELECT * FROM security_events
-            WHERE source = 'loop_guard' OR category IN ('loop_detected', 'api_rate_loop', 'output_loop', 'cost_cap')
+            WHERE source = 'loop_guard'
+               OR category IN ('loop_detected', 'loop_cycle', 'edit_thrash', 'error_loop', 'api_rate_loop', 'output_loop', 'cost_cap')
             ORDER BY id DESC LIMIT 30
             """
         ).fetchall()
@@ -9153,6 +9362,8 @@ def action_set_guard_config(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
             ("max_repeat_cmd", "guard_max_repeat_cmd", 2, 50),
             ("max_llm_rpm", "guard_max_llm_rpm", 0, 600),
             ("max_output_repeat", "guard_max_output_repeat", 0, 10000),
+            ("max_error_repeat", "guard_max_error_repeat", 2, 30),
+            ("edit_thrash_revisits", "guard_edit_thrash_revisits", 2, 10),
         ]
         for rk, mk, lo, hi in int_fields:
             if rk in req and req[rk] is not None:

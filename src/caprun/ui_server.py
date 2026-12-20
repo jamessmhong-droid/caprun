@@ -774,6 +774,8 @@ class TargetHub:
         max_repeat_cmd: Optional[int] = None,
         max_llm_rpm: Optional[int] = None,
         max_output_repeat: Optional[int] = None,
+        max_error_repeat: Optional[int] = None,
+        edit_thrash_revisits: Optional[int] = None,
     ) -> Dict[str, Any]:
         tr = self._get_transport(target_alias)
         if not tr:
@@ -793,6 +795,10 @@ class TargetHub:
             req["max_llm_rpm"] = int(max_llm_rpm)
         if max_output_repeat is not None:
             req["max_output_repeat"] = int(max_output_repeat)
+        if max_error_repeat is not None:
+            req["max_error_repeat"] = int(max_error_repeat)
+        if edit_thrash_revisits is not None:
+            req["edit_thrash_revisits"] = int(edit_thrash_revisits)
         try:
             return tr.call("set_guard_config", req, timeout=15.0)
         except Exception as exc:
@@ -1185,6 +1191,8 @@ def make_handler(
                     m_rep = int(payload["max_repeat_cmd"]) if payload.get("max_repeat_cmd") is not None else None
                     m_rpm = int(payload["max_llm_rpm"]) if payload.get("max_llm_rpm") is not None else None
                     m_out = int(payload["max_output_repeat"]) if payload.get("max_output_repeat") is not None else None
+                    m_err = int(payload["max_error_repeat"]) if payload.get("max_error_repeat") is not None else None
+                    m_thr = int(payload["edit_thrash_revisits"]) if payload.get("edit_thrash_revisits") is not None else None
                 except (TypeError, ValueError):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid numeric guard threshold"})
                     return
@@ -1197,6 +1205,8 @@ def make_handler(
                     max_repeat_cmd=m_rep,
                     max_llm_rpm=m_rpm,
                     max_output_repeat=m_out,
+                    max_error_repeat=m_err,
+                    edit_thrash_revisits=m_thr,
                 )
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return

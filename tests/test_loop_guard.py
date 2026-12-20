@@ -234,6 +234,155 @@ class LoopGuardTests(unittest.TestCase):
             self.assertEqual(mirror["max_repeat_cmd"], 5)
             self.assertTrue(mirror["auto_pause"])
 
+    def test_hook_detects_ab_pingpong_cycle_edit_thrash_and_session_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td) / "state"
+            st.mkdir(parents=True)
+            (st / "guard_config.json").write_text(
+                json.dumps({"enabled": True, "max_repeat_cmd": 10, "repeat_window_sec": 180}),
+                encoding="utf-8",
+            )
+            hook_file = Path(td) / "hook.py"
+            hook_file.write_text(HOOK_SCRIPT, encoding="utf-8")
+            env = {**os.environ, "CAPRUN_STATE_DIR": str(st), "PATH": "/usr/bin:/bin"}
+
+            def run_ev(payload_dict: dict) -> dict:
+                p = subprocess.run(
+                    [sys.executable, str(hook_file)],
+                    input=json.dumps(payload_dict),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=10,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return json.loads(p.stdout) if p.stdout.strip() else {}
+
+            # 1. A <-> B ping-pong cycle (5 calls ok, 6th = 3rd full cycle -> deny!)
+            seq = ["python3 a.py", "python3 b.py", "python3 a.py", "python3 b.py", "python3 a.py"]
+            for c in seq:
+                self.assertEqual(run_ev({"session_id": "s1", "tool_input": {"command": c}}), {})
+            # Another session running python3 b.py must NOT trip s1 or get blocked
+            self.assertEqual(run_ev({"session_id": "s2", "tool_input": {"command": "python3 b.py"}}), {})
+            # 6th call in s1 completes A<->B x3 -> blocked!
+            cyc_res = run_ev({"session_id": "s1", "tool_input": {"command": "python3 b.py"}})
+            ho = cyc_res.get("hookSpecificOutput") or {}
+            self.assertEqual(ho.get("permissionDecision"), "deny")
+            self.assertIn("Alternating command cycle", ho.get("permissionDecisionReason", ""))
+
+            # 2. Edit Thrash hook: progressive edits pass, reverting back to earlier state blocks!
+            fp = str(Path(td) / "app.py")
+            self.assertEqual(
+                run_ev({"session_id": "s3", "tool_name": "Edit", "tool_input": {"file_path": fp, "old_string": "x = 1", "new_string": "x = 2"}}),
+                {},
+            )
+            self.assertEqual(
+                run_ev({"session_id": "s3", "tool_name": "Edit", "tool_input": {"file_path": fp, "old_string": "x = 2", "new_string": "x = 3"}}),
+                {},
+            )
+            # Revert x=3 -> x=1 (1st revisit ok), then re-apply x=1 -> x=2 (thrash -> deny!)
+            self.assertEqual(
+                run_ev({"session_id": "s3", "tool_name": "Edit", "tool_input": {"file_path": fp, "old_string": "x = 3", "new_string": "x = 1"}}),
+                {},
+            )
+            thr_res = run_ev(
+                {"session_id": "s3", "tool_name": "Edit", "tool_input": {"file_path": fp, "old_string": "x = 1", "new_string": "x = 2"}}
+            )
+            ho2 = thr_res.get("hookSpecificOutput") or {}
+            self.assertEqual(ho2.get("permissionDecision"), "deny")
+            self.assertIn("Edit thrash", ho2.get("permissionDecisionReason", ""))
+
+    def test_worker_detects_cycle_edit_thrash_and_repeated_error_without_false_positives(self) -> None:
+        now = time.time()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+
+        # 1. Progressive debugging (distinct Edit hashes + pytest) must NOT false-positive!
+        with tempfile.TemporaryDirectory() as td:
+            jf_ok = Path(td) / "progressive.jsonl"
+            ok_lines = []
+            for i in range(4):
+                ok_lines.append(
+                    json.dumps(
+                        {
+                            "cwd": "/tmp/ok-proj",
+                            "sessionId": "sess-ok",
+                            "timestamp": now_iso,
+                            "message": {
+                                "model": "claude-sonnet-4-6",
+                                "content": [
+                                    {"type": "tool_use", "name": "Edit", "input": {"file_path": "/tmp/ok-proj/a.py", "old_string": f"v={i}", "new_string": f"v={i + 1}"}},
+                                    {"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}},
+                                ],
+                            },
+                        }
+                    )
+                )
+            jf_ok.write_text("\n".join(ok_lines) + "\n", encoding="utf-8")
+            p_ok = worker._parse_claude_jsonl_usage(jf_ok)
+            self.assertIsNone(worker._detect_periodic_cycle_worker([(s, l) for _, s, l in p_ok["recent_tools"]]))
+            self.assertIsNone(worker._detect_edit_thrash_worker(p_ok["recent_edits"], cutoff=now - 600.0))
+
+            # 2. Oscillating Edit Thrash (A -> B -> A -> B) + A<->B cycle + repeated error across DIFFERENT commands
+            jf_bad = Path(td) / "thrash_and_err.jsonl"
+            bad_lines = []
+            # Edit thrash: v1 -> v2 -> v1 -> v2
+            for old_v, new_v in [("v=1", "v=2"), ("v=2", "v=1"), ("v=1", "v=2")]:
+                bad_lines.append(
+                    json.dumps(
+                        {
+                            "cwd": "/tmp/bad-proj",
+                            "sessionId": "sess-bad",
+                            "timestamp": now_iso,
+                            "message": {
+                                "model": "claude-sonnet-4-6",
+                                "content": [
+                                    {"type": "tool_use", "name": "Edit", "input": {"file_path": "/tmp/bad-proj/auth.py", "old_string": old_v, "new_string": new_v}}
+                                ],
+                            },
+                        }
+                    )
+                )
+            # 5 different commands all hitting the SAME normalized error (mix of list and str tool_result!)
+            for idx in range(5):
+                tr_content = (
+                    [{"type": "text", "text": f"File '/tmp/run_{idx}/x.py', line {10 + idx}\nModuleNotFoundError: No module named 'stripe'"}]
+                    if idx % 2 == 0
+                    else f"Traceback (most recent call last):\n  line {40 + idx}\nModuleNotFoundError: No module named 'stripe'"
+                )
+                bad_lines.append(
+                    json.dumps(
+                        {
+                            "cwd": "/tmp/bad-proj",
+                            "sessionId": "sess-bad",
+                            "timestamp": now_iso,
+                            "message": {
+                                "role": "user",
+                                "content": [
+                                    {"type": "tool_result", "tool_use_id": f"tu-{idx}", "is_error": True, "content": tr_content}
+                                ],
+                            },
+                        }
+                    )
+                )
+            jf_bad.write_text("\n".join(bad_lines) + "\n", encoding="utf-8")
+            p_bad = worker._parse_claude_jsonl_usage(jf_bad)
+            thr = worker._detect_edit_thrash_worker(p_bad["recent_edits"], cutoff=now - 600.0, min_revisits=2)
+            self.assertIsNotNone(thr)
+            assert thr is not None
+            self.assertEqual(thr[0], "auth.py")
+            err = worker._detect_repeated_error_worker(p_bad["recent_errors"], cutoff=now - 300.0, threshold=5)
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertEqual(err[0], 5)
+            self.assertIn("ModuleNotFoundError", err[1])
+
+            # 3. A<->B cycle detection in worker
+            cyc_items = [("sigA", "cmdA"), ("sigB", "cmdB")] * 3
+            cyc = worker._detect_periodic_cycle_worker(cyc_items, min_cycles=3)
+            self.assertIsNotNone(cyc)
+            assert cyc is not None
+            self.assertEqual((cyc[0], cyc[1]), (2, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

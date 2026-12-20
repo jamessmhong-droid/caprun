@@ -3304,11 +3304,11 @@ UI_HTML = r"""<!DOCTYPE html>
           if (Number(a.est_cost_usd || 0) > 0) {
             pills.appendChild(el("span", "pill pill-cost", "~$" + Number(a.est_cost_usd).toFixed(2)));
           }
-          if (a.loop_risk === "loop" || a.loop_risk === "cost_cap") {
-            const rl = a.loop_risk === "cost_cap"
-              ? (lang === "ko" ? "💸 비용 상한" : "💸 Cost Cap")
-              : (lang === "ko" ? "🔁 루프 감지" : "🔁 Loop");
-            pills.appendChild(el("span", "pill pill-err", rl));
+          if (["loop", "cycle", "edit_thrash", "error_loop", "cost_cap"].includes(a.loop_risk)) {
+            const rlMap = lang === "ko"
+              ? { cost_cap: "💸 비용 상한", cycle: "🔁 A↔B 루프", edit_thrash: "↩️ 수정 진동", error_loop: "⚠️ 동일 에러", loop: "🔁 루프 감지" }
+              : { cost_cap: "💸 Cost Cap", cycle: "🔁 A↔B Cycle", edit_thrash: "↩️ Edit Thrash", error_loop: "⚠️ Error Loop", loop: "🔁 Loop" };
+            pills.appendChild(el("span", "pill pill-err", rlMap[a.loop_risk] || "🔁 Loop"));
           }
           pills.appendChild(el("span", "pill pill-nocap", t("noCap")));
           top.appendChild(pills);
@@ -3893,7 +3893,7 @@ UI_HTML = r"""<!DOCTYPE html>
     }
     for (const item of allSessions.slice(0, 6)) {
       const s = item.sess;
-      const isRisk = s.loop_risk === "loop" || s.loop_risk === "cost_cap";
+      const isRisk = ["loop", "cycle", "edit_thrash", "error_loop", "cost_cap"].includes(s.loop_risk);
       const row = el("div", "guard-session" + (isRisk ? " risk" : ""));
       const main = el("div", "guard-session-main");
       const top = el("div", "guard-session-top");
@@ -3901,7 +3901,10 @@ UI_HTML = r"""<!DOCTYPE html>
       top.appendChild(el("span", "pill pill-cost", "~$" + Number(s.cost_usd || 0).toFixed(2)));
       if (s.model) top.appendChild(el("span", "pill pill-muted", s.model));
       if (isRisk) {
-        top.appendChild(el("span", "pill pill-err", s.loop_risk === "cost_cap" ? (isKo ? "💸 비용 상한 초과" : "💸 Cost Cap Hit") : (isKo ? "🔁 무한루프 감지" : "🔁 Loop Detected")));
+        const sRiskMap = isKo
+          ? { cost_cap: "💸 비용 상한 초과", cycle: "🔁 A↔B 핑퐁 루프", edit_thrash: "↩️ 수정 진동(Thrash)", error_loop: "⚠️ 동일 에러 반복", loop: "🔁 무한루프 감지" }
+          : { cost_cap: "💸 Cost Cap Hit", cycle: "🔁 A↔B Cycle Loop", edit_thrash: "↩️ Edit Thrash", error_loop: "⚠️ Repeated Error", loop: "🔁 Loop Detected" };
+        top.appendChild(el("span", "pill pill-err", sRiskMap[s.loop_risk] || "🔁 Loop Detected"));
       } else if (s.paused) {
         top.appendChild(el("span", "pill pill-warn", isKo ? "⏸ 일시정지됨" : "⏸ Paused"));
       }

@@ -67,7 +67,7 @@ caprun install-app    # 네이티브 앱 아이콘 설치 (macOS --dock, Windows
 | **실시간 관제탑** | **macOS · Windows 10/11 · SSH 원격 Linux**의 모든 코딩 에이전트와 로컬 LLM 서버를 설정 없이 자동 감지 — 프로젝트 폴더, 실행 경과 시간, 필터·정렬, 1클릭 네이티브 터미널/iTerm2 탭 점프(`↗ 창으로 이동`), `📁 폴더 열기`, `+ 새 에이전트` 런처, 완료·차단 데스크톱 알림, 직접 제어(`일시정지/재개`, `하위 작업 중지`, `큐 일시정지`, `예산 조정`, `RAM 늘려 재실행`). |
 | **OOM · GPU 안전벨트** | 작업별 CPU·RAM·GPU 상한 강제(**Linux 무권한 cgroup v2**, **Windows Win32 Job Objects**, **macOS POSIX 감시기**, **NVIDIA 여유 VRAM 게이트**). 한 작업이 메모리를 폭주시켜도 그 작업만 깔끔히 멈추고 형제 에이전트와 로컬 LLM은 그대로 살아남습니다. |
 | **보안 실드 & 격리** | 4중 방어(**macOS Seatbelt / Linux Landlock 커널 자격증명 금고**, **Egress 프록시 + 키 유출 DLP**, **상시 감시기 + Claude `PreToolUse` 훅**, **사전 스캐너 `caprun scan`**)와 1플래그 **`--isolate docker\|podman\|bwrap`** 에어갭 샌드박스. |
-| **무한루프 · API 비용 브레이크** | 자다가 터지는 무한 재시도·API 요금 폭주를 4중으로 제동: **`PreToolUse` 동일 명령 반복 차단**(기본 3분 내 6회), **Egress 프록시 LLM API 분당 폭주 차단**(`429`, 기본 45회/분), **관리 작업 반복 출력 폭주 자동 정지**(`loop_stopped`, exit 138), **로컬 세션 추정 API 비용 추적 + 선택형 자동 일시정지(`SIGSTOP`/Win32 suspend)** 로 세션 컨텍스트를 살린 채 요금만 멈춤. |
+| **무한루프 · API 비용 브레이크** | 모델 특유의 교묘한 무한루프와 API 요금 폭주를 6중으로 제동: **`PreToolUse` 동일 명령 반복 & `A↔B`·`A→B→C` 핑퐁 주기 차단**, **파일 수정 진동(Edit Thrash, `A→B→A` 되돌림 반복) 탐지**, **동일 에러 시그니처 반복 탐지**(명령이 달라도 에러가 같으면 감지), **Egress 프록시 LLM API 분당 폭주 차단**(`429`, 기본 45회/분), **관리 작업 반복 출력 정지**(`loop_stopped`, exit 138), **로컬 세션 추정 API 비용 추적 + 선택형 자동 일시정지(`SIGSTOP`/Win32 suspend)** 로 세션 컨텍스트를 살린 채 요금만 멈춤. |
 | **무설치 원격 Linux 오프로드** | 원격 Linux 서버에 패키지나 데몬을 설치할 필요 없이 첫 실행 시 단일 stdlib 워커(`Python >= 3.9`)를 자동 업로드하고, 로컬 `.git`을 건드리지 않는 웜 슬롯 동기화로 `.venv`·`target/`·`.pytest_cache/` 캐시를 유지한 채 무거운 테스트·백테스트를 오프로드합니다. |
 
 ---

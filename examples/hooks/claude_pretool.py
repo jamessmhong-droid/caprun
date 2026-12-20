@@ -108,8 +108,23 @@ def _is_benign_loop_cmd(cmd: str, segments) -> bool:
     return False
 
 
+def _detect_periodic_cycle(sigs: list, min_cycles: int = 3):
+    """Detect A<->B (period 2) or A->B->C (period 3) repeating cycles at the tail of sigs."""
+    n = len(sigs)
+    for period in (2, 3):
+        need = period * min_cycles
+        if n < need:
+            continue
+        tail = sigs[-need:]
+        if len(set(tail[:period])) < 2:
+            continue  # period-1 identical repeats handled separately
+        if all(tail[i] == tail[i % period] for i in range(need)):
+            return (period, min_cycles)
+    return None
+
+
 def _check_repeat_loop(event: dict, cmd: str, segments):
-    """Detect rapid identical-command retry loops inside a session; return (count, window_sec) if blocked."""
+    """Detect identical-command repeats AND A<->B / A->B->C ping-pong cycles within a session."""
     enabled, max_repeat, window_sec = _load_loop_guard_cfg()
     if not enabled or max_repeat <= 1:
         return None
@@ -119,18 +134,20 @@ def _check_repeat_loop(event: dict, cmd: str, segments):
     if len(norm) < 4:
         return None
     sess_key = str(event.get("session_id") or event.get("cwd") or os.getcwd())[:120]
+    sess_id = hashlib.sha256(sess_key.encode("utf-8", errors="replace")).hexdigest()[:16]
     sig = hashlib.sha256(f"{sess_key}\n{norm}".encode("utf-8", errors="replace")).hexdigest()[:24]
     now = time.time()
     cutoff = now - float(window_sec)
     st_dir = _caprun_state_dir()
     hist_path = os.path.join(st_dir, "loop_guard_history.jsonl")
     recent = []
+    sess_sigs = []
     same_count = 0
     try:
         os.makedirs(st_dir, mode=0o700, exist_ok=True)
         if os.path.isfile(hist_path):
             with open(hist_path, "r", encoding="utf-8", errors="replace") as fh:
-                for line in fh.read().splitlines()[-80:]:
+                for line in fh.read().splitlines()[-100:]:
                     try:
                         rec = json.loads(line)
                     except Exception:
@@ -138,10 +155,15 @@ def _check_repeat_loop(event: dict, cmd: str, segments):
                     ts = float(rec.get("ts") or 0)
                     if ts >= cutoff:
                         recent.append(rec)
-                        if rec.get("sig") == sig:
-                            same_count += 1
-        recent.append({"ts": round(now, 2), "sig": sig})
-        recent = recent[-60:]
+                        if rec.get("sess", sess_id) == sess_id:
+                            rs = str(rec.get("sig") or "")
+                            if rs:
+                                sess_sigs.append(rs)
+                            if rs == sig:
+                                same_count += 1
+        recent.append({"ts": round(now, 2), "sess": sess_id, "sig": sig})
+        recent = recent[-80:]
+        sess_sigs.append(sig)
         tmp_path = hist_path + f".tmp.{os.getpid()}"
         fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         try:
@@ -153,7 +175,77 @@ def _check_repeat_loop(event: dict, cmd: str, segments):
         return None
     total_hits = same_count + 1
     if total_hits >= max_repeat:
-        return (total_hits, window_sec)
+        return ("loop_detected", f"Identical command repeated {total_hits}x within {window_sec}s — possible infinite retry loop")
+    cyc = _detect_periodic_cycle(sess_sigs, min_cycles=3)
+    if cyc is not None:
+        period, cycles = cyc
+        pat = "A <-> B" if period == 2 else "A -> B -> C"
+        return ("loop_cycle", f"Alternating command cycle ({pat} repeated {cycles}x within {window_sec}s) — possible model retry ping-pong")
+    return None
+
+
+def _check_edit_thrash_hook(event: dict):
+    """Detect A -> B -> A file revert oscillation if PreToolUse is invoked on Edit/Write tools."""
+    enabled, _max_repeat, _window_sec = _load_loop_guard_cfg()
+    if not enabled:
+        return None
+    tname = str(event.get("tool_name") or "")
+    if tname not in ("Edit", "Write", "MultiEdit"):
+        return None
+    tinp = event.get("tool_input") or {}
+    fpath = str(tinp.get("file_path") or tinp.get("path") or "").strip()
+    if not fpath:
+        return None
+    old_s = str(tinp.get("old_string") or "")
+    new_s = str(tinp.get("new_string") if "new_string" in tinp else (tinp.get("content") or ""))
+    if not new_s:
+        return None
+    sess_key = str(event.get("session_id") or event.get("cwd") or os.getcwd())[:120]
+    sess_id = hashlib.sha256(sess_key.encode("utf-8", errors="replace")).hexdigest()[:16]
+    file_sig = hashlib.sha256(os.path.realpath(fpath).encode("utf-8", errors="replace")).hexdigest()[:16]
+    old_h = hashlib.sha256(re.sub(r"\s+", " ", old_s.strip()).encode("utf-8", errors="replace")).hexdigest()[:16] if old_s.strip() else ""
+    new_h = hashlib.sha256(re.sub(r"\s+", " ", new_s.strip()).encode("utf-8", errors="replace")).hexdigest()[:16]
+    now = time.time()
+    cutoff = now - 600.0
+    st_dir = _caprun_state_dir()
+    hist_path = os.path.join(st_dir, "edit_thrash_history.jsonl")
+    recent = []
+    revisits = 0
+    same_patch = 0
+    try:
+        os.makedirs(st_dir, mode=0o700, exist_ok=True)
+        if os.path.isfile(hist_path):
+            with open(hist_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh.read().splitlines()[-100:]:
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if float(rec.get("ts") or 0) >= cutoff:
+                        recent.append(rec)
+                        if rec.get("sess") == sess_id and rec.get("f") == file_sig:
+                            if rec.get("new") == new_h or (rec.get("old") and rec.get("old") == new_h):
+                                revisits += 1
+                            if old_h and rec.get("old") == old_h and rec.get("new") == new_h:
+                                same_patch += 1
+        recent.append({"ts": round(now, 2), "sess": sess_id, "f": file_sig, "old": old_h, "new": new_h})
+        recent = recent[-80:]
+        tmp_path = hist_path + f".tmp.{os.getpid()}"
+        fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, ("\n".join(json.dumps(r, ensure_ascii=True) for r in recent) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, hist_path)
+    except OSError:
+        return None
+    if revisits >= 2 or same_patch >= 1:
+        fname = os.path.basename(fpath)
+        return (
+            "edit_thrash",
+            fname,
+            f"Edit thrash detected on {fname}: reverting/re-applying previous code state ({revisits + 1}x in 10m)",
+        )
     return None
 
 
@@ -426,6 +518,21 @@ def main() -> int:
     tool_input = event.get("tool_input") or {}
     cmd = str(tool_input.get("command") or "").strip()
     if not cmd:
+        thrash_hit = _check_edit_thrash_hook(event)
+        if thrash_hit:
+            t_cat, t_tgt, t_detail = thrash_hit
+            _record_hook_block(t_cat, t_tgt, t_detail, f"{event.get('tool_name', 'Edit')} {t_tgt}")
+            out = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": (
+                        f"[caprun Loop Guard] {t_detail}. "
+                        "Stop oscillating edits on the same file; step back, inspect the root cause, or ask the human."
+                    ),
+                }
+            }
+            sys.stdout.write(json.dumps(out) + "\n")
         return 0
 
     segments = _split_raw_segments(cmd)
@@ -449,19 +556,18 @@ def main() -> int:
         sys.stdout.write(json.dumps(out) + "\n")
         return 0
 
-    # Loop Guard: stop infinite identical-command retry loops before they burn tokens/API budget
+    # Loop Guard: stop infinite identical-command retry loops & A<->B ping-pong cycles
     loop_hit = _check_repeat_loop(event, cmd, segments)
     if loop_hit:
-        hits, win_s = loop_hit
-        detail = f"Identical command repeated {hits}x within {win_s}s — possible infinite retry loop"
-        _record_hook_block("loop_detected", _redact_cmd(cmd)[:120], detail, cmd)
+        l_cat, detail = loop_hit
+        _record_hook_block(l_cat, _redact_cmd(cmd)[:120], detail, cmd)
         out = {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
                 "permissionDecisionReason": (
                     f"[caprun Loop Guard] {detail}. "
-                    "Stop retrying the exact same command; inspect the root error or pause and ask the human."
+                    "Change strategy, inspect the root error, or pause and ask the human before retrying."
                 ),
             }
         }

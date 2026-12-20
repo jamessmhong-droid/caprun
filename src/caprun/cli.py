@@ -1141,6 +1141,10 @@ def cmd_guard(args: argparse.Namespace) -> int:
             req["max_llm_rpm"] = int(args.max_rpm)
         if args.max_output_repeat is not None:
             req["max_output_repeat"] = int(args.max_output_repeat)
+        if args.max_error_repeat is not None:
+            req["max_error_repeat"] = int(args.max_error_repeat)
+        if args.edit_thrash is not None:
+            req["edit_thrash_revisits"] = int(args.edit_thrash)
         res = tr.call("set_guard_config", req, timeout=15.0)
         if args.json:
             _print_json(res)
@@ -1456,6 +1460,8 @@ def build_parser() -> argparse.ArgumentParser:
     pgd.add_argument("--max-repeat", type=int, default=None, help="Block identical Bash command repeated Nx within 3m")
     pgd.add_argument("--max-rpm", type=int, default=None, help="Max LLM API requests/min per shielded job via Egress Proxy")
     pgd.add_argument("--max-output-repeat", type=int, default=None, help="Stop managed job after N repeated identical output lines")
+    pgd.add_argument("--max-error-repeat", type=int, default=None, help="Flag/pause session when same normalized error repeats Nx in 5m")
+    pgd.add_argument("--edit-thrash", type=int, default=None, help="Flag/pause session after N A->B->A file state reverts in 10m")
     pgd.add_argument("--json", action="store_true")
     pgd.set_defaults(func=cmd_guard)
 
