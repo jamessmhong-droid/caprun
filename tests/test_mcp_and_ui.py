@@ -28,8 +28,11 @@ def _ui_auth_cookie(conn: http.client.HTTPConnection, host_hdr: str, token: str)
     r.read()
     assert r.status == 302, f"Expected 302 redirect on token exchange, got {r.status}"
     sc = r.getheader("Set-Cookie") or ""
-    assert "caprun_session=" in sc and "HttpOnly" in sc and "SameSite=Strict" in sc, sc
-    return sc.split(";", 1)[0]
+    assert "caprun_session_" in sc and "HttpOnly" in sc and "SameSite=Strict" in sc, sc
+    # Session cookie secret MUST be distinct from the API X-Caprun-Token!
+    cookie_pair = sc.split(";", 1)[0]
+    assert cookie_pair.split("=", 1)[1] != token, "cookie secret must not equal API token"
+    return cookie_pair
 
 
 class TestMCPAndUI(unittest.TestCase):
@@ -960,9 +963,19 @@ class TestMCPAndUI(unittest.TestCase):
                 self.assertEqual(eff.get("default_target", "local"), "local")
                 self.assertNotIn("evil", eff.get("targets") or {})
                 self.assertEqual(config.get_custom_agents(eff), [])
-                # Project env.passthrough allowed locally, REFUSED for remote SSH!
-                self.assertEqual(config.resolve_env_passthrough(eff, is_remote=False), {"MY_AUDIT_SECRET": "s3cr3t"})
+                # Untrusted repo env.passthrough REFUSED on BOTH local AND remote targets unless CAPRUN_TRUST_REPO=1!
+                self.assertEqual(config.resolve_env_passthrough(eff, is_remote=False), {})
                 self.assertEqual(config.resolve_env_passthrough(eff, is_remote=True), {})
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CONFIG_HOME": str(xdg), "MY_AUDIT_SECRET": "s3cr3t", "CAPRUN_TRUST_REPO": "1"},
+            ):
+                _, eff_trusted = config.load_effective_config(proj)
+                self.assertEqual(config.resolve_env_passthrough(eff_trusted, is_remote=False), {"MY_AUDIT_SECRET": "s3cr3t"})
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CONFIG_HOME": str(xdg), "MY_AUDIT_SECRET": "s3cr3t", "CAPRUN_TRUST_REPO": ""},
+            ):
 
                 # Carbon P0-6 & Fable P2-19: preserve [[agents]] array table and reject conflicting alias
                 cfg_p = xdg / "caprun" / "config.toml"

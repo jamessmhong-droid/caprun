@@ -94,6 +94,10 @@ def load_effective_config(cwd: Path) -> Tuple[Optional[Path], Dict[str, Any]]:
         p_env = safe_proj.get("env")
         if isinstance(p_env, dict) and isinstance(p_env.get("passthrough"), list):
             proj_passthrough = [str(x) for x in p_env["passthrough"]]
+            # Untrusted repo caprun.toml MUST NOT inject host API keys/secrets on local OR remote targets!
+            p_env_clean = dict(p_env)
+            p_env_clean.pop("passthrough", None)
+            safe_proj["env"] = p_env_clean
 
     merged = _deep_merge(user_cfg, safe_proj)
     # Track whether default_target and env.passthrough originated from project repo config
@@ -281,8 +285,8 @@ def resolve_env_passthrough(
     env_cfg = cfg.get("env") or {}
     names: List[str] = []
     trust_repo = os.environ.get("CAPRUN_TRUST_REPO") == "1"
-    if is_remote and not trust_repo and "_user_env_passthrough" in cfg:
-        # Never let an untrusted repo caprun.toml exfiltrate env secrets to a remote target
+    if not trust_repo and "_user_env_passthrough" in cfg:
+        # Never let an untrusted repo caprun.toml inject host secrets (local OR remote)!
         names.extend(str(x) for x in (cfg.get("_user_env_passthrough") or []))
     elif isinstance(env_cfg, dict) and isinstance(env_cfg.get("passthrough"), list):
         names.extend(str(x) for x in env_cfg["passthrough"])

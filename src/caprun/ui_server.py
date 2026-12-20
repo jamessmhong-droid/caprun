@@ -5,8 +5,9 @@ Security invariants:
 - Validates Host header strictly (400 if missing, 403 if mismatched) and rejects
   Sec-Fetch-Site: cross-site (403) to block CSRF & DNS rebinding.
 - Uses per-request CSP nonce (no 'unsafe-inline'), frame-ancestors 'none', nosniff.
-- Optional interactive actions (ONLY Stop managed job & built-in 5s OOM Demo; never arbitrary
-  commands) require a 256-bit per-session CSRF token in X-Caprun-Token + same-origin check.
+- Interactive actions (job control, budget/queue, agent focus/launch, setup, targets, GC,
+  Security Shield controls & repo scan; never arbitrary shell execution) require a 256-bit
+  per-session CSRF token in X-Caprun-Token + same-origin check + port-scoped HttpOnly cookie.
 - Pass read_only=True (`--read-only`) to enforce strict GET-only 405 mode.
 """
 
@@ -720,6 +721,10 @@ def make_handler(
     }
     allowed_origins = {f"http://{h}" for h in allowed_hosts}
     csrf_token = session_token or secrets.token_urlsafe(32)
+    # Distinct per-port session cookie secret (never equals X-Caprun-Token API secret, and port-scoped
+    # so another local server or second caprun board on another port cannot reuse or clobber it!)
+    cookie_name = f"caprun_session_{bound_port}"
+    cookie_secret = secrets.token_urlsafe(32)
 
     class CaprunUIHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -734,8 +739,8 @@ def make_handler(
                 try:
                     c = SimpleCookie()
                     c.load(raw_cookie)
-                    morsel = c.get("caprun_session")
-                    if morsel and morsel.value and hmac.compare_digest(morsel.value, csrf_token):
+                    morsel = c.get(cookie_name)
+                    if morsel and morsel.value and hmac.compare_digest(morsel.value, cookie_secret):
                         return True
                 except Exception:
                     pass
@@ -1091,9 +1096,10 @@ def make_handler(
                     self.send_header("Location", "/")
                     self.send_header(
                         "Set-Cookie",
-                        f"caprun_session={csrf_token}; HttpOnly; SameSite=Strict; Path=/",
+                        f"{cookie_name}={cookie_secret}; HttpOnly; SameSite=Strict; Path=/",
                     )
                     self.send_header("Cache-Control", "no-store")
+                    self.send_header("Referrer-Policy", "no-referrer")
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.send_header("X-Caprun-Server", "1")
                     self.send_header("Content-Length", "0")
@@ -1129,13 +1135,14 @@ def make_handler(
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Caprun-Server", "1")
                 self.send_header(
                     "Content-Security-Policy",
                     (
                         f"default-src 'self'; script-src 'nonce-{nonce}'; "
-                        f"style-src 'nonce-{nonce}'; frame-ancestors 'none'; base-uri 'none'"
+                        f"style-src 'nonce-{nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
                     ),
                 )
                 self.end_headers()

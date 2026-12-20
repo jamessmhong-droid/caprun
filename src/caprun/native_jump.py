@@ -476,34 +476,45 @@ def _open_native_terminal_cmd(shell_cmd: str, folder: str, argv_win: Optional[Li
         return (False, f"Could not open Terminal ({err or 'grant Automation permission to Terminal'})")
 
     if IS_WINDOWS:
-        # Write a clean temp .cmd wrapper to avoid wt.exe `;` subcommand splitting & cmd.exe quote stripping!
+        # Use a 0600 JSON launch spec + Python launcher so cmd.exe NEVER parses folder/argv as batch syntax
+        # (eliminates quote breakout, `%VAR%` expansion, and `&`/`|` metacharacter injection!).
         tmp_dir = worker.state_root() / "launch_tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        # Clean up stale .cmd scripts older than 1 hour
         try:
             import time as _t
 
             cutoff = _t.time() - 3600.0
-            for old_f in tmp_dir.glob("caprun-launch-*.cmd"):
+            for old_f in list(tmp_dir.glob("caprun-launch-*.cmd")) + list(tmp_dir.glob("caprun-launch-*.json")):
                 if old_f.stat().st_mtime < cutoff:
                     old_f.unlink()
         except OSError:
             pass
-        cmd_file = tmp_dir / f"caprun-launch-{uuid.uuid4().hex[:10]}.cmd"
-        lines = ["@echo off", f'cd /d "{folder}"']
-        if argv_win:
-            lines.append(subprocess.list2cmdline(argv_win))
-        else:
-            lines.append("cmd /k")
-        cmd_file.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
-        worker._chmod_safe(cmd_file, 0o600)
+        spec_file = tmp_dir / f"caprun-launch-{uuid.uuid4().hex[:10]}.json"
+        spec_file.write_text(
+            json.dumps({"cwd": str(folder), "argv": list(argv_win or [])}),
+            encoding="utf-8",
+        )
+        worker._chmod_safe(spec_file, 0o600)
+        py_boot = (
+            "import json,os,subprocess,sys; "
+            "p=sys.argv[1]; d=json.loads(open(p,encoding='utf-8').read()); "
+            "os.chdir(d['cwd']); "
+            "argv=d.get('argv') or ['cmd.exe']; "
+            "rc=subprocess.call(argv); "
+            "sys.exit(rc)"
+        )
+        py_argv = [sys.executable, "-c", py_boot, str(spec_file)]
 
         wt = shutil.which("wt")
         if wt:
-            subprocess.Popen([wt, "-d", folder, "cmd.exe", "/k", str(cmd_file)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(
+                [wt, "-d", folder, "--"] + py_argv,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             return (True, "Opened in Windows Terminal")
         subprocess.Popen(
-            ["cmd.exe", "/k", str(cmd_file)],
+            py_argv,
             cwd=folder,
             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010),
         )

@@ -64,19 +64,21 @@ Running untrusted GitHub repos, `npm`/`pip` packages, or prompt-injection-expose
 
 | Layer | Default | What It Blocks / Traces |
 |---|---|---|
-| **1. Kernel Credential Vault** | **ON** (`--no-shield` to opt out) | Blocks reading `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, macOS Keychain, and browser Cookies/Login Data via **macOS Seatbelt (`sandbox-exec`)** or **Linux Landlock LSM** (pure `ctypes`, no root), plus strips host API key env vars by default. |
-| **2. Egress Proxy + Secret DLP** | `monitor` (options: `--net allowlist` / `--net off`) | Default `monitor` blocks known exfil/webhook/tunnel sinks (`webhook.site`, `pastebin`, `ngrok`, Discord/Telegram webhooks) & leaked API/private keys (`sk-ant-...`, `sk-...`, `AIza...`, `ghp_...`, `AKIA...`, `BEGIN PRIVATE KEY`) in outbound HTTP while allowing normal Cloud AI APIs. `--net allowlist` enforces a strict domain allowlist + kernel raw-socket lockdown (macOS/Linux); `--net off` is a full air-gap. |
-| **3. Live Watchdog & PreToolUse Hook** | **ON** | Watches child processes of live AI agents across macOS (`lsof`), Linux (`/proc/net/tcp`), and Windows (`GetExtendedTcpTable`) without spamming alerts for normal Cloud LLM APIs. The Claude Code `PreToolUse` hook blocks secret-theft & `curl \| bash` commands **before execution** and logs attempts to the dashboard. |
-| **4. Pre-Flight Repo Scanner & Strong Isolation** | On-demand (`caprun scan`, `--isolate`) | `caprun scan <dir>` catches `package.json` install hooks, `.vscode/tasks.json` `folderOpen` autorun, active `.git/hooks`, `setup.py` exec, and invisible Unicode / HTML prompt injections before you run anything. For untrusted repos, add **`--isolate docker`** (or `podman` / Linux rootless **`bwrap`** / `auto`) to run inside an ephemeral read-only, `--cap-drop ALL`, `--network none` sandbox with zero host `$HOME` mounted. |
+| **1. Kernel Credential Vault** | **ON** (`--no-shield` to opt out) | Blocks reading & writing `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `caprun` state/tokens, container sockets, macOS Keychain DB + `/usr/bin/security`, and browser Cookies/Login Data via **macOS Seatbelt** or **Linux Landlock LSM** (pure `ctypes`, fail-closed, no root), plus strips host API key env vars by default (including ignoring untrusted repo `env.passthrough`). *(Note: blocking `~/.docker`/`~/.kube`/`~/.npmrc` disables those CLIs inside shielded jobs; pass `--no-shield` when intentionally running them.)* |
+| **2. Egress Proxy + Secret DLP** | `monitor` (options: `--net allowlist` / `--net off`) | Default `monitor` blocks known exfil/webhook/tunnel sinks (`webhook.site`, `pastebin`, `ngrok`, plain-HTTP Discord webhooks, Telegram bots), host loopback/IMDS SSRF (`127.0.0.1`, `169.254.169.254`), and provider-mismatched API keys or private keys in outbound plain HTTP (including chunked bodies) while allowing normal Cloud AI APIs. `--net allowlist` restricts proxy traffic to allowed domains (default allowlist includes common registries/AI APIs; see boundaries below) + kernel raw-TCP lockdown on macOS Seatbelt and Linux Landlock v4+ (including `bwrap`). `--net off` disables outbound IP networking (or `--network none` / `--unshare-net` under `--isolate`). |
+| **3. Live Watchdog & PreToolUse Hook** | **ON** | Watches child processes of live AI agents across macOS (`lsof`), Linux (`/proc/net/tcp`), and Windows (`GetExtendedTcpTable`) without spamming alerts for normal Cloud LLM APIs. The Claude Code `PreToolUse` Bash hook blocks secret-theft & `curl \| bash` commands **before execution** (including inside heredocs) and logs redacted attempts to the dashboard. |
+| **4. Pre-Flight Repo Scanner & Strong Isolation** | On-demand (`caprun scan`, `--isolate`) | `caprun scan <dir>` catches `package.json` install hooks, `.vscode/tasks.json` `folderOpen`, `.git/hooks` & `.git/config` exec keys, `.claude/settings.json` hooks, `.mcp.json`, `setup.py` exec, and invisible Unicode / HTML prompt injections before you run anything. For untrusted repos, add **`--isolate docker`** (or `podman` / Linux rootless **`bwrap`** / `auto`) to run inside an ephemeral read-only, `--cap-drop ALL`, `--pull never`, `--network none` sandbox with zero host `$HOME` mounted and warm-slot `.git` stored outside the workspace. |
 
 ```bash
 # Scan an untrusted cloned GitHub repo BEFORE running it
 caprun scan ./some-github-repo
 
-# Run an untrusted repo in an air-gapped Docker container (or rootless Linux bwrap)
-caprun run --isolate docker -- python untrusted.py
-caprun run --isolate bwrap -- python untrusted.py
-caprun run --isolate auto --net allowlist -- pytest -q
+# Run an untrusted repo in an air-gapped Docker container (default --net off) or rootless Linux bwrap
+caprun run --isolate docker -- python3 untrusted.py
+caprun run --isolate bwrap -- python3 untrusted.py
+
+# Linux: bwrap namespace isolation + Landlock v4+ kernel TCP allowlist
+caprun run --isolate bwrap --net allowlist -- pytest -q
 
 # Toggle default network shield policy or watch the 5-second live Shield Demo
 caprun shield demo
@@ -85,11 +87,12 @@ caprun shield policy --net allowlist
 
 ### What `caprun` Does NOT Stop (Honest Boundaries)
 `caprun` is **not an antivirus, EDR, or full host firewall**:
-- **Encrypted HTTPS exfiltration to allowlisted domains**: If `github.com` or an AI API is allowed under `--net allowlist`, malicious code could still hide stolen data inside encrypted TLS bodies to an attacker's account on that same service (caprun does not install a TLS MITM certificate). Use `--net off` (air-gap) when running untrusted code that needs zero internet access.
-- **Compromise outside `caprun` / OS & kernel exploits**: Already-infected background malware, root/privilege-escalation bugs, or commands run directly outside `caprun` are out of scope.
-- **Sub-second unmanaged exfil scripts**: The live watchdog polls unmanaged agent children at ~1–2s intervals, so an ephemeral script launched outside `caprun run` that steals and exits in 100ms may not be stopped proactively.
-- **Windows non-admin raw socket bypass**: Without rootless kernel sandboxes like macOS Seatbelt or Linux Landlock, Windows relies on proxy env enforcement + Win32 TCP monitoring (or `--isolate docker` when Docker Desktop is running).
-- **For completely untrusted binaries**, use `--isolate docker --net off` (or a dedicated VM such as Firecracker / Lima / OrbStack).
+- **Host-mode Shield vs. `--isolate` containment**: Host-mode macOS Seatbelt and Linux Landlock act as a practical guard against accidental/opportunistic credential reads and raw TCP bypasses, but host-mode processes can still reach non-TCP host IPC (e.g. macOS Mach/XPC, Linux D-Bus, UDP/DNS if `unshare --net` is unavailable). **For truly untrusted repos or binaries, use `--isolate docker` (default `--net off` = `--network none` air-gap), `--isolate bwrap`, or a dedicated VM (Firecracker / Lima / OrbStack).**
+- **Docker `--net allowlist|monitor` uses the default bridge**: When you explicitly override `--isolate docker`'s air-gap default with `--net allowlist` or `--net monitor`, proxy-aware clients are filtered by `caprun`'s authenticated DLP proxy, but raw sockets inside the Docker bridge are not blocked by host iptables. Use default `--net off` (`--network none`) for true Docker network air-gap, or `--isolate bwrap --net allowlist` on Linux (Landlock v4+).
+- **Encrypted HTTPS exfiltration to allowlisted domains**: Under `--net allowlist`, the default allowlist includes developer services (`github.com`, `pypi.org`, `huggingface.co`, Cloud AI APIs). Malicious code could still hide data inside encrypted TLS requests to an attacker's account on an allowlisted host (and in `monitor` mode, HTTPS `CONNECT discord.com:443` only exposes hostname, not webhook path — `caprun` never installs a TLS MITM cert). Use `--net off` for untrusted code that needs zero internet access.
+- **Forensic attribution scope**: Proxy blocks and `PreToolUse` hook blocks are captured directly; Layer 1 kernel `EPERM`/`EACCES` denials are attributed from job stdout/stderr output (silent probes that swallow errors leave no kernel log row).
+- **Compromise outside `caprun` / OS & kernel exploits**: Already-infected host malware, kernel/container escapes, commands run outside `caprun`, or sub-second unmanaged scripts between 1–2s watchdog polls are out of scope.
+- **Windows non-admin raw socket bypass**: Windows has no rootless kernel FS/net sandbox like Seatbelt or Landlock, so host-mode relies on proxy env enforcement + Win32 TCP monitoring (use `--isolate docker` with Docker Desktop for strong isolation).
 
 ---
 

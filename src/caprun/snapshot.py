@@ -63,9 +63,19 @@ def _git(
     env: Optional[Dict[str, str]] = None,
     timeout: float = 60.0,
 ) -> Tuple[int, str, str]:
+    safe_git_opts = [
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ]
     try:
         proc = subprocess.run(
-            ["git"] + list(args),
+            ["git"] + safe_git_opts + list(args),
             cwd=str(cwd),
             env=env if env is not None else _clean_git_env(),
             stdout=subprocess.PIPE,

@@ -62,19 +62,21 @@ caprun demo
 
 | 계층 | 기본값 | 실제 차단·추적 내용 |
 |---|---|---|
-| **1. 커널 자격증명 금고** | **기본 ON** (`--no-shield`로 해제) | **macOS Seatbelt (`sandbox-exec`)** · **Linux Landlock LSM**(순수 `ctypes`, 루트 불필요)으로 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, macOS Keychain, Chrome/Arc/Safari/Edge/Firefox 쿠키·로그인 DB 읽기를 커널 차단 + 호스트 API 키 환경변수 기본 미전달. |
-| **2. Egress 프록시 + 키 유출 DLP** | `monitor` (옵션: `--net allowlist` / `--net off`) | 기본 `monitor`는 악성 유출 싱크(`webhook.site`, `pastebin`, `ngrok`, Discord/Telegram 웹훅)와 평문 HTTP 요청의 API 키/개인키 패턴(`sk-ant-...`, `sk-...`, `AIza...`, `ghp_...`, `AKIA...`, `BEGIN PRIVATE KEY`)을 차단(정상 클라우드 AI API는 허용). `--net allowlist`는 허용 도메인만 통과 + raw TCP 우회 커널 차단(macOS/Linux); `--net off`는 완전 오프라인 에어갭. |
-| **3. 상시 유출 감시기 & Claude 훅** | **기본 ON** | macOS(`lsof`)·Linux(`/proc/net/tcp`)·Windows(`GetExtendedTcpTable`)로 실행 중인 에이전트 하위 프로세스의 이상 접속·탈취 명령을 추적(정상 클라우드 AI API 오탐 억제). Claude Code `PreToolUse` 훅은 `~/.ssh` 읽기·`env \| curl`·`curl \| bash` 등을 **실행 전에 차단**해 대시보드에 기록. |
-| **4. 사전 스캐너 & 컨테이너/네임스페이스 격리** | 선택 실행 (`caprun scan`, `--isolate`) | `caprun scan <폴더>`가 `package.json` 자동실행 훅, `.vscode/tasks.json` `folderOpen`, 활성 `.git/hooks`, `setup.py` 코드 실행, `README.md`/`CLAUDE.md` 숨김 유니코드·HTML 프롬프트 인젝션을 실행 전에 탐지. 완전 비신뢰 레포는 **`--isolate docker`**(또는 `podman` / Linux 무권한 **`bwrap`** / `auto`)로 호스트 `$HOME`이 전혀 보이지 않는 읽기 전용·`--cap-drop ALL`·`--network none` 격리 환경에서 실행. |
+| **1. 커널 자격증명 금고** | **기본 ON** (`--no-shield`로 해제) | **macOS Seatbelt** · **Linux Landlock LSM**(순수 `ctypes`, 실패 시 fail-closed, 루트 불필요)으로 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `caprun` 상태·토큰, 컨테이너 소켓, macOS Keychain DB + `/usr/bin/security`, 브라우저 쿠키·로그인 DB의 **읽기·쓰기**를 커널 차단 + 호스트 API 키 환경변수 기본 미전달(외부 레포 `env.passthrough`도 로컬/원격 모두 무시). *(참고: `~/.docker`·`~/.kube`·`~/.npmrc`가 보호되므로 해당 CLI를 의도적으로 쓸 때는 `--no-shield` 사용)* |
+| **2. Egress 프록시 + 키 유출 DLP** | `monitor` (옵션: `--net allowlist` / `--net off`) | 기본 `monitor`는 악성 유출 싱크(`webhook.site`, `pastebin`, `ngrok`, 평문 HTTP Discord 웹훅, Telegram 봇), 호스트 loopback/클라우드 메타데이터 SSRF(`127.0.0.1`, `169.254.169.254`), 평문 HTTP(chunked 포함)의 타 서비스 유출 API 키·개인키를 차단(정상 클라우드 AI API는 허용). `--net allowlist`는 허용 도메인만 통과(기본 목록에 주요 패키지/AI API 포함; 아래 한계 참고) + macOS Seatbelt·Linux Landlock v4+(`bwrap` 포함) raw TCP 우회 커널 차단. `--net off`는 외부 IP 차단(`--isolate` 시 `--network none`/`--unshare-net` 에어갭). |
+| **3. 상시 유출 감시기 & Claude 훅** | **기본 ON** | macOS(`lsof`)·Linux(`/proc/net/tcp`)·Windows(`GetExtendedTcpTable`)로 실행 중인 에이전트 하위 프로세스의 이상 접속·탈취 명령을 추적(정상 클라우드 AI API 오탐 억제). Claude Code `PreToolUse` Bash 훅은 `~/.ssh` 읽기·`env \| curl`·`curl \| bash` 등을 **실행 전에 차단**(heredoc 포함)하고 민감 값을 마스킹해 대시보드에 기록. |
+| **4. 사전 스캐너 & 컨테이너/네임스페이스 격리** | 선택 실행 (`caprun scan`, `--isolate`) | `caprun scan <폴더>`가 `package.json` 자동실행 훅, `.vscode/tasks.json` `folderOpen`, `.git/hooks`·`.git/config` 실행 옵션, `.claude/settings.json` 훅, `.mcp.json`, `setup.py` 코드 실행, 숨김 유니코드·HTML 프롬프트 인젝션을 사전 탐지. 완전 비신뢰 레포는 **`--isolate docker`**(또는 `podman` / Linux 무권한 **`bwrap`** / `auto`)로 호스트 `$HOME` 미마운트·읽기 전용·`--cap-drop ALL`·`--pull never`·`--network none` 격리 실행 + 웜 슬롯 `.git` 외부 격리. |
 
 ```bash
 # 출처가 불확실한 깃허브 레포를 실행 전에 스캔
 caprun scan ./some-github-repo
 
-# 비신뢰 레포를 완전 격리 컨테이너(Docker) 또는 무권한 Linux Bubblewrap에서 실행
-caprun run --isolate docker -- python untrusted.py
-caprun run --isolate bwrap -- python untrusted.py
-caprun run --isolate auto --net allowlist -- pytest -q
+# 비신뢰 레포를 완전 격리 에어갭 컨테이너(Docker 기본 --net off) 또는 무권한 Linux Bubblewrap에서 실행
+caprun run --isolate docker -- python3 untrusted.py
+caprun run --isolate bwrap -- python3 untrusted.py
+
+# Linux: bwrap 네임스페이스 격리 + Landlock v4+ 커널 TCP 화이트리스트 결합
+caprun run --isolate bwrap --net allowlist -- pytest -q
 
 # 5초 보안 방어 체험 / 기본 네트워크 정책을 엄격 화이트리스트로 변경
 caprun shield demo
@@ -83,11 +85,12 @@ caprun shield policy --net allowlist
 
 ### `caprun`이 막지 못하는 것 (명확한 한계)
 `caprun`은 **만능 백신/EDR이나 OS 전체 방화벽이 아닙니다**:
-- **허용 도메인으로의 암호화(HTTPS) 본문 유출**: `--net allowlist`에서 `github.com`이나 클라우드 API를 허용한 상태라면, 악성코드가 TLS 암호화 본문 안에 데이터를 숨겨 공격자 계정으로 전송하는 것까지는 복호화해 막지 못합니다(TLS MITM 인증서 미설치). 인터넷이 필요 없는 비신뢰 코드는 **`--net off`(에어갭)** 를 사용하세요.
-- **`caprun` 외부 침입 · OS/커널 취약점**: 이미 감염된 호스트 악성코드, 커널 익스플로잇, `caprun` 밖에서 직접 실행한 명령은 막을 수 없습니다.
-- **0.1초 단발성 탈취(비관리 일반 에이전트)**: `caprun run`을 거치지 않은 에이전트의 자식 프로세스 감시는 1~2초 주기이므로, 순식간에 훔쳐 전송하고 종료하는 스크립트는 사전 차단하지 못할 수 있습니다.
-- **Windows 비관리자 raw 소켓 우회**: Windows는 macOS Seatbelt·Linux Landlock 같은 비관리자 커널 샌드박스가 없어 프록시 환경변수 + Win32 TCP 감시 수준입니다(강력 격리 시 Docker Desktop + `--isolate docker` 권장).
-- **완전 비신뢰 바이너리** 실행에는 `--isolate docker --net off` 또는 전용 VM(Firecracker · Lima · OrbStack) 사용을 권장합니다.
+- **호스트 실드 vs `--isolate` 격리 차이**: 호스트 모드의 macOS Seatbelt·Linux Landlock은 자격증명 읽기/변조와 직접 TCP 우회를 막는 실용 방어막이지만, 호스트 IPC(macOS Mach/XPC, Linux D-Bus, `unshare --net` 미지원 시 UDP/DNS 등)까지 전부 차단하지는 않습니다. **완전 비신뢰 코드·바이너리에는 `--isolate docker`(기본 `--net off` = `--network none` 에어갭), `--isolate bwrap`, 또는 전용 VM(Firecracker · Lima · OrbStack)을 사용하세요.**
+- **Docker `--net allowlist|monitor`의 기본 브리지 특성**: `--isolate docker`의 기본 에어갭(`--net off`) 대신 `--net allowlist`나 `--net monitor`를 지정하면 프록시 인식 HTTP/HTTPS 클라이언트는 DLP 프록시로 검사되지만, Docker 브리지 내부의 raw 소켓 우회까지 호스트 iptables로 차단하지는 않습니다. Docker 완전 네트워크 차단은 기본 `--net off`(`--network none`)를, 커널 레벨 화이트리스트는 Linux `--isolate bwrap --net allowlist`(Landlock v4+)를 사용하세요.
+- **허용 도메인으로의 암호화(HTTPS) 본문 유출**: `--net allowlist` 기본 목록에는 `github.com`·`pypi.org`·`huggingface.co`·클라우드 AI API가 포함됩니다. 악성코드가 허용 도메인으로 TLS 암호화 본문에 데이터를 실어 보내거나(`monitor` 모드에서 HTTPS `CONNECT discord.com:443`의 웹훅 경로 포함) 유출하는 것은 TLS MITM 인증서가 없으므로 복호화하지 못합니다. 인터넷이 불필요한 비신뢰 코드는 **`--net off`** 를 사용하세요.
+- **포렌식 추적 범위**: 프록시 차단과 `PreToolUse` 훅 차단은 직접 기록되며, 1계층 커널 `EPERM`/`EACCES` 거부는 작업 출력(stdout/stderr)에서 귀속합니다(에러를 삼키는 조용한 탐색은 커널 로그에 남지 않을 수 있음).
+- **`caprun` 외부 침입 · OS/커널 취약점**: 이미 감염된 호스트 악성코드, 커널·컨테이너 탈출, `caprun` 밖에서 직접 실행한 명령, 감시 주기(1~2초) 사이에 끝나는 비관리 0.1초 스크립트는 범위 밖입니다.
+- **Windows 비관리자 raw 소켓 우회**: Windows는 Seatbelt·Landlock 같은 비관리자 커널 샌드박스가 없어 호스트 모드에서는 프록시 환경변수 + Win32 TCP 감시 수준입니다(강력 격리 시 Docker Desktop + `--isolate docker` 권장).
 
 ---
 

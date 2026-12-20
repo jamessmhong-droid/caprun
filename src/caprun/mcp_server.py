@@ -20,6 +20,7 @@ from . import __version__
 from .cli import find_indexed_job_target, record_job_target
 from .config import (
     ConfigError,
+    _targets_map,
     get_presets,
     get_shield_policy,
     load_effective_config,
@@ -42,7 +43,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "name": "run_job",
         "description": (
             "Submit a resource-capped build, test, backtest, or GPU job to the shared caprun queue. "
-            "Contract: (1) Runs in an isolated snapshot copy of `cwd` (does not edit your working tree); "
+            "Contract: (1) Runs in an isolated snapshot copy of Git repo `cwd` (non-Git local dirs run in-place); "
             "(2) If `detached: true`, call `wait_job` instead of re-submitting; "
             "(3) Check `state` (`succeeded`/`failed`/`oom_killed`) even when `isError` is false."
         ),
@@ -276,7 +277,20 @@ def handle_tool_call(
 
     target_arg = arguments.get("target")
     if target_arg:
-        target_alias, target_uri = resolve_target(str(target_arg), cfg)
+        raw_t = str(target_arg).strip()
+        user_tmap = _targets_map(cfg)
+        allowed_aliases = {"local", default_target_alias} | set(user_tmap.keys())
+        allowed_uris = {"local", default_target_uri} | set(user_tmap.values())
+        # Never allow an untrusted/prompt-injected MCP agent to redirect SSH to arbitrary external hosts!
+        if raw_t not in allowed_aliases and raw_t not in allowed_uris:
+            return {
+                "ok": False,
+                "error": (
+                    f"Untrusted MCP target {raw_t!r} rejected. "
+                    f"Only 'local' or configured [targets] aliases ({sorted(allowed_aliases)}) are allowed via MCP."
+                ),
+            }
+        target_alias, target_uri = resolve_target(raw_t, cfg)
     elif name in ("wait_job", "get_logs", "cancel_job") and isinstance(arguments.get("job_id"), str):
         # Auto-resolve target from local job index when omitted on follow-up calls!
         hit = find_indexed_job_target(arguments["job_id"])
@@ -404,9 +418,30 @@ def handle_tool_call(
         req_iso = str(arguments.get("isolate") or "").strip().lower()
         if req_iso not in ("host", "auto", "container", "docker", "podman", "bwrap"):
             req_iso = ""
-        # Never allow an agent to downgrade a user-enforced container/bwrap default back to host
-        eff_iso = shield_pol["isolate"] if (shield_pol["isolate"] and shield_pol["isolate"] != "host" and req_iso in ("", "host")) else (req_iso or shield_pol["isolate"] or "host")
-        eff_img = str(arguments.get("image") or shield_pol["docker_image"] or "").strip()
+        # Never allow an agent to downgrade a user-enforced container/bwrap default back to host or auto
+        user_iso = shield_pol["isolate"] or ""
+        if user_iso and user_iso != "host":
+            if req_iso in ("", "host", "auto") or (user_iso in ("docker", "podman", "container") and req_iso == "bwrap"):
+                eff_iso = user_iso
+            else:
+                eff_iso = req_iso
+        else:
+            eff_iso = req_iso or "host"
+        req_img = str(arguments.get("image") or "").strip()
+        if shield_pol["docker_image"]:
+            # User pinned [shield].docker_image — agent cannot override it to pull arbitrary images!
+            eff_img = shield_pol["docker_image"]
+        elif req_img:
+            # Reject custom registry hostnames (e.g. attacker.example:443/img) from MCP agents
+            first_seg = req_img.split("/", 1)[0] if "/" in req_img else ""
+            if first_seg and ("." in first_seg or ":" in first_seg or first_seg == "localhost"):
+                return {
+                    "ok": False,
+                    "error": f"Custom registry image {req_img!r} is not allowed via MCP; configure [shield].docker_image in user config.",
+                }
+            eff_img = req_img
+        else:
+            eff_img = ""
         payload = {
             "job_id": client_job_id,
             "command": cmd_val,
@@ -439,6 +474,7 @@ def handle_tool_call(
             "extra_deny_paths": list(shield_pol["extra_deny_paths"]),
             "isolate_mode": eff_iso,
             "container_image": eff_img,
+            "enforce_policy_floor": True,
             "is_local": (target_uri == "local"),
             "clamp_cpu": bool(preset_name and arg_cpu is None),
             "clamp_mem": bool(preset_name and arg_mem is None),

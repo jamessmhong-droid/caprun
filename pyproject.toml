@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=77.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "caprun"
 version = "0.1.0"
-description = "Resource-capped job queue, warm slot runner, and live visibility board for parallel coding agents."
+description = "AI Agent Task Manager, Automatic Seatbelt, Data/API Exfiltration Shield, and Container Isolator for macOS, Windows, and Linux."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

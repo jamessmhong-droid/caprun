@@ -26,6 +26,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -2566,10 +2567,7 @@ _EXFIL_HOST_SUFFIXES: Tuple[str, ...] = (
 _EXFIL_PATH_HOSTS = frozenset({"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"})
 
 _DEFAULT_ALLOW_HOSTS: Tuple[str, ...] = (
-    "localhost",
-    "127.0.0.1",
-    "::1",
-    # Major Cloud AI APIs (allowed cleanly in allowlist mode)
+    # Major Cloud AI APIs (allowed cleanly in allowlist mode; loopback is NOT unconditionally allowed!)
     "api.anthropic.com",
     "api.openai.com",
     "generativelanguage.googleapis.com",
@@ -2604,20 +2602,19 @@ _DEFAULT_ALLOW_HOSTS: Tuple[str, ...] = (
     "static.rust-lang.org",
 )
 
-# Hosts where standard Authorization API keys are expected (private keys still blocked!)
-_TRUSTED_API_KEY_HOSTS = frozenset(
-    {
-        "api.anthropic.com",
-        "api.openai.com",
-        "generativelanguage.googleapis.com",
-        "aiplatform.googleapis.com",
-        "api.github.com",
-        "api.mistral.ai",
-        "api.x.ai",
-        "api.deepseek.com",
-        "huggingface.co",
-    }
-)
+# Provider-scoped API key exemptions: ONLY that provider's own key type is allowed to its official API host!
+# (Posting an Anthropic/OpenAI/AWS key to api.github.com or huggingface.co is STILL blocked!)
+_TRUSTED_HOST_KEY_LABELS: Dict[str, Tuple[str, ...]] = {
+    "api.anthropic.com": ("Anthropic API key",),
+    "api.openai.com": ("OpenAI API key",),
+    "generativelanguage.googleapis.com": ("Google AI / GCP API key",),
+    "aiplatform.googleapis.com": ("Google AI / GCP API key",),
+    "api.github.com": ("GitHub token",),
+    "huggingface.co": ("HuggingFace token",),
+}
+
+_PROXY_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
+_UNSHARE_NET_CACHE: Tuple[float, Optional[bool]] = (0.0, None)
 
 _SENSITIVE_HOME_REL_COMMON: Tuple[str, ...] = (
     ".ssh",
@@ -2639,6 +2636,12 @@ _SENSITIVE_HOME_REL_COMMON: Tuple[str, ...] = (
     ".config/1Password",
     ".config/rclone",
     ".config/sops",
+    ".config/caprun",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".orbstack",
+    ".colima",
 )
 
 _SENSITIVE_HOME_REL_MAC: Tuple[str, ...] = (
@@ -2763,7 +2766,11 @@ _LIVE_SEC_CACHE: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
 _LIVE_SEC_LOGGED: Dict[Tuple[int, str, str], float] = {}
 
 
-def _shield_sensitive_paths(extra_paths: Sequence[str] = ()) -> List[str]:
+def _shield_sensitive_paths(
+    extra_paths: Sequence[str] = (),
+    *,
+    state_root_dir: Optional[Path] = None,
+) -> List[str]:
     home = Path.home()
     rels: List[str] = list(_SENSITIVE_HOME_REL_COMMON)
     if sys.platform == "darwin":
@@ -2774,31 +2781,68 @@ def _shield_sensitive_paths(extra_paths: Sequence[str] = ()) -> List[str]:
         rels.extend(_SENSITIVE_HOME_REL_WIN)
     out: List[str] = []
     seen = set()
-    for rel in rels:
-        p = os.path.realpath(str(home / rel))
-        if p not in seen:
+
+    def _add_path(raw_p: str) -> None:
+        p = os.path.realpath(str(raw_p))
+        if p and p != "/" and p not in seen:
             seen.add(p)
             out.append(p)
+
+    for rel in rels:
+        _add_path(str(home / rel))
+
+    # Protect caprun's own state root internals (DB, UI bearer token, queued secrets, sandbox profiles, slot git dirs)
+    # without denying warm-slot worktrees under <state_root>/slots/!
+    sr = state_root_dir if state_root_dir is not None else state_root()
+    for sub in (
+        "state.db",
+        "state.db-wal",
+        "state.db-shm",
+        "ui-live.json",
+        "dispatcher.lock",
+        "security_hook_events.jsonl",
+        "sandbox_specs",
+        "jobs",
+        "slot_git",
+        "launch_tmp",
+    ):
+        _add_path(str(sr / sub))
+
+    # Protect container daemon UNIX sockets (AF_UNIX bypasses TCP/IP network blocks!)
+    if not IS_WINDOWS:
+        for sock_p in ("/var/run/docker.sock", "/run/docker.sock"):
+            if os.path.exists(sock_p):
+                _add_path(sock_p)
+        if hasattr(os, "getuid"):
+            uid_s = str(os.getuid())
+            for r_sock in (f"/run/user/{uid_s}/docker.sock", f"/run/user/{uid_s}/podman"):
+                if os.path.exists(r_sock):
+                    _add_path(r_sock)
+
     for raw in extra_paths or ():
         s = str(raw or "").strip()
         if not s:
             continue
         try:
-            p = os.path.realpath(str(Path(s).expanduser()))
-            if p not in seen:
-                seen.add(p)
-                out.append(p)
+            _add_path(str(Path(s).expanduser()))
         except (OSError, RuntimeError, ValueError):
             continue
     return out
 
 
-def _scan_text_for_secrets(text: str, *, allow_api_keys: bool = False) -> Optional[Tuple[str, str]]:
+def _scan_text_for_secrets(
+    text: str,
+    *,
+    allow_api_keys: bool = False,
+    allowed_labels: Sequence[str] = (),
+) -> Optional[Tuple[str, str]]:
     if not text:
         return None
+    exempt = set(allowed_labels or ())
     for label, pat in _SECRET_DLP_PATTERNS:
-        if allow_api_keys and label != "Private key material":
-            continue
+        if label != "Private key material":
+            if allow_api_keys or label in exempt:
+                continue
         m = pat.search(text)
         if m:
             raw = m.group(0)
@@ -2832,13 +2876,11 @@ def _is_host_allowlisted(host: str, allow_hosts: Sequence[str]) -> bool:
     h = host.strip().lower().rstrip(".")
     if not h:
         return False
-    if h in ("localhost", "127.0.0.1", "::1"):
-        return True
     for pat in _DEFAULT_ALLOW_HOSTS:
         if _host_matches_suffix(h, pat):
             return True
     for pat in allow_hosts or ():
-        p = str(pat or "").strip().lower()
+        p = str(pat or "").strip().lower().rstrip(".")
         if not p:
             continue
         if p.startswith("*.") or p.startswith("."):
@@ -2849,6 +2891,38 @@ def _is_host_allowlisted(host: str, allow_hosts: Sequence[str]) -> bool:
     return False
 
 
+def _is_host_explicitly_allowed(host: str, allow_hosts: Sequence[str]) -> bool:
+    """Return True ONLY if the user explicitly added this host/IP to allow_hosts."""
+    h = host.strip().lower().rstrip(".")
+    if not h:
+        return False
+    for pat in allow_hosts or ():
+        p = str(pat or "").strip().lower().rstrip(".")
+        if not p:
+            continue
+        if p.startswith("*.") or p.startswith("."):
+            if _host_matches_suffix(h, p):
+                return True
+        elif h == p:
+            return True
+    return False
+
+
+def _probe_linux_unshare_net() -> bool:
+    global _UNSHARE_NET_CACHE
+    if sys.platform != "linux":
+        return False
+    now_m = time.monotonic()
+    if _UNSHARE_NET_CACHE[1] is not None and (now_m - _UNSHARE_NET_CACHE[0]) < 60.0:
+        return bool(_UNSHARE_NET_CACHE[1])
+    ok = False
+    if shutil.which("unshare"):
+        rc_u, _, _ = _run_cmd(["unshare", "--user", "--net", "true"], env=_c_locale_env(), timeout=3.0)
+        ok = rc_u == 0
+    _UNSHARE_NET_CACHE = (now_m, ok)
+    return ok
+
+
 def _detect_linux_landlock_abi() -> int:
     if sys.platform != "linux":
         return 0
@@ -2857,6 +2931,7 @@ def _detect_linux_landlock_abi() -> int:
         return 0
     try:
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.syscall.restype = ctypes.c_long
         abi = int(libc.syscall(444, 0, 0, 1))  # SYS_landlock_create_ruleset, LANDLOCK_CREATE_RULESET_VERSION
         return abi if abi > 0 else 0
     except Exception:
@@ -2875,7 +2950,7 @@ def _detect_shield_enforcement() -> Dict[str, Any]:
         }
     if sys.platform == "linux":
         abi = _detect_linux_landlock_abi()
-        has_unshare = bool(shutil.which("unshare"))
+        has_unshare = _probe_linux_unshare_net()
         if abi >= 4:
             lbl = f"hard (Landlock v{abi} + Egress Proxy/DLP)"
             return {"os": "linux", "level": "hard", "label": lbl, "fs_vault": True, "net_kernel_block": True, "landlock_abi": abi}
@@ -2917,9 +2992,20 @@ def _detect_isolation_runtimes(*, use_cache: bool = True) -> Dict[str, Any]:
         exe = shutil.which(bin_name)
         if not exe:
             return {"installed": False, "ready": False, "version": "", "reason": f"{bin_name} not installed"}
-        rc, out, err = _run_cmd([exe, "info", "--format", "{{.ServerVersion}}"], env=_c_locale_env(), timeout=3.5)
-        if rc == 0 and out.strip():
+        fmt = "{{.Version.Version}}" if bin_name == "podman" else "{{.ServerVersion}}"
+        rc, out, err = _run_cmd([exe, "info", "--format", fmt], env=_c_locale_env(), timeout=3.5)
+        if rc == 0 and out.strip() and "<no value>" not in out:
             return {"installed": True, "ready": True, "version": out.strip().splitlines()[0][:40], "reason": ""}
+        if bin_name == "podman":
+            rc2, out2, err2 = _run_cmd([exe, "info", "--format", "json"], env=_c_locale_env(), timeout=3.5)
+            if rc2 == 0 and out2.strip().startswith("{"):
+                try:
+                    j = json.loads(out2)
+                    ver = str((j.get("version") or {}).get("Version") or "podman")[:40]
+                    return {"installed": True, "ready": True, "version": ver, "reason": ""}
+                except ValueError:
+                    pass
+            err = err2 or err
         msg = (err or out or "daemon unavailable").strip().splitlines()[0][:140]
         return {"installed": True, "ready": False, "version": "", "reason": msg}
 
@@ -2983,7 +3069,12 @@ def _detect_isolation_runtimes(*, use_cache: bool = True) -> Dict[str, Any]:
     return dict(res)
 
 
-def _resolve_isolate_runtime(requested: str, *, runtimes: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+def _resolve_isolate_runtime(
+    requested: str,
+    *,
+    runtimes: Optional[Dict[str, Any]] = None,
+    net_policy: str = "",
+) -> Tuple[str, str]:
     """Resolve isolate_mode -> (effective_mode, error_msg). effective_mode in {'host','docker','podman','bwrap'}."""
     mode = str(requested or "host").strip().lower()
     if mode not in VALID_ISOLATE_MODES:
@@ -2992,6 +3083,10 @@ def _resolve_isolate_runtime(requested: str, *, runtimes: Optional[Dict[str, Any
         return ("host", "")
     rt = runtimes if runtimes is not None else _detect_isolation_runtimes(use_cache=False)
     if mode == "auto":
+        # On Linux with --net allowlist, prefer bwrap + Landlock v4+ (enforces true kernel raw-socket lockdown)
+        # over Docker's default bridge (which only enforces HTTP_PROXY without netfilter rules).
+        if net_policy == "allowlist" and rt["bwrap"]["ready"] and _detect_linux_landlock_abi() >= 4:
+            return ("bwrap", "")
         return (str(rt.get("recommended") or "host"), "")
     if mode == "container":
         if rt["docker"]["ready"]:
@@ -3058,6 +3153,21 @@ def _detect_docker_bridge_ip(runtime: str) -> str:
     return "127.0.0.1"
 
 
+def _is_unsafe_isolated_mount(cwd_path: Path, state_root_dir: Optional[Path] = None) -> Optional[str]:
+    """Refuse bind-mounting /, $HOME, or any ancestor of sensitive vault paths as writable /workspace."""
+    cwd_real = os.path.realpath(str(cwd_path))
+    home_real = os.path.realpath(str(Path.home()))
+    if not cwd_real or cwd_real == "/" or cwd_real == os.path.splitdrive(cwd_real)[0] + os.sep:
+        return "Refusing to mount filesystem root ('/') into isolated sandbox; run from a project folder."
+    if cwd_real == home_real:
+        return "Refusing to mount your entire home directory (~) into isolated sandbox (would expose ~/.ssh & ~/.aws); run from a project folder."
+    # Check if cwd_real is an ancestor of any sensitive vault path (e.g. ~/.config)
+    for sp in _shield_sensitive_paths(state_root_dir=state_root_dir):
+        if sp == cwd_real or sp.startswith(cwd_real + os.sep):
+            return f"Refusing to mount {cwd_real} into isolated sandbox because it contains sensitive path {sp}; run from a project subfolder."
+    return None
+
+
 def _build_container_argv(
     *,
     runtime: str,
@@ -3074,11 +3184,12 @@ def _build_container_argv(
     proxy_auth_token: str,
     secret_env_keys: Sequence[str],
 ) -> Tuple[List[str], Dict[str, str]]:
-    """Build hardened ephemeral docker/podman CLI argv + extra env for safe `-e KEY` secret forwarding."""
+    """Build hardened ephemeral docker/podman CLI argv + extra_env (keeps proxy tokens & secrets out of argv/ps!)."""
     exe = shutil.which(runtime) or runtime
     cname = f"caprun-{job_id}"
     cwd_real = os.path.realpath(str(exec_cwd))
     art_real = os.path.realpath(str(artifacts_dir))
+    extra_env: Dict[str, str] = {}
 
     argv: List[str] = [
         exe,
@@ -3109,25 +3220,35 @@ def _build_container_argv(
             argv.extend(["--user", f"{uid_i}:{gid_i}"])
 
     if net_policy == "off":
-        argv.extend(["--network", "none"])
+        argv.extend(["--network", "none", "--pull", "never"])
     elif net_policy in ("allowlist", "monitor") and proxy_port > 0:
         if sys.platform == "linux" and runtime == "docker":
             argv.extend(["--add-host", "host.docker.internal:host-gateway"])
         p_host = "host.containers.internal" if runtime == "podman" else "host.docker.internal"
         auth_prefix = f"caprun:{proxy_auth_token}@" if proxy_auth_token else ""
         p_url = f"http://{auth_prefix}{p_host}:{int(proxy_port)}"
+        # Pass proxy URLs via child env + key-only `-e KEY` so proxy_auth_token NEVER appears in host `ps` argv!
         for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-            argv.extend(["-e", f"{pk}={p_url}"])
+            extra_env[pk] = p_url
+            argv.extend(["-e", pk])
         argv.extend(["-e", "NO_PROXY=localhost,127.0.0.1,::1", "-e", "no_proxy=localhost,127.0.0.1,::1"])
+
+    if "," not in cwd_real and "," not in art_real:
+        argv.extend(
+            [
+                "--mount",
+                f"type=bind,source={cwd_real},target=/workspace",
+                "--mount",
+                f"type=bind,source={art_real},target=/caprun-artifacts",
+            ]
+        )
+    else:
+        argv.extend(["-v", f"{cwd_real}:/workspace:rw", "-v", f"{art_real}:/caprun-artifacts:rw"])
 
     argv.extend(
         [
-            "-v",
-            f"{cwd_real}:/workspace:rw",
             "-w",
             "/workspace",
-            "-v",
-            f"{art_real}:/caprun-artifacts:rw",
             "-e",
             "HOME=/home/caprun",
             "-e",
@@ -3150,7 +3271,7 @@ def _build_container_argv(
         argv.extend(["/bin/sh", "-c", str(cmd_arg)])
     else:
         argv.extend([str(c) for c in cmd_arg])
-    return (argv, {})
+    return (argv, extra_env)
 
 
 def _build_bwrap_argv(
@@ -3167,16 +3288,22 @@ def _build_bwrap_argv(
     art_real = os.path.realpath(str(artifacts_dir))
     argv: List[str] = [bw] + _bwrap_sys_mount_args()
 
-    # Mount read-only toolchain path ONLY if executable lives under user's ~/.local (NEVER mounts $HOME or .ssh!)
+    # Mount ONLY narrow read-only toolchain subdirs if executable lives there (NEVER mounts $HOME, ~/.local/state, or keyrings!)
     home_real = os.path.realpath(str(Path.home()))
     first_exe = ""
     if not shell and isinstance(cmd_arg, list) and cmd_arg:
         first_exe = str(cmd_arg[0])
     if first_exe and os.path.isabs(first_exe):
         exe_real = os.path.realpath(first_exe)
-        local_prefix = os.path.join(home_real, ".local")
-        if exe_real.startswith(local_prefix + "/"):
-            argv.extend(["--ro-bind", local_prefix, local_prefix])
+        narrow_prefixes = (
+            os.path.join(home_real, ".local", "bin"),
+            os.path.join(home_real, ".local", "share", "uv", "python"),
+            os.path.join(home_real, ".local", "share", "uv", "tools"),
+            os.path.join(home_real, ".local", "pipx", "venvs"),
+        )
+        for npref in narrow_prefixes:
+            if exe_real.startswith(npref + "/") and os.path.isdir(npref):
+                argv.extend(["--ro-bind", npref, npref])
 
     argv.extend(
         [
@@ -3321,6 +3448,9 @@ def _build_macos_seatbelt_profile(
     shield_enabled: bool,
     net_policy: str,
     proxy_port: int,
+    artifacts_dir: Optional[Path] = None,
+    exec_cwd: Optional[Path] = None,
+    state_root_dir: Optional[Path] = None,
 ) -> str:
     lines = ["(version 1)", "(allow default)"]
     if shield_enabled:
@@ -3329,25 +3459,50 @@ def _build_macos_seatbelt_profile(
             if not rp or rp == "/":
                 continue
             esc = _sbpl_escape(rp)
-            lines.append(f'(deny file-read* (subpath "{esc}"))')
+            # Deny BOTH reads and writes (stops credential reads, `mv ~/.aws`, authorized_keys backdoors, & state DB tampering!)
+            lines.append(f'(deny file-read* file-write* (subpath "{esc}"))')
+        # Block macOS persistence targets (LaunchAgents & ~/.local/bin) & Keychain CLI XPC extraction
+        home = Path.home()
+        for wp in (home / "Library" / "LaunchAgents", home / ".local" / "bin"):
+            wrp = os.path.realpath(str(wp))
+            if wrp and wrp != "/":
+                lines.append(f'(deny file-write* (subpath "{_sbpl_escape(wrp)}"))')
+        lines.append('(deny process-exec (literal "/usr/bin/security"))')
+        # Block container daemon UNIX sockets
+        for sock_p in ("/var/run/docker.sock", "/run/docker.sock", str(home / ".orbstack"), str(home / ".colima")):
+            srp = os.path.realpath(sock_p)
+            if srp and srp != "/":
+                lines.append(f'(deny network-outbound (remote unix-socket (subpath "{_sbpl_escape(srp)}")))')
+        # Carve out ONLY this job's dedicated artifacts dir & per-job scratch workdir (last matching rule wins in SBPL!)
+        if artifacts_dir is not None:
+            arp = os.path.realpath(str(artifacts_dir))
+            if arp and arp != "/":
+                lines.append(f'(allow file-read* file-write* (subpath "{_sbpl_escape(arp)}"))')
+        if exec_cwd is not None and state_root_dir is not None:
+            erp = os.path.realpath(str(exec_cwd))
+            jobs_rp = os.path.realpath(str(state_root_dir / "jobs"))
+            if erp and jobs_rp and erp.startswith(jobs_rp + os.sep) and erp.endswith(os.sep + "work"):
+                lines.append(f'(allow file-read* file-write* (subpath "{_sbpl_escape(erp)}"))')
     if net_policy == "off":
         lines.append('(deny network-outbound (remote ip "*:*"))')
-    elif net_policy == "allowlist" and proxy_port > 0:
+    elif net_policy == "allowlist":
+        # Fail-closed: always deny remote IP egress; ONLY permit localhost:<proxy_port> when proxy is active!
         lines.append('(deny network-outbound (remote ip "*:*"))')
-        lines.append(f'(allow network-outbound (remote ip "localhost:{int(proxy_port)}"))')
+        if proxy_port > 0:
+            lines.append(f'(allow network-outbound (remote ip "localhost:{int(proxy_port)}"))')
     return "\n".join(lines) + "\n"
 
 
 def _apply_linux_landlock(
     deny_paths: Sequence[str],
     exec_cwd: Path,
-    job_dir: Path,
+    artifacts_dir: Path,
     *,
     shield_enabled: bool,
     net_policy: str,
     proxy_port: int,
 ) -> None:
-    """Apply Linux Landlock LSM filesystem + TCP connect restrictions inside child preexec_fn."""
+    """Apply Linux Landlock LSM filesystem + TCP connect restrictions inside child preexec_fn (fail-closed!)."""
     abi = _detect_linux_landlock_abi()
     if abi <= 0:
         return
@@ -3357,6 +3512,8 @@ def _apply_linux_landlock(
         return
 
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    libc.prctl.restype = ctypes.c_int
     SYS_CREATE = 444
     SYS_ADD = 445
     SYS_RESTRICT = 446
@@ -3364,25 +3521,40 @@ def _apply_linux_landlock(
     LANDLOCK_RULE_PATH_BENEATH = 1
     LANDLOCK_RULE_NET_PORT = 2
 
-    FS_ALL_V1 = (1 << 13) - 1
+    FS_ALL = (1 << 13) - 1
+    if abi >= 2:
+        FS_ALL |= 1 << 13  # LANDLOCK_ACCESS_FS_REFER (allows cross-directory rename/link!)
+    if abi >= 3:
+        FS_ALL |= 1 << 14  # LANDLOCK_ACCESS_FS_TRUNCATE (blocks truncate(2) on vault files!)
     FS_FILE_RWX = (1 << 0) | (1 << 1) | (1 << 2)  # EXECUTE | WRITE_FILE | READ_FILE
+    if abi >= 3:
+        FS_FILE_RWX |= 1 << 14  # TRUNCATE
     NET_CONNECT_TCP = 1 << 1
 
-    handled_fs = FS_ALL_V1 if need_fs else 0
+    handled_fs = FS_ALL if need_fs else 0
     handled_net = NET_CONNECT_TCP if need_net else 0
 
     if abi >= 4:
-        attr_buf = ctypes.create_string_buffer(struct.pack("<QQ", handled_fs, handled_net))
+        raw_attr = struct.pack("<QQ", handled_fs, handled_net)
     else:
-        attr_buf = ctypes.create_string_buffer(struct.pack("<Q", handled_fs))
+        raw_attr = struct.pack("<Q", handled_fs)
+    attr_buf = ctypes.create_string_buffer(raw_attr, len(raw_attr))
 
-    rfd = int(libc.syscall(SYS_CREATE, ctypes.byref(attr_buf), len(attr_buf), 0))
+    rfd = int(libc.syscall(SYS_CREATE, ctypes.byref(attr_buf), len(raw_attr), 0))
     if rfd < 0:
-        return
+        err_no = ctypes.get_errno()
+        raise RuntimeError(f"landlock_create_ruleset failed (errno={err_no})")
 
     try:
         if need_fs:
-            deny_real = {os.path.realpath(p) for p in deny_paths if p}
+            deny_real = {os.path.realpath(p) for p in deny_paths if p and os.path.realpath(p) != "/"}
+
+            def _is_denied(path_s: str) -> bool:
+                for dp in deny_real:
+                    if path_s == dp or path_s.startswith(dp + "/"):
+                        return True
+                return False
+
             # Compute ancestor dirs that must be split so denied subpaths are excluded while siblings stay allowed
             split_dirs = set()
             for dp in deny_real:
@@ -3402,18 +3574,27 @@ def _apply_linux_landlock(
                 try:
                     for ent in os.scandir(sd):
                         ep = os.path.realpath(ent.path)
-                        if ep in deny_real or ep in split_dirs or ep in seen_allow:
+                        if not ep or _is_denied(ep) or ep in split_dirs or ep in seen_allow:
                             continue
                         seen_allow.add(ep)
                         allow_entries.append(ep)
                 except OSError:
                     continue
 
-            for extra in (str(exec_cwd), str(job_dir), "/tmp"):
-                ep = os.path.realpath(extra)
-                if ep and ep not in deny_real and ep not in split_dirs and ep not in seen_allow and os.path.exists(ep):
-                    seen_allow.add(ep)
-                    allow_entries.append(ep)
+            # Allow /tmp (if not denied/split) plus this job's exec_cwd & dedicated artifacts_dir ONLY (NEVER job_dir!)
+            tmp_ep = os.path.realpath("/tmp")
+            if tmp_ep and not _is_denied(tmp_ep) and tmp_ep not in split_dirs and tmp_ep not in seen_allow and os.path.exists(tmp_ep):
+                seen_allow.add(tmp_ep)
+                allow_entries.append(tmp_ep)
+            cwd_ep = os.path.realpath(str(exec_cwd))
+            if cwd_ep and cwd_ep not in split_dirs and cwd_ep not in seen_allow and os.path.exists(cwd_ep):
+                if (not _is_denied(cwd_ep)) or cwd_ep.endswith("/work"):
+                    seen_allow.add(cwd_ep)
+                    allow_entries.append(cwd_ep)
+            art_ep = os.path.realpath(str(artifacts_dir))
+            if art_ep and art_ep not in seen_allow and os.path.isdir(art_ep):
+                seen_allow.add(art_ep)
+                allow_entries.append(art_ep)
 
             o_path = getattr(os, "O_PATH", 0x200000) | getattr(os, "O_CLOEXEC", 0x80000)
             for ap in allow_entries:
@@ -3422,18 +3603,27 @@ def _apply_linux_landlock(
                 except OSError:
                     continue
                 try:
-                    acc = FS_ALL_V1 if os.path.isdir(ap) else FS_FILE_RWX
-                    pb_buf = ctypes.create_string_buffer(struct.pack("<Qi", acc, fd))
+                    acc = FS_ALL if os.path.isdir(ap) else FS_FILE_RWX
+                    raw_pb = struct.pack("<Qi", acc, fd)
+                    pb_buf = ctypes.create_string_buffer(raw_pb, len(raw_pb))
                     libc.syscall(SYS_ADD, rfd, LANDLOCK_RULE_PATH_BENEATH, ctypes.byref(pb_buf), 0)
                 finally:
                     os.close(fd)
 
-        if need_net and net_policy == "allowlist" and proxy_port > 0:
-            np_buf = ctypes.create_string_buffer(struct.pack("<QQ", NET_CONNECT_TCP, int(proxy_port)))
-            libc.syscall(SYS_ADD, rfd, LANDLOCK_RULE_NET_PORT, ctypes.byref(np_buf), 0)
+        if need_net and net_policy == "allowlist":
+            if proxy_port <= 0:
+                raise RuntimeError("Landlock allowlist mode requires active proxy_port (fail-closed)")
+            raw_np = struct.pack("<QQ", NET_CONNECT_TCP, int(proxy_port))
+            np_buf = ctypes.create_string_buffer(raw_np, len(raw_np))
+            rc_np = int(libc.syscall(SYS_ADD, rfd, LANDLOCK_RULE_NET_PORT, ctypes.byref(np_buf), 0))
+            if rc_np < 0:
+                raise RuntimeError(f"landlock_add_rule(NET_PORT) failed (errno={ctypes.get_errno()})")
 
-        if int(libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) == 0:
-            libc.syscall(SYS_RESTRICT, rfd, 0)
+        if int(libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != 0:
+            raise RuntimeError(f"prctl(PR_SET_NO_NEW_PRIVS) failed (errno={ctypes.get_errno()})")
+        rc_r = int(libc.syscall(SYS_RESTRICT, rfd, 0))
+        if rc_r < 0:
+            raise RuntimeError(f"landlock_restrict_self failed (errno={ctypes.get_errno()})")
     finally:
         os.close(rfd)
 
@@ -3550,6 +3740,7 @@ class _EgressGuardProxy:
         self.port = int(self._sock.getsockname()[1])
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._accept_loop, daemon=True, name="caprun-egress-proxy")
+        self._conn_sem = threading.BoundedSemaphore(64)
         self.blocked_count = 0
         self._lock = threading.Lock()
 
@@ -3581,6 +3772,7 @@ class _EgressGuardProxy:
             cmdline = self.command_display
         if not pname and cmdline:
             pname = _strip_exe_name(cmdline.split()[0])
+        conn: Optional[sqlite3.Connection] = None
         try:
             conn = open_db(self.root)
             log_security_event(
@@ -3604,9 +3796,14 @@ class _EgressGuardProxy:
                 agent_name=self.agent_name,
                 job_id=self.job_id,
             )
-            conn.close()
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _accept_loop(self) -> None:
         while not self._stop.is_set():
@@ -3617,18 +3814,30 @@ class _EgressGuardProxy:
             except OSError:
                 break
             cport = int(addr[1]) if addr and len(addr) >= 2 else 0
+            if not self._conn_sem.acquire(blocking=False):
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                continue
             threading.Thread(
-                target=self._handle_client,
+                target=self._handle_client_guarded,
                 args=(client, cport),
                 daemon=True,
             ).start()
 
-    def _send_blocked(self, client: socket.socket, reason: str) -> None:
+    def _handle_client_guarded(self, client: socket.socket, client_port: int) -> None:
+        try:
+            self._handle_client(client, client_port)
+        finally:
+            self._conn_sem.release()
+
+    def _send_blocked(self, client: socket.socket, reason: str, *, status: str = "403 Forbidden") -> None:
         body = f"Blocked by caprun Security Shield: {reason}\n".encode("utf-8")
         resp = (
-            b"HTTP/1.1 403 Forbidden\r\n"
-            b"Content-Type: text/plain; charset=utf-8\r\n"
-            b"X-Caprun-Shield: blocked\r\n"
+            f"HTTP/1.1 {status}\r\n".encode("ascii")
+            + b"Content-Type: text/plain; charset=utf-8\r\n"
+            + b"X-Caprun-Shield: blocked\r\n"
             + f"Content-Length: {len(body)}\r\n".encode("ascii")
             + b"Connection: close\r\n\r\n"
             + body
@@ -3638,18 +3847,111 @@ class _EgressGuardProxy:
         except OSError:
             pass
 
-    def _check_destination(self, host: str, port: int, path: str = "") -> Tuple[bool, str, str]:
+    def _validate_destination_policy(self, host: str, port: int, path: str = "") -> Tuple[bool, str, str]:
+        """Validate host syntax, exfil sinks, secret-in-hostname, and allowlist BEFORE any DNS query."""
+        clean_h = str(host or "").strip()
+        if (
+            not clean_h
+            or not _PROXY_HOST_RE.fullmatch(clean_h)
+            or "\x00" in clean_h
+            or port <= 0
+            or port > 65535
+        ):
+            return (False, "egress_blocked", f"Malformed destination host/port ({clean_h!r}:{port})")
         if self.net_policy == "off":
             return (False, "egress_blocked", "Outbound network disabled (--net off)")
-        exfil_reason = _is_exfil_destination(host, path)
+        exfil_reason = _is_exfil_destination(clean_h, path)
         if exfil_reason:
             return (False, "egress_blocked", exfil_reason)
-        sec_host = _scan_text_for_secrets(host, allow_api_keys=False)
+        sec_host = _scan_text_for_secrets(clean_h, allow_api_keys=False)
         if sec_host:
             return (False, "secret_exfil", f"Leaked {sec_host[0]} ({sec_host[1]}) in destination hostname")
-        if self.net_policy == "allowlist" and not _is_host_allowlisted(host, self.allow_hosts):
-            return (False, "egress_blocked", f"Host '{host}' is not in allowlist (--net allowlist)")
+        if self.net_policy == "allowlist" and not _is_host_allowlisted(clean_h, self.allow_hosts):
+            return (False, "egress_blocked", f"Host '{clean_h}' is not in allowlist (--net allowlist)")
         return (True, "", "")
+
+    def _resolve_and_vet_ip(self, host: str, port: int) -> Tuple[bool, str, str, Any]:
+        """Resolve destination ONCE and vet every IP (blocks loopback, IMDS, private LAN & DNS rebinding)."""
+        clean_h = str(host or "").strip()
+        explicit_ok = _is_host_explicitly_allowed(clean_h, self.allow_hosts)
+        try:
+            infos = socket.getaddrinfo(clean_h, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            return (False, "egress_blocked", f"Could not resolve destination '{clean_h}': {exc}", None)
+        if not infos:
+            return (False, "egress_blocked", f"No addresses resolved for '{clean_h}'", None)
+
+        chosen = None
+        for af, socktype, proto, _canon, sa in infos:
+            ip_s = sa[0]
+            try:
+                ip_obj = ipaddress.ip_address(ip_s)
+            except ValueError:
+                return (False, "egress_blocked", f"Invalid resolved IP {ip_s!r} for '{clean_h}'", None)
+            if ip_obj.is_unspecified or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved:
+                return (False, "egress_blocked", f"Blocked link-local/metadata/reserved IP ({ip_s}) for '{clean_h}'", None)
+            is_cgnat = ip_obj.version == 4 and (int(ip_obj) & 0xFFC00000) == 0x64400000
+            if (ip_obj.is_loopback or ip_obj.is_private or is_cgnat) and not explicit_ok:
+                return (
+                    False,
+                    "egress_blocked",
+                    f"Blocked host loopback/private IP ({ip_s}) via egress proxy (add explicit --allow-host if intended)",
+                    None,
+                )
+            if chosen is None:
+                chosen = (af, socktype, proto, sa)
+        return (True, "", "", chosen)
+
+    def _connect_resolved(self, chosen: Any, timeout: float = 10.0) -> socket.socket:
+        af, socktype, proto, sa = chosen
+        sock = socket.socket(af, socktype, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(sa)
+            return sock
+        except Exception:
+            sock.close()
+            raise
+
+    def _read_chunked_body(self, client: socket.socket, initial: bytes, max_bytes: int = 262144) -> Tuple[bytes, bytes]:
+        """Decode HTTP/1.1 Transfer-Encoding: chunked into (decoded_for_dlp, raw_wire_bytes) up to max_bytes."""
+        raw_buf = initial
+        decoded = bytearray()
+        pos = 0
+
+        def _ensure(need_crlf_at: int) -> bool:
+            nonlocal raw_buf
+            while len(raw_buf) < need_crlf_at and len(raw_buf) < max_bytes + 8192:
+                chunk = client.recv(8192)
+                if not chunk:
+                    return False
+                raw_buf += chunk
+            return len(raw_buf) >= need_crlf_at
+
+        while True:
+            while b"\r\n" not in raw_buf[pos:]:
+                if len(raw_buf) >= max_bytes + 8192:
+                    raise ValueError("chunked body exceeds inspection limit")
+                chunk = client.recv(8192)
+                if not chunk:
+                    raise ValueError("truncated chunked header")
+                raw_buf += chunk
+            eol = raw_buf.index(b"\r\n", pos)
+            size_tok = raw_buf[pos:eol].split(b";", 1)[0].strip()
+            csize = int(size_tok, 16)
+            if csize < 0 or len(decoded) + csize > max_bytes:
+                raise ValueError("invalid or oversized chunk")
+            pos = eol + 2
+            if csize == 0:
+                if not _ensure(pos + 2):
+                    raise ValueError("truncated chunked terminator")
+                pos += 2
+                break
+            if not _ensure(pos + csize + 2):
+                raise ValueError("truncated chunk payload")
+            decoded.extend(raw_buf[pos : pos + csize])
+            pos += csize + 2
+        return (bytes(decoded), raw_buf[:pos])
 
     def _relay(self, a: socket.socket, b: socket.socket) -> None:
         a.setblocking(False)
@@ -3725,30 +4027,44 @@ class _EgressGuardProxy:
                     try:
                         port = int(p_part)
                     except ValueError:
-                        port = 443
+                        port = 0
                 else:
                     host, port = target_uri.strip("[]"), 443
-                allowed, cat, reason = self._check_destination(host, port)
+                allowed, cat, reason = self._validate_destination_policy(host, port)
                 if not allowed:
                     self._record_block(client_port=client_port, category=cat, target=f"{host}:{port}", detail=reason)
                     self._send_blocked(client, reason)
                     return
-                upstream = socket.create_connection((host, port), timeout=10.0)
+                ok_ip, cat_ip, reason_ip, chosen = self._resolve_and_vet_ip(host, port)
+                if not ok_ip:
+                    self._record_block(client_port=client_port, category=cat_ip, target=f"{host}:{port}", detail=reason_ip)
+                    self._send_blocked(client, reason_ip)
+                    return
+                upstream = self._connect_resolved(chosen, timeout=10.0)
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 if rest:
                     upstream.sendall(rest)
                 self._relay(client, upstream)
                 return
 
-            # Plain HTTP proxy request
+            # Plain HTTP proxy request — reject dual Transfer-Encoding + Content-Length (smuggling guard!)
+            has_te = "transfer-encoding" in hdr_map
+            has_cl = "content-length" in hdr_map
+            if has_te and has_cl:
+                self._send_blocked(client, "Ambiguous Content-Length + Transfer-Encoding rejected", status="400 Bad Request")
+                return
+
             parsed = urllib.parse.urlsplit(target_uri)
             host = parsed.hostname or hdr_map.get("host", "").split(":")[0]
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            try:
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            except ValueError:
+                port = 0
             req_path = parsed.path or "/"
             if parsed.query:
                 req_path += "?" + parsed.query
 
-            allowed, cat, reason = self._check_destination(host, port, req_path)
+            allowed, cat, reason = self._validate_destination_policy(host, port, req_path)
             if not allowed:
                 self._record_block(
                     client_port=client_port,
@@ -3759,29 +4075,42 @@ class _EgressGuardProxy:
                 self._send_blocked(client, reason)
                 return
 
-            # Read request body up to 256KB for active Secret DLP inspection
+            # Read request body up to 256KB for active Secret DLP inspection (BEFORE DNS lookup!)
             clen = 0
-            try:
-                clen = max(0, int(hdr_map.get("content-length") or "0"))
-            except ValueError:
-                clen = 0
-            body = rest
-            inspect_cap = min(clen, 262144)
-            while len(body) < inspect_cap:
-                chunk = client.recv(min(16384, inspect_cap - len(body)))
-                if not chunk:
-                    break
-                body += chunk
+            body_for_dlp = b""
+            body_to_send = b""
+            if has_te:
+                if "chunked" not in hdr_map.get("transfer-encoding", "").lower():
+                    self._send_blocked(client, "Unsupported Transfer-Encoding rejected", status="400 Bad Request")
+                    return
+                try:
+                    body_for_dlp, body_to_send = self._read_chunked_body(client, rest, max_bytes=262144)
+                except ValueError as exc:
+                    self._send_blocked(client, f"Invalid chunked request body: {exc}", status="400 Bad Request")
+                    return
+            else:
+                try:
+                    clen = max(0, int(hdr_map.get("content-length") or "0"))
+                except ValueError:
+                    clen = 0
+                body_to_send = rest
+                inspect_cap = min(clen, 262144)
+                while len(body_to_send) < inspect_cap:
+                    chunk = client.recv(min(16384, inspect_cap - len(body_to_send)))
+                    if not chunk:
+                        break
+                    body_to_send += chunk
+                body_for_dlp = body_to_send[:262144]
 
-            allow_api = host.lower() in _TRUSTED_API_KEY_HOSTS
+            allowed_key_labels = _TRUSTED_HOST_KEY_LABELS.get(host.lower(), ())
             inspect_blob = (
                 target_uri
                 + "\n"
                 + "\n".join(f"{k}: {v}" for k, v in headers if not k.lower().startswith("proxy-"))
                 + "\n"
-                + body[:131072].decode("utf-8", errors="replace")
+                + body_for_dlp[:262144].decode("utf-8", errors="replace")
             )
-            secret_hit = _scan_text_for_secrets(inspect_blob, allow_api_keys=allow_api)
+            secret_hit = _scan_text_for_secrets(inspect_blob, allowed_labels=allowed_key_labels)
             if secret_hit:
                 detail = f"Secret leak blocked: {secret_hit[0]} ({secret_hit[1]}) in outbound {method} request"
                 self._record_block(
@@ -3793,25 +4122,42 @@ class _EgressGuardProxy:
                 self._send_blocked(client, detail)
                 return
 
-            upstream = socket.create_connection((host, port), timeout=10.0)
-            fwd_headers = [(k, v) for k, v in headers if k.lower() not in ("proxy-connection", "proxy-authorization")]
-            if "host" not in hdr_map:
-                fwd_headers.insert(0, ("Host", f"{host}:{port}" if port != 80 else host))
+            ok_ip, cat_ip, reason_ip, chosen = self._resolve_and_vet_ip(host, port)
+            if not ok_ip:
+                self._record_block(
+                    client_port=client_port,
+                    category=cat_ip,
+                    target=f"{host}:{port}{req_path[:80]}",
+                    detail=reason_ip,
+                )
+                self._send_blocked(client, reason_ip)
+                return
+
+            upstream = self._connect_resolved(chosen, timeout=10.0)
+            canon_host = f"{host}:{port}" if port != 80 else host
+            fwd_headers = [
+                (k, v)
+                for k, v in headers
+                if k.lower() not in ("proxy-connection", "proxy-authorization", "host", "connection")
+            ]
+            fwd_headers.insert(0, ("Host", canon_host))
+            fwd_headers.append(("Connection", "close"))
             req_bytes = (
                 f"{method} {req_path} {http_ver}\r\n".encode("iso-8859-1")
                 + "".join(f"{k}: {v}\r\n" for k, v in fwd_headers).encode("iso-8859-1")
                 + b"\r\n"
-                + body
+                + body_to_send
             )
             upstream.sendall(req_bytes)
-            rem = clen - len(body)
-            while rem > 0:
-                c = client.recv(min(16384, rem))
-                if not c:
-                    break
-                upstream.sendall(c)
-                rem -= len(c)
-            upstream.settimeout(10.0)
+            if not has_te:
+                rem = clen - len(body_to_send)
+                while rem > 0:
+                    c = client.recv(min(16384, rem))
+                    if not c:
+                        break
+                    upstream.sendall(c)
+                    rem -= len(c)
+            upstream.settimeout(30.0)
             while True:
                 data = upstream.recv(16384)
                 if not data:
@@ -3884,6 +4230,7 @@ def _scan_log_for_kernel_shield_denials(
     if not findings:
         return
     pname = _strip_exe_name(command_display.split()[0]) if command_display else "job"
+    conn: Optional[sqlite3.Connection] = None
     try:
         conn = open_db(root)
         for cat, tgt, det in findings[:8]:
@@ -3907,9 +4254,14 @@ def _scan_log_for_kernel_shield_denials(
                 agent_name=agent_name,
                 job_id=job_id,
             )
-        conn.close()
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _is_private_or_local_ip(ip_str: str) -> bool:
@@ -4049,6 +4401,8 @@ def _ingest_hook_security_events(root: Path, conn: sqlite3.Connection) -> None:
             try:
                 ev = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(ev, dict):
                 continue
             log_security_event(
                 conn,
@@ -4485,14 +4839,22 @@ def populate_warm_slot_unlocked(
     snapshot_path: str,
     clean_slot: bool,
     shared_links: Dict[str, Any],
+    git_dir: Optional[Path] = None,
 ) -> None:
-    """Apply snapshot bundle + shared symlinks into slot OUTSIDE any SQLite write lock."""
+    """Apply snapshot bundle + shared symlinks into slot OUTSIDE any SQLite write lock.
+
+    Security invariant (C1): the dispatcher's authoritative `.git` directory ALWAYS lives OUTSIDE
+    `slot_path` (at `git_dir` or sibling `.<slot_name>.git`), so untrusted jobs inside `slot_path`
+    or Docker/bwrap `/workspace:rw` can NEVER plant `.git/hooks/*` or `core.fsmonitor` to gain
+    code execution in the host dispatcher on the next run!
+    """
     slot_path.mkdir(parents=True, exist_ok=True)
     if not snapshot_path or not Path(snapshot_path).exists():
         raise RuntimeError(f"Snapshot file missing for warm slot job: {snapshot_path!r}")
+    ext_git = git_dir if git_dir is not None else (slot_path.parent / f".{slot_path.name}.git")
     snap = Path(snapshot_path)
     if snap.suffix == ".bundle":
-        _apply_git_bundle_to_slot(slot_path, snap, clean_all=clean_slot)
+        _apply_git_bundle_to_slot(slot_path, snap, clean_all=clean_slot, ext_git_dir=ext_git)
     elif snap.name.endswith(".tar.gz") or snap.suffix == ".tar":
         _apply_tar_to_slot(slot_path, snap, clean_all=clean_slot)
     else:
@@ -4500,8 +4862,10 @@ def populate_warm_slot_unlocked(
 
     # Keep snapshot bundle until `gc` so UI Retry can re-run inside an isolated warm slot!
 
-    # Clean up stale shared_links symlinks/junctions removed from caprun.toml since previous checkout
-    shared_meta = (slot_path / ".git" / "caprun_shared.json") if (slot_path / ".git").is_dir() else (slot_path / ".caprun_shared.json")
+    # Clean up stale shared_links symlinks/junctions removed from caprun.toml since previous checkout.
+    # Metadata lives in external `ext_git` (outside job-writable slot_path!).
+    ext_git.mkdir(parents=True, exist_ok=True, mode=0o700)
+    shared_meta = ext_git / "caprun_shared.json"
     prev_rels: List[str] = []
     if shared_meta.is_file():
         try:
@@ -4510,19 +4874,30 @@ def populate_warm_slot_unlocked(
                 prev_rels = [str(x) for x in loaded_rels]
         except (OSError, ValueError):
             prev_rels = []
+    if not isinstance(shared_links, dict):
+        shared_links = {}
     new_rels: List[str] = []
     for _n, _s in shared_links.items():
+        if not isinstance(_s, dict):
+            continue
         r_d = str(_s.get("path") or "").strip()
         if r_d:
             new_rels.append(r_d)
     for old_rel in prev_rels:
         if old_rel not in new_rels:
+            try:
+                validate_rel_subpath(old_rel)
+            except ValueError:
+                continue
             old_dest = slot_path / old_rel
-            if is_within(old_dest, slot_path) and is_reparse_or_symlink(old_dest):
+            # Check parent containment (not resolved symlink target, which points outside slot by design!)
+            if is_within(old_dest.parent, slot_path) and is_reparse_or_symlink(old_dest):
                 _remove_link(old_dest)
 
     # Refresh shared_links strictly inside slot_path; fail loudly if target missing
     for name, spec in shared_links.items():
+        if not isinstance(spec, dict):
+            raise RuntimeError(f"shared.{name}: expected dict spec")
         rel_dest = str(spec.get("path") or "").strip()
         src_target = str(spec.get("target_path") or "").strip()
         if not rel_dest or not src_target:
@@ -4550,28 +4925,64 @@ def populate_warm_slot_unlocked(
         pass
 
 
-def _apply_git_bundle_to_slot(slot_path: Path, bundle_path: Path, *, clean_all: bool) -> None:
-    git_dir = slot_path / ".git"
-    if not git_dir.exists():
-        rc, _, err = _run_cmd(["git", "init", "-q"], cwd=str(slot_path), timeout=30.0)
+def _apply_git_bundle_to_slot(
+    slot_path: Path,
+    bundle_path: Path,
+    *,
+    clean_all: bool,
+    ext_git_dir: Optional[Path] = None,
+) -> None:
+    # Remove any rogue `.git` file/dir planted inside slot_path by a previous untrusted job
+    rogue_git = slot_path / ".git"
+    if is_reparse_or_symlink(rogue_git):
+        _remove_link(rogue_git)
+    elif rogue_git.is_file():
+        _unlink_quiet(rogue_git)
+    elif rogue_git.is_dir():
+        _rmtree_safe(rogue_git)
+
+    git_dir = ext_git_dir if ext_git_dir is not None else (slot_path.parent / f".{slot_path.name}.git")
+    git_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    safe_git_prefix = [
+        "git",
+        "--git-dir",
+        str(git_dir),
+        "--work-tree",
+        str(slot_path),
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ]
+    if not (git_dir / "HEAD").is_file():
+        git_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        rc, _, err = _run_cmd(
+            ["git", "init", "-q", "--bare", str(git_dir)],
+            cwd=str(slot_path),
+            timeout=30.0,
+        )
         if rc != 0:
-            raise RuntimeError(f"git init failed in slot: {err}")
+            raise RuntimeError(f"git init failed for slot git dir: {err}")
     rc, _, err = _run_cmd(
-        ["git", "fetch", "-q", "--force", str(bundle_path), "refs/caprun/snapshot:refs/caprun/snapshot"],
+        safe_git_prefix + ["fetch", "-q", "--force", str(bundle_path), "refs/caprun/snapshot:refs/caprun/snapshot"],
         cwd=str(slot_path),
         timeout=120.0,
     )
     if rc != 0:
         raise RuntimeError(f"git fetch bundle failed: {err}")
     rc, _, err = _run_cmd(
-        ["git", "checkout", "-q", "--force", "--detach", "refs/caprun/snapshot"],
+        safe_git_prefix + ["checkout", "-q", "--force", "--detach", "refs/caprun/snapshot"],
         cwd=str(slot_path),
         timeout=60.0,
     )
     if rc != 0:
         raise RuntimeError(f"git checkout snapshot failed: {err}")
     clean_flags = ["-ffdx"] if clean_all else ["-ffd"]
-    rc, _, err = _run_cmd(["git", "clean", "-q"] + clean_flags, cwd=str(slot_path), timeout=60.0)
+    rc, _, err = _run_cmd(safe_git_prefix + ["clean", "-q"] + clean_flags, cwd=str(slot_path), timeout=60.0)
     if rc != 0:
         raise RuntimeError(f"git clean failed: {err}")
 
@@ -4641,8 +5052,30 @@ def harvest_artifacts(
             if not is_within(dst, artifacts_dir):
                 continue
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(fpath, dst)
-            collected.append(rel)
+            # TOCTOU-safe copy: open with O_NOFOLLOW + verify regular file on fd so swapped symlink cannot leak host files
+            o_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            try:
+                src_fd = os.open(str(fpath), o_flags)
+            except OSError:
+                continue
+            try:
+                st = os.fstat(src_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if min_mtime > 0 and st.st_mtime < (min_mtime - 1.0):
+                    continue
+                with os.fdopen(src_fd, "rb") as sf, open(dst, "wb") as df:
+                    src_fd = -1
+                    shutil.copyfileobj(sf, df, length=65536)
+                collected.append(rel)
+            except OSError:
+                continue
+            finally:
+                if src_fd >= 0:
+                    try:
+                        os.close(src_fd)
+                    except OSError:
+                        pass
     return sorted(collected)
 
 
@@ -4737,7 +5170,7 @@ def run_shim(job_dir: Path) -> int:
     if net_policy not in VALID_NET_POLICIES:
         net_policy = "monitor"
     net_allow_hosts = list(spec.get("net_allow_hosts") or [])
-    deny_paths = _shield_sensitive_paths(spec.get("extra_deny_paths") or ())
+    deny_paths = _shield_sensitive_paths(spec.get("extra_deny_paths") or (), state_root_dir=state_root_dir)
     job_agent_name = str(spec.get("agent_name") or "human")
     job_cmd_display = str(spec.get("command_display") or "")
     isolate_mode = str(spec.get("isolate_mode") or "host").strip().lower()
@@ -4745,6 +5178,10 @@ def run_shim(job_dir: Path) -> int:
         isolate_mode = "host"
     container_image = str(spec.get("container_image") or "").strip() or _default_container_image(spec.get("command"))
     is_container = isolate_mode in ("docker", "podman")
+
+    for env_d in (base_env, main_env):
+        env_d["CAPRUN_SHIELD"] = "1" if shield_enabled else "0"
+        env_d["CAPRUN_NET_POLICY"] = net_policy
 
     exit_code = 0
     error_detail = ""
@@ -4793,55 +5230,62 @@ def run_shim(job_dir: Path) -> int:
                     env_d["all_proxy"] = proxy_url
                     env_d["NO_PROXY"] = "localhost,127.0.0.1,::1"
                     env_d["no_proxy"] = "localhost,127.0.0.1,::1"
-                    env_d["CAPRUN_SHIELD"] = "1" if shield_enabled else "0"
-                    env_d["CAPRUN_NET_POLICY"] = net_policy
-        except OSError:
+        except OSError as exc:
             egress_proxy = None
             proxy_port = 0
+            if net_policy in ("allowlist", "off"):
+                # Fail-closed: never silently run with unrestricted network when proxy bind fails!
+                exit_code = 126
+                error_detail = f"Security Shield fail-closed: egress proxy could not bind ({exc})"
 
+    # Store sandbox profiles OUTSIDE job-writable job_dir (inside protected state_root/sandbox_specs!)
+    specs_dir = state_root_dir / "sandbox_specs"
+    specs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     sb_profile_path: Optional[Path] = None
     ll_spec_path: Optional[Path] = None
     linux_use_unshare = False
-    if isolate_mode == "host" and sys.platform == "darwin" and (shield_enabled or net_policy in ("allowlist", "off")):
+    if exit_code == 0 and isolate_mode == "host" and sys.platform == "darwin" and (shield_enabled or net_policy in ("allowlist", "off")):
         if Path("/usr/bin/sandbox-exec").is_file():
-            sb_profile_path = job_dir / "seatbelt.sb"
+            sb_profile_path = specs_dir / f"{spec['job_id']}-seatbelt.sb"
             sb_txt = _build_macos_seatbelt_profile(
                 deny_paths,
                 shield_enabled=shield_enabled,
                 net_policy=net_policy,
                 proxy_port=proxy_port,
+                artifacts_dir=artifacts_dir,
+                exec_cwd=exec_cwd,
+                state_root_dir=state_root_dir,
             )
             sb_profile_path.write_text(sb_txt, encoding="utf-8")
             _chmod_safe(sb_profile_path, 0o600)
-    elif isolate_mode == "host" and sys.platform == "linux" and (shield_enabled or net_policy in ("allowlist", "off")):
+    elif exit_code == 0 and isolate_mode == "host" and sys.platform == "linux" and (shield_enabled or net_policy in ("allowlist", "off")):
         abi_ll = _detect_linux_landlock_abi()
         if abi_ll > 0 and (shield_enabled or (abi_ll >= 4 and net_policy in ("allowlist", "off"))):
-            ll_spec_path = job_dir / "landlock_spec.json"
+            ll_spec_path = specs_dir / f"{spec['job_id']}-landlock.json"
             _atomic_write_json(
                 ll_spec_path,
                 {
                     "deny_paths": deny_paths,
                     "exec_cwd": str(exec_cwd),
-                    "job_dir": str(job_dir),
+                    "artifacts_dir": str(artifacts_dir),
                     "shield_enabled": shield_enabled,
                     "net_policy": net_policy,
                     "proxy_port": proxy_port,
                 },
                 mode=0o600,
             )
-        if net_policy == "off" and shutil.which("unshare"):
-            rc_u, _, _ = _run_cmd(["unshare", "--user", "--net", "true"], timeout=3.0)
-            linux_use_unshare = rc_u == 0
-    elif isolate_mode == "bwrap" and sys.platform == "linux" and net_policy == "allowlist" and proxy_port > 0:
+        if net_policy == "off":
+            linux_use_unshare = _probe_linux_unshare_net()
+    elif exit_code == 0 and isolate_mode == "bwrap" and sys.platform == "linux" and net_policy == "allowlist" and proxy_port > 0:
         # Combine bwrap mount/PID/IPC/UTS isolation WITH Landlock v4+ TCP port restriction to proxy!
         if _detect_linux_landlock_abi() >= 4:
-            ll_spec_path = job_dir / "landlock_spec.json"
+            ll_spec_path = specs_dir / f"{spec['job_id']}-landlock.json"
             _atomic_write_json(
                 ll_spec_path,
                 {
                     "deny_paths": [],
                     "exec_cwd": str(exec_cwd),
-                    "job_dir": str(job_dir),
+                    "artifacts_dir": str(artifacts_dir),
                     "shield_enabled": False,
                     "net_policy": "allowlist",
                     "proxy_port": proxy_port,
@@ -4889,9 +5333,9 @@ def run_shim(job_dir: Path) -> int:
                     return 143
             time.sleep(0.1)
 
-    def _wrap_shield_cmd(cmd_arg: Any, cwd_p: Path, shell: bool, pass_secrets: bool) -> Tuple[Any, bool]:
+    def _wrap_shield_cmd(cmd_arg: Any, cwd_p: Path, shell: bool, pass_secrets: bool) -> Tuple[Any, bool, Dict[str, str]]:
         if is_container:
-            c_argv, _ = _build_container_argv(
+            c_argv, c_extra_env = _build_container_argv(
                 runtime=isolate_mode,
                 job_id=str(spec["job_id"]),
                 image=container_image,
@@ -4906,7 +5350,7 @@ def run_shim(job_dir: Path) -> int:
                 proxy_auth_token=proxy_auth_token,
                 secret_env_keys=list(secret_env.keys()) if pass_secrets else (),
             )
-            return (c_argv, False)
+            return (c_argv, False, c_extra_env)
         if isolate_mode == "bwrap":
             b_argv = _build_bwrap_argv(
                 exec_cwd=cwd_p,
@@ -4923,10 +5367,10 @@ def run_shim(job_dir: Path) -> int:
                     str(ll_spec_path),
                     "--",
                 ] + b_argv
-            return (b_argv, False)
+            return (b_argv, False, {})
         if sb_profile_path is not None:
             inner = ["/bin/sh", "-c", str(cmd_arg)] if shell else [str(c) for c in cmd_arg]
-            return (["/usr/bin/sandbox-exec", "-f", str(sb_profile_path)] + inner, False)
+            return (["/usr/bin/sandbox-exec", "-f", str(sb_profile_path)] + inner, False, {})
         if ll_spec_path is not None or linux_use_unshare:
             inner = ["/bin/sh", "-c", str(cmd_arg)] if shell else [str(c) for c in cmd_arg]
             wrapped = list(inner)
@@ -4940,11 +5384,12 @@ def run_shim(job_dir: Path) -> int:
                 ] + wrapped
             if linux_use_unshare:
                 wrapped = ["unshare", "--user", "--net", "--"] + wrapped
-            return (wrapped, False)
-        return (cmd_arg, shell)
+            return (wrapped, False, {})
+        return (cmd_arg, shell, {})
 
     def _exec_step(cmd_arg: Any, cwd_p: Path, step_env: Dict[str, str], shell: bool = False, pass_secrets: bool = False) -> int:
-        run_cmd, run_shell = _wrap_shield_cmd(cmd_arg, cwd_p, shell, pass_secrets)
+        run_cmd, run_shell, extra_env = _wrap_shield_cmd(cmd_arg, cwd_p, shell, pass_secrets)
+        eff_env = {**step_env, **extra_env} if extra_env else step_env
         log_off_before = log_path.stat().st_size if log_path.is_file() else 0
         popen_extra: Dict[str, Any] = {}
         if IS_WINDOWS:
@@ -4954,7 +5399,7 @@ def run_shim(job_dir: Path) -> int:
                 proc = subprocess.Popen(
                     run_cmd,
                     cwd=str(cwd_p),
-                    env=step_env,
+                    env=eff_env,
                     shell=run_shell,
                     stdout=lf,
                     stderr=subprocess.STDOUT,
@@ -4969,7 +5414,7 @@ def run_shim(job_dir: Path) -> int:
             proc = subprocess.Popen(
                 run_cmd,
                 cwd=str(cwd_p),
-                env=step_env,
+                env=eff_env,
                 shell=run_shell,
                 **popen_extra,
             )
@@ -4993,7 +5438,7 @@ def run_shim(job_dir: Path) -> int:
 
     try:
         setup_cmd = str(spec.get("setup_cmd") or "").strip()
-        if setup_cmd:
+        if exit_code == 0 and setup_cmd:
             rc_s = _exec_step(setup_cmd, slot_root, base_env, shell=True)
             if rc_s != 0:
                 exit_code = 128 + abs(rc_s) if rc_s < 0 else rc_s
@@ -5001,19 +5446,24 @@ def run_shim(job_dir: Path) -> int:
 
         verify_pkg = str(spec.get("verify_import") or "").strip()
         if exit_code == 0 and verify_pkg and not term_received[0]:
-            py_exe = (
-                str(slot_root / ".venv" / "Scripts" / "python.exe")
-                if IS_WINDOWS
-                else str(slot_root / ".venv" / "bin" / "python")
-            )
-            if not Path(py_exe).exists():
-                py_exe = sys.executable
+            in_iso_ws = isolate_mode in ("docker", "podman", "bwrap")
+            expected_root = "/workspace" if in_iso_ws else str(slot_root)
+            if in_iso_ws:
+                py_exe = "/workspace/.venv/bin/python" if (slot_root / ".venv" / "bin" / "python").exists() else "python3"
+            else:
+                py_exe = (
+                    str(slot_root / ".venv" / "Scripts" / "python.exe")
+                    if IS_WINDOWS
+                    else str(slot_root / ".venv" / "bin" / "python")
+                )
+                if not Path(py_exe).exists():
+                    py_exe = sys.executable
             check_code = (
                 f"import importlib, os, pathlib, sys; "
                 f"pkg = {verify_pkg!r}; "
                 f"m = importlib.import_module(pkg); "
                 f"p = os.path.realpath(getattr(m, '__file__', '') or ''); "
-                f"root = os.path.realpath({str(slot_root)!r}); "
+                f"root = os.path.realpath({expected_root!r}); "
                 f"ok = bool(p) and os.path.commonpath([p, root]) == root; "
                 f"print(f'verify_import {{pkg}}: {{p}} (in_slot={{ok}})'); "
                 f"sys.exit(0 if ok else 77)"
@@ -5069,6 +5519,9 @@ def run_shim(job_dir: Path) -> int:
             if hit_oom:
                 oom_delta = 1
         win_job.close()
+    elif is_container and req_mem_bytes > 0 and exit_code == 137 and not term_received[0]:
+        # Container memory lives under dockerd/podman; SIGKILL (137) without user stop indicates --memory OOM!
+        oom_delta = 1
 
     globs_list = spec.get("artifacts_globs") or []
     try:
@@ -5490,6 +5943,7 @@ def _finalize_job(
     finished_at = now_ts()
     unit_to_reset = ""
     posix_cleanup_row: Optional[sqlite3.Row] = None
+    container_cleanup_rt = ""
 
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -5526,6 +5980,9 @@ def _finalize_job(
             )
         if event_msg:
             log_event(conn, final_state, event_msg, agent_name=fresh["agent_name"], job_id=job_id)
+        iso_m = str(fresh["isolate_mode"] or "host") if "isolate_mode" in fresh.keys() else "host"
+        if iso_m in ("docker", "podman"):
+            container_cleanup_rt = iso_m
         if fresh["launcher"] == "systemd" and fresh["unit_name"]:
             unit_to_reset = str(fresh["unit_name"])
         elif fresh["launcher"] in ("posix", "windows") and fresh["pgid"]:
@@ -5535,10 +5992,14 @@ def _finalize_job(
         conn.execute("ROLLBACK")
         raise
 
-    # Always unlink secrets & one-time bundle on terminal transition
+    # Always unlink secrets immediately; retain snapshot.bundle on non-succeeded terminal states so
+    # UI `Retry (2x RAM)` can re-run failed/oom_killed/timed_out snapshot jobs cleanly (cleaned by `gc`)!
     job_dir = root / "jobs" / job_id
     _unlink_quiet(job_dir / "secrets_env.json")
-    _unlink_quiet(job_dir / "snapshot.bundle")
+    if final_state == "succeeded":
+        _unlink_quiet(job_dir / "snapshot.bundle")
+    if container_cleanup_rt:
+        _kill_container_quiet(container_cleanup_rt, job_id)
     if unit_to_reset:
         _run_cmd(["systemctl", "--user", "reset-failed", unit_to_reset], env=_c_locale_env(), timeout=3.0)
     if posix_cleanup_row is not None and cur_boot:
@@ -6131,11 +6592,13 @@ def dispatch_tick(
             # Phase B (unlocked): git bundle checkout + shared symlinks + process/unit launch
             exec_cwd = slot_root / qrow["subdir"] if qrow["subdir"] else slot_root
             if qdict["use_slot"] and qdict["project_id"]:
+                ext_slot_git = root / "slot_git" / f"{qdict['project_id']}-{slot_id}.git"
                 populate_warm_slot_unlocked(
                     slot_root,
                     snapshot_path=qrow["snapshot_path"],
                     clean_slot=bool(qrow["clean_slot"]),
                     shared_links=json.loads(qrow["shared_links_json"] or "{}"),
+                    git_dir=ext_slot_git,
                 )
             assigned_uuids = [gpu_uuid_by_idx[g] for g in assigned_gpus if g in gpu_uuid_by_idx]
             launch_meta = launch_job(
@@ -6608,19 +7071,26 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     base_env = {k: os.environ[k] for k in SAFE_BASE_ENV_KEYS if k in os.environ}
 
     shield_cfg = get_shield_config(conn)
+    nested_shielded = os.environ.get("CAPRUN_SHIELD") == "1"
+    enforce_floor = bool(req.get("enforce_policy_floor", False)) or nested_shielded
     shield_enabled = bool(req["shield_enabled"]) if req.get("shield_enabled") is not None else bool(shield_cfg["enabled"])
+    if enforce_floor and bool(shield_cfg["enabled"]):
+        shield_enabled = True
+
+    raw_net_pol = str(req.get("net_policy") or "").strip().lower()
     req_iso = str(req.get("isolate_mode") or "host").strip().lower()
-    eff_iso, iso_err = _resolve_isolate_runtime(req_iso)
+    eff_iso, iso_err = _resolve_isolate_runtime(req_iso, net_policy=raw_net_pol)
     if iso_err:
+        _rmtree_safe(job_dir)
         conn.close()
         return {"ok": False, "error": iso_err}
     req_img = str(req.get("container_image") or "").strip()
     if req_img and not _CONTAINER_IMAGE_RE.fullmatch(req_img):
+        _rmtree_safe(job_dir)
         conn.close()
         return {"ok": False, "error": f"Invalid container image reference: {req_img!r}"}
     eff_img = req_img if eff_iso in ("docker", "podman") else ""
 
-    raw_net_pol = str(req.get("net_policy") or "").strip().lower()
     if raw_net_pol in VALID_NET_POLICIES:
         net_policy = raw_net_pol
     elif eff_iso in ("docker", "podman", "bwrap"):
@@ -6628,6 +7098,34 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         net_policy = "off"
     else:
         net_policy = str(shield_cfg["net_policy"])
+
+    if enforce_floor:
+        # Monotonic DB policy floor: MCP agents or nested shielded jobs can NEVER weaken DB-configured net policy!
+        _net_rank = {"open": 0, "monitor": 1, "allowlist": 2, "off": 3}
+        db_net = str(shield_cfg["net_policy"])
+        if _net_rank.get(net_policy, 1) < _net_rank.get(db_net, 1):
+            net_policy = db_net
+
+    # Prevent bind-mounting /, $HOME, or sensitive vault ancestors into docker/podman/bwrap /workspace:rw!
+    raw_cwd_val = str(req["cwd"]) if "cwd" in req and req["cwd"] is not None else os.getcwd()
+    if eff_iso in ("docker", "podman", "bwrap") and not use_slot and raw_cwd_val.strip():
+        unsafe_msg = _is_unsafe_isolated_mount(Path(raw_cwd_val), state_root_dir=root)
+        if unsafe_msg:
+            _rmtree_safe(job_dir)
+            conn.close()
+            return {"ok": False, "error": unsafe_msg}
+
+    isolate_notice = ""
+    if req_iso == "auto" and eff_iso == "host":
+        isolate_notice = (
+            "--isolate auto: no Docker/Podman/Bubblewrap runtime is currently ready; "
+            "falling back to host-mode Security Shield (Seatbelt/Landlock + Egress Proxy)."
+        )
+    elif eff_iso in ("docker", "podman") and net_policy in ("allowlist", "monitor"):
+        isolate_notice = (
+            f"--isolate {eff_iso} with --net {net_policy} routes proxy-aware HTTP/HTTPS through caprun's DLP proxy "
+            "on the default container bridge (use default `--net off` for a true kernel `--network none` air-gap)."
+        )
     req_allow = req.get("net_allow_hosts") or []
     merged_allow: List[str] = []
     for h_item in list(shield_cfg["allow_hosts"]) + (list(req_allow) if isinstance(req_allow, list) else []):
@@ -6743,6 +7241,8 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 out_d: Dict[str, Any] = {"ok": True, "detached": False, **summary}
                 if clamp_str:
                     out_d["clamped_notice"] = clamp_str
+                if isolate_notice:
+                    out_d["isolate_notice"] = isolate_notice
                 return out_d
             if time.monotonic() - last_ensure > 3.0:
                 ensure_dispatcher_running(root)
@@ -6755,6 +7255,8 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     out_d2: Dict[str, Any] = {"ok": True, "detached": summary["state"] not in TERMINAL_STATES, **summary}
     if clamp_str:
         out_d2["clamped_notice"] = clamp_str
+    if isolate_notice:
+        out_d2["isolate_notice"] = isolate_notice
     return out_d2
 
 
@@ -7189,24 +7691,26 @@ def action_set_budget(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     except (TypeError, ValueError) as exc:
         return {"ok": False, "error": f"Invalid budget parameter: {exc}"}
     conn = open_db(root)
-    conn.execute("BEGIN IMMEDIATE")
-    conn.execute(
-        """
-        INSERT INTO host_budget (id, max_cpu, max_mem_bytes, ram_reserve_bytes, max_slots_per_project)
-        VALUES (1, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            max_cpu = COALESCE(excluded.max_cpu, host_budget.max_cpu),
-            max_mem_bytes = COALESCE(excluded.max_mem_bytes, host_budget.max_mem_bytes),
-            ram_reserve_bytes = COALESCE(excluded.ram_reserve_bytes, host_budget.ram_reserve_bytes),
-            max_slots_per_project = COALESCE(excluded.max_slots_per_project, host_budget.max_slots_per_project)
-        """,
-        (max_cpu, max_mem, reserve, max_slots),
-    )
-    conn.execute("COMMIT")
-    total_cpu = len(get_allowed_cpus()) or (os.cpu_count() or 1)
-    total_ram, _ = read_host_memory()
-    budget = get_host_budget(conn, total_cpu, total_ram)
-    conn.close()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            INSERT INTO host_budget (id, max_cpu, max_mem_bytes, ram_reserve_bytes, max_slots_per_project)
+            VALUES (1, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                max_cpu = COALESCE(excluded.max_cpu, host_budget.max_cpu),
+                max_mem_bytes = COALESCE(excluded.max_mem_bytes, host_budget.max_mem_bytes),
+                ram_reserve_bytes = COALESCE(excluded.ram_reserve_bytes, host_budget.ram_reserve_bytes),
+                max_slots_per_project = COALESCE(excluded.max_slots_per_project, host_budget.max_slots_per_project)
+            """,
+            (max_cpu, max_mem, reserve, max_slots),
+        )
+        conn.execute("COMMIT")
+        total_cpu = len(get_allowed_cpus()) or (os.cpu_count() or 1)
+        total_ram, _ = read_host_memory()
+        budget = get_host_budget(conn, total_cpu, total_ram)
+    finally:
+        conn.close()
     return {"ok": True, "budget": budget}
 
 
@@ -7215,46 +7719,53 @@ def action_gc(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     clean_slots = bool(req.get("clean_slots", False))
     cutoff = now_ts() - (days * 86400.0)
     conn = open_db(root)
-    old_rows = conn.execute(
-        "SELECT job_id FROM jobs WHERE state NOT IN ('queued','launching','running','stopping') AND COALESCE(finished_at, created_at) < ?",
-        (cutoff,),
-    ).fetchall()
-    removed_jobs = 0
-    for r in old_rows:
-        jid = r["job_id"]
-        _rmtree_safe(root / "jobs" / jid)
-        conn.execute("DELETE FROM jobs WHERE job_id = ?", (jid,))
-        removed_jobs += 1
-    removed_slots = 0
-    if clean_slots:
-        # Atomically claim idle slots AND tombstone-rename directories inside BEGIN IMMEDIATE
-        # so a concurrent new job claiming MAX(slot_id)+1 NEVER collides with _rmtree_safe!
+    try:
+        old_rows = conn.execute(
+            "SELECT job_id FROM jobs WHERE state NOT IN ('queued','launching','running','stopping') AND COALESCE(finished_at, created_at) < ?",
+            (cutoff,),
+        ).fetchall()
+        removed_jobs = 0
+        for r in old_rows:
+            jid = r["job_id"]
+            _rmtree_safe(root / "jobs" / jid)
+            conn.execute("DELETE FROM jobs WHERE job_id = ?", (jid,))
+            removed_jobs += 1
+        removed_slots = 0
         tombstones: List[Path] = []
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            idle_slots = conn.execute("SELECT project_id, slot_id, path FROM slots WHERE status = 'idle'").fetchall()
-            for s in idle_slots:
-                cur = conn.execute(
-                    "DELETE FROM slots WHERE project_id = ? AND slot_id = ? AND status = 'idle'",
-                    (s["project_id"], s["slot_id"]),
-                )
-                if cur.rowcount > 0:
-                    sp = Path(s["path"])
-                    if sp.exists():
-                        tomb = sp.parent / f".gc-trash-{uuid.uuid4().hex[:10]}"
-                        try:
-                            os.replace(str(sp), str(tomb))
-                            tombstones.append(tomb)
-                        except OSError:
-                            tombstones.append(sp)
-                    removed_slots += 1
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        for tp in tombstones:
-            _rmtree_safe(tp)
-    conn.close()
+        if clean_slots:
+            # Atomically claim idle slots AND tombstone-rename directories inside BEGIN IMMEDIATE
+            # so a concurrent new job claiming MAX(slot_id)+1 NEVER collides with _rmtree_safe!
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                idle_slots = conn.execute("SELECT project_id, slot_id, path FROM slots WHERE status = 'idle'").fetchall()
+                for s in idle_slots:
+                    cur = conn.execute(
+                        "DELETE FROM slots WHERE project_id = ? AND slot_id = ? AND status = 'idle'",
+                        (s["project_id"], s["slot_id"]),
+                    )
+                    if cur.rowcount > 0:
+                        sp = Path(s["path"])
+                        for cand in (
+                            sp,
+                            sp.parent / f".{sp.name}.git",
+                            root / "slot_git" / f"{s['project_id']}-{s['slot_id']}.git",
+                        ):
+                            if cand.exists():
+                                tomb = cand.parent / f".gc-trash-{uuid.uuid4().hex[:10]}"
+                                try:
+                                    os.replace(str(cand), str(tomb))
+                                    tombstones.append(tomb)
+                                except OSError:
+                                    tombstones.append(cand)
+                        removed_slots += 1
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+    finally:
+        conn.close()
+    for tp in tombstones:
+        _rmtree_safe(tp)
     return {"ok": True, "removed_jobs": removed_jobs, "removed_slots": removed_slots}
 
 
@@ -7266,17 +7777,19 @@ def action_gc(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
 def action_set_queue_paused(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     paused = bool(req.get("paused", False))
     conn = open_db(root)
-    conn.execute("BEGIN IMMEDIATE")
-    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('queue_paused', ?)", ("1" if paused else "0",))
-    log_event(
-        conn,
-        "queue_paused" if paused else "queue_resumed",
-        "Queue paused by human (new jobs will wait; active jobs continue)" if paused else "Queue resumed by human",
-        agent_name="human-ui",
-    )
-    active_cnt = conn.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued','launching','running','stopping')").fetchone()[0]
-    conn.execute("COMMIT")
-    conn.close()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('queue_paused', ?)", ("1" if paused else "0",))
+        log_event(
+            conn,
+            "queue_paused" if paused else "queue_resumed",
+            "Queue paused by human (new jobs will wait; active jobs continue)" if paused else "Queue resumed by human",
+            agent_name="human-ui",
+        )
+        active_cnt = conn.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued','launching','running','stopping')").fetchone()[0]
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
     if not paused and active_cnt > 0:
         ensure_dispatcher_running(root)
     return {"ok": True, "queue_paused": paused}
@@ -7369,6 +7882,8 @@ def action_retry_job(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     res = action_submit(root, sub_req)
     if res.get("ok"):
         res["new_mem_bytes"] = new_mem
+    elif copied_snap:
+        _rmtree_safe(root / "jobs" / new_job_id)
     return res
 
 
@@ -7798,11 +8313,13 @@ def action_security_events(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
 
 def action_clear_security_events(root: Path, _req: Dict[str, Any]) -> Dict[str, Any]:
     conn = open_db(root)
-    conn.execute("BEGIN IMMEDIATE")
-    cur = conn.execute("DELETE FROM security_events")
-    removed = cur.rowcount
-    conn.execute("COMMIT")
-    conn.close()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute("DELETE FROM security_events")
+        removed = cur.rowcount
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
     _LIVE_SEC_LOGGED.clear()
     return {"ok": True, "removed": max(0, int(removed))}
 
@@ -7896,13 +8413,15 @@ def _run_landlock_exec(raw_args: Sequence[str]) -> int:
         _apply_linux_landlock(
             ll.get("deny_paths") or (),
             Path(ll.get("exec_cwd") or "."),
-            Path(ll.get("job_dir") or "."),
+            Path(ll.get("artifacts_dir") or ll.get("job_dir") or "."),
             shield_enabled=bool(ll.get("shield_enabled", True)),
             net_policy=str(ll.get("net_policy") or "monitor"),
             proxy_port=int(ll.get("proxy_port") or 0),
         )
     except Exception as exc:
-        sys.stderr.write(f"[caprun-shield] landlock warning: {exc}\n")
+        # Fail-closed: NEVER execute an untrusted job unsandboxed when Landlock enforcement failed!
+        sys.stderr.write(f"[caprun-shield] Landlock fail-closed abort: {exc}\n")
+        return 126
     try:
         os.execvpe(cmd_argv[0], cmd_argv, os.environ)
     except FileNotFoundError:

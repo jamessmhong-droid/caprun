@@ -504,6 +504,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 1
         if res.get("clamped_notice"):
             sys.stderr.write(f"[caprun] note: preset '{args.preset}' clamped to target budget ({res['clamped_notice']}).\n")
+        if res.get("isolate_notice"):
+            sys.stderr.write(f"[caprun] note: {res['isolate_notice']}\n")
         _print_job_summary(res, target_alias)
 
     if not res.get("ok"):
@@ -993,8 +995,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
         f"files={res.get('scanned_files', 0)})"
     )
     findings = res.get("findings") or []
+    if res.get("truncated"):
+        print(
+            f"  ! Scan stopped at the {res.get('scanned_files', 0)}-file cap (truncated — large repo not fully scanned)."
+        )
     if not findings:
-        print("  ✓ No supply-chain, credential-theft, or hidden prompt-injection patterns detected.")
+        if res.get("truncated"):
+            print("  ✓ No risky patterns detected in the scanned subset (inspect remaining files before trusting).")
+        else:
+            print("  ✓ No supply-chain, credential-theft, or hidden prompt-injection patterns detected.")
         return 0
     for f in findings[:40]:
         print(f"  [{f['severity'].upper():6s}] {f['file']}:{f['line']} ({f['rule']}) — {f['detail']}")
@@ -1282,7 +1291,7 @@ def build_parser() -> argparse.ArgumentParser:
     pu.add_argument("-t", "--target", action="append", default=None, help="Target(s) to monitor (repeatable)")
     pu.add_argument("--port", type=int, default=None, help="Port to bind (default 7421; auto-picks next free port if busy)")
     pu.add_argument("--no-open", action="store_true")
-    pu.add_argument("--read-only", action="store_true", help="Strict read-only mode (disable Stop and Demo buttons)")
+    pu.add_argument("--read-only", action="store_true", help="Strict read-only mode (disable all POST actions, launchers, and directory browsing)")
     pu.set_defaults(func=cmd_ui)
 
     # mcp

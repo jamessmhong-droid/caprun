@@ -1236,7 +1236,7 @@ UI_HTML = r"""<!DOCTYPE html>
       builderIsoLbl: "Isolation Sandbox",
       isoHost: "Host Shield (Default · Seatbelt / Landlock)",
       isoAuto: "Auto Strongest (--isolate auto)",
-      isoDocker: "Docker Container (--isolate docker · Air-Gap)",
+      isoDocker: "Docker Container (--isolate docker)",
       isoBwrap: "Linux Bubblewrap (--isolate bwrap · Rootless)",
       recentTitle: "Recent Protected Runs",
       recentSub: "Click any card to view output logs",
@@ -1416,7 +1416,7 @@ UI_HTML = r"""<!DOCTYPE html>
       builderIsoLbl: "강력 격리 샌드박스",
       isoHost: "호스트 방패 (기본 · Seatbelt / Landlock)",
       isoAuto: "자동 최강 격리 (--isolate auto)",
-      isoDocker: "Docker 컨테이너 (--isolate docker · 완전 격리)",
+      isoDocker: "Docker 컨테이너 (--isolate docker)",
       isoBwrap: "Linux Bubblewrap (--isolate bwrap · 무권한 격리)",
       recentTitle: "최근 완료 · 차단 기록",
       recentSub: "카드를 클릭하면 출력 로그가 열립니다",
@@ -2323,11 +2323,13 @@ UI_HTML = r"""<!DOCTYPE html>
     } else if (builderState.preset) {
       parts.push("--preset", builderState.preset);
     }
-    if (builderState.net && builderState.net !== "monitor") {
-      parts.push("--net", builderState.net);
-    }
     if (builderState.isolate && builderState.isolate !== "host") {
       parts.push("--isolate", builderState.isolate);
+      if (builderState.net && builderState.net !== "off") {
+        parts.push("--net", builderState.net);
+      }
+    } else if (builderState.net && builderState.net !== "monitor") {
+      parts.push("--net", builderState.net);
     }
     parts.push("--", (builderState.cmd || "pytest -q").trim() || "pytest -q");
     return parts.join(" ");
@@ -3438,8 +3440,8 @@ UI_HTML = r"""<!DOCTYPE html>
     const enf = activeSec.enforcement || {};
     const isoRt = activeSec.isolation_runtimes || {};
     const readyIsos = ["docker", "podman", "bwrap"].filter(k => isoRt[k] && isoRt[k].ready);
-    const isoTag = readyIsos.length ? (" · 📦 " + readyIsos.join("/")) : "";
-    const isHard = enf.level === "hard" || readyIsos.length > 0;
+    const isoTag = readyIsos.length ? (" · 📦 " + readyIsos.join("/") + " ready") : "";
+    const isHard = enf.level === "hard";
     tb.enfPill.className = "pill " + (isHard ? "pill-cap" : "pill-muted");
     tb.enfPill.textContent = (isHard ? "🔒 " : "⚡ ") + tgt + ": " + (enf.label || "proxy+watchdog") + isoTag;
 

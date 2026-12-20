@@ -34,18 +34,39 @@ _SHIELD_EXFIL_SINK_RE = re.compile(
 )
 _SHIELD_CRED_PATH_RE = re.compile(
     r"(?:~|\$HOME|\$\{HOME\}|/Users/[^/\s]+|/home/[^/\s]+|C:\\Users\\[^\\\s]+)[/\\]"
-    r"(?:\.ssh[/\\](?:id_[a-z0-9_.-]+|config|authorized_keys)|\.aws[/\\]credentials|\.gnupg[/\\]|"
+    r"(?:\.ssh(?:[/\\](?:id_[a-z0-9_.-]+|config|authorized_keys|\*)|(?=\s|$))|"
+    r"\.aws[/\\](?:credentials|config)|\.gnupg[/\\]|"
     r"\.config[/\\]gh[/\\]hosts\.yml|\.netrc|\.npmrc|\.pypirc|\.git-credentials|"
+    r"\.claude[/\\](?:\.credentials\.json|settings\.json|hooks)|\.codex[/\\]auth\.json|\.gemini[/\\]oauth_creds\.json|"
     r"Library/Keychains|Library/Application Support/(?:Google/Chrome|Arc|BraveSoftware|Microsoft Edge)/[^\s]*(?:Login Data|Cookies))",
     re.IGNORECASE,
 )
-_SHIELD_KEYCHAIN_RE = re.compile(r"\bsecurity\s+(?:find-generic-password|find-internet-password|dump-keychain)\b", re.IGNORECASE)
-_SHIELD_PIPE_SH_RE = re.compile(r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh|dash|python3?)\b", re.IGNORECASE)
-_SHIELD_ENV_EXFIL_RE = re.compile(
-    r"\b(?:printenv|env|cat\s+[^\n|]*\.env(?:\.\w+)?)\b[^\n|]*\|[^\n|]*\b(?:curl|wget|nc|ncat|python3?|node)\b",
+_SHIELD_CD_SSH_RE = re.compile(
+    r"\bcd\s+(?:~|\$HOME|\$\{HOME\}|/Users/[^/\s]+|/home/[^/\s]+)[/\\]\.ssh\b",
     re.IGNORECASE,
 )
-_SHIELD_REVSHELL_RE = re.compile(r"(?:/dev/tcp/\d|nc(?:at)?\s+[^\n]*\s-e\s)", re.IGNORECASE)
+_SHIELD_KEYCHAIN_RE = re.compile(r"\bsecurity\s+(?:find-generic-password|find-internet-password|dump-keychain)\b", re.IGNORECASE)
+_SHIELD_PIPE_SH_RE = re.compile(
+    r"(?:\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:/\S*/)?(?:sh|bash|zsh|dash|python3?(?!\s+-m\s+json\.tool))\b|"
+    r"\b(?:sh|bash|zsh)\s+-c\s+['\"]?\$\((?:curl|wget)\b)",
+    re.IGNORECASE,
+)
+_SHIELD_ENV_EXFIL_RE = re.compile(
+    r"\b(?:printenv|env|cat\s+[^\n|]*\.env(?:\.\w+)?)\b[^\n|]*\|\s*(?:[^\n|]*\|\s*)?"
+    r"(?:\b(?:curl|wget|nc|ncat)\b|\bpython3?\s+-c\b|\bnode\s+-e\b)",
+    re.IGNORECASE,
+)
+_SHIELD_REVSHELL_RE = re.compile(r"(?:/dev/tcp/[^\s]+|\bnc(?:at)?\s+[^\n]*\s-e\s)", re.IGNORECASE)
+_SHIELD_REDACT_SECRET_RE = re.compile(
+    r"(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{28,}|"
+    r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
+    r"xox[baprs]-[0-9A-Za-z-]{16,}|sk_live_[0-9A-Za-z]{16,}|hf_[A-Za-z0-9]{20,}|"
+    r"(?:Authorization:\s*(?:Bearer|Basic)\s+)\S+)",
+    re.IGNORECASE,
+)
+_SSH_CLIENT_EXES = frozenset({"ssh", "scp", "sftp", "ssh-add", "ssh-keygen"})
+_LOCAL_SEARCH_EXES = frozenset({"rg", "grep", "egrep", "fgrep", "ag", "fd"})
+_SAFE_GIT_READ_SUBCMDS = frozenset({"grep", "log", "show", "status", "commit", "tag"})
 
 
 def _caprun_state_dir() -> str:
@@ -59,6 +80,10 @@ def _caprun_state_dir() -> str:
     return os.path.join(os.path.expanduser(xdg), "caprun")
 
 
+def _redact_cmd(text: str) -> str:
+    return _SHIELD_REDACT_SECRET_RE.sub("[REDACTED]", str(text or ""))[:240]
+
+
 def _record_hook_block(category: str, target: str, detail: str, cmd: str) -> None:
     try:
         st_dir = _caprun_state_dir()
@@ -69,8 +94,8 @@ def _record_hook_block(category: str, target: str, detail: str, cmd: str) -> Non
             "category": category,
             "agent_name": "claude",
             "process_name": "Claude Code Bash",
-            "cmdline": cmd[:240],
-            "target": target[:180],
+            "cmdline": _redact_cmd(cmd),
+            "target": _redact_cmd(target)[:180],
             "detail": detail[:260],
         }
         fd = os.open(jpath, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
@@ -92,24 +117,32 @@ def _check_security_block(cmd: str, segments):
         return ("suspicious_cmd", "curl/wget | shell", "Blocked remote script pipe-to-shell (download and inspect first).")
     if _SHIELD_REVSHELL_RE.search(cmd):
         return ("suspicious_cmd", "reverse-shell", "Blocked interactive reverse shell attempt.")
+    if _SHIELD_CD_SSH_RE.search(cmd):
+        return ("secret_read", "~/.ssh", "Blocked entering sensitive SSH credential directory (~/.ssh).")
 
-    for raw_seg, _sep in segments:
+    check_segs = segments if segments else [(cmd, "")]
+    for raw_seg, _sep in check_segs:
         stripped = raw_seg.strip()
         if not stripped or stripped.startswith("#"):
             continue
         tokens = _tokenize_segment(stripped)
-        argv, _ = _strip_wrappers(tokens)
-        if not argv:
-            continue
-        exe = _base_exe(argv[0])
-        if exe in SAFE_SEARCH_EXES:
-            continue
-        m_sink = _SHIELD_EXFIL_SINK_RE.search(stripped)
-        if m_sink:
-            return ("egress_blocked", m_sink.group(0), f"Blocked access to known exfiltration/webhook/paste sink ({m_sink.group(0)}).")
-        m_cred = _SHIELD_CRED_PATH_RE.search(stripped)
-        if m_cred:
-            return ("secret_read", m_cred.group(0), f"Blocked reading sensitive credential file ({m_cred.group(0)}).")
+        argv, _ = _strip_wrappers(tokens) if tokens else ([], False)
+        exe = _base_exe(argv[0]) if argv else ""
+        is_local_search = (exe in _LOCAL_SEARCH_EXES) or (
+            exe == "git" and len(argv) >= 2 and argv[1] in _SAFE_GIT_READ_SUBCMDS
+        )
+        is_git_msg_only = exe == "git" and len(argv) >= 2 and argv[1] in ("commit", "tag")
+        is_ssh_client = exe in _SSH_CLIENT_EXES
+        if not is_local_search:
+            m_sink = _SHIELD_EXFIL_SINK_RE.search(stripped)
+            if m_sink:
+                return ("egress_blocked", m_sink.group(0), f"Blocked access to known exfiltration/webhook/paste sink ({m_sink.group(0)}).")
+        if not is_ssh_client and not is_git_msg_only:
+            for m_cred in _SHIELD_CRED_PATH_RE.finditer(stripped):
+                hit_s = m_cred.group(0)
+                if hit_s.lower().endswith(".pub"):
+                    continue
+                return ("secret_read", hit_s, f"Blocked reading sensitive credential file ({hit_s}).")
         m_kc = _SHIELD_KEYCHAIN_RE.search(stripped)
         if m_kc:
             return ("secret_read", "OS Keychain", "Blocked extracting secrets from OS Keychain.")
@@ -295,8 +328,6 @@ def _has_heredoc(cmd: str) -> bool:
 def main() -> int:
     if os.environ.get("CAPRUN_HOOK", "").lower() in ("0", "off", "false"):
         return 0
-    if not shutil.which("caprun"):
-        return 0
     raw = sys.stdin.read().strip()
     if not raw:
         return 0
@@ -306,13 +337,12 @@ def main() -> int:
         return 0
     tool_input = event.get("tool_input") or {}
     cmd = str(tool_input.get("command") or "").strip()
-    if not cmd or _has_heredoc(cmd):
+    if not cmd:
         return 0
 
     segments = _split_raw_segments(cmd)
-    if not segments:
-        return 0
 
+    # Always run Security Shield BEFORE heredoc/unbalanced-quote/PATH bailouts (fail-closed!)
     sec_hit = _check_security_block(cmd, segments)
     if sec_hit:
         cat, tgt, reason = sec_hit
@@ -324,11 +354,14 @@ def main() -> int:
                 "permissionDecisionReason": (
                     f"[caprun Security Shield] {reason} "
                     "This attempt was logged to caprun's Security Audit feed. "
-                    "(Human override only: set CAPRUN_SHIELD_HOOK=off if genuinely intentional.)"
+                    "Ask the human operator to review before retrying."
                 ),
             }
         }
         sys.stdout.write(json.dumps(out) + "\n")
+        return 0
+
+    if not shutil.which("caprun") or _has_heredoc(cmd) or not segments:
         return 0
 
     rebuilt = []

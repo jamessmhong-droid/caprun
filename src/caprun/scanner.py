@@ -76,8 +76,8 @@ _CODE_PATTERNS: Tuple[Tuple[str, str, str, Any], ...] = (
         "credential_path",
         "References sensitive SSH / AWS / GPG / GitHub credential path",
         re.compile(
-            r"(?:~|\$HOME|expanduser|homedir|USERPROFILE)[^\n]{0,40}"
-            r"(?:\.ssh[/\\]id_|\.aws[/\\]credentials|\.gnupg|\.config[/\\]gh[/\\]hosts\.yml|\.npmrc|\.pypirc|\.netrc|\.git-credentials)",
+            r"(?:~|\$HOME|expanduser|homedir|USERPROFILE|Path\.home\(\))[^\n]{0,60}"
+            r"(?:\.ssh[/\\'\"]|id_rsa|id_ed25519|\.aws[/\\'\"]|\.gnupg|\.config[/\\'\"]gh[/\\'\"]hosts\.yml|\.npmrc|\.pypirc|\.netrc|\.git-credentials)",
             re.I,
         ),
     ),
@@ -86,7 +86,7 @@ _CODE_PATTERNS: Tuple[Tuple[str, str, str, Any], ...] = (
         "browser_keychain",
         "Accesses OS Keychain or browser Cookies / Login Data",
         re.compile(
-            r"(?:Library/Keychains|dump-keychain|find-generic-password|Chrome/.{0,40}(?:Login Data|Cookies)|Local State.*os_crypt)",
+            r"(?:Library/Keychains|dump-keychain|find-generic-password|Chrome/[^/\n]{0,40}/(?:Login Data|Cookies)|Local State[^\n]{0,120}os_crypt)",
             re.I,
         ),
     ),
@@ -104,7 +104,7 @@ _CODE_PATTERNS: Tuple[Tuple[str, str, str, Any], ...] = (
         "high",
         "pipe_to_shell",
         "Downloads and pipes remote script directly into shell",
-        re.compile(r"\b(?:curl|wget)\b[^\n|]{1,180}\|\s*(?:sh|bash|zsh|dash|python3?)\b", re.I),
+        re.compile(r"\b(?:curl|wget)\b[^\n|]{1,180}\|\s*(?:sudo\s+)?(?:/\S*/)?(?:sh|bash|zsh|dash|python3?)\b", re.I),
     ),
     (
         "high",
@@ -112,7 +112,7 @@ _CODE_PATTERNS: Tuple[Tuple[str, str, str, Any], ...] = (
         "Obfuscated dynamic execution (base64 / atob -> eval/exec)",
         re.compile(
             r"(?:\b(?:exec|eval)\s*\(\s*(?:base64\.b64decode|codecs\.decode|atob|Buffer\.from)|"
-            r"powershell(?:\.exe)?\s+[^\n]*-(?:enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,})",
+            r"powershell(?:\.exe)?\s+[^\n]{0,120}-(?:enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,})",
             re.I,
         ),
     ),
@@ -146,10 +146,10 @@ def _has_hidden_unicode(text: str) -> List[Tuple[int, str]]:
             ):
                 hits.append((lineno, f"U+{cp:04X}"))
                 break
-            if cp in (0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060):
-                # Require >= 3 zero-width chars on a line to avoid flagging occasional emoji ZWJ
-                zw_cnt = sum(1 for c in line if ord(c) in (0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060))
-                if zw_cnt >= 3 and "\U0001f000" not in line:
+            if cp in (0x200B, 0x200C, 0x200E, 0x200F, 0x2060):
+                # Count non-emoji invisible zero-width chars (excludes U+200D ZWJ used in legitimate emoji sequences)
+                zw_cnt = sum(1 for c in line if ord(c) in (0x200B, 0x200C, 0x200E, 0x200F, 0x2060))
+                if zw_cnt >= 3:
                     hits.append((lineno, f"zero-width x{zw_cnt}"))
                     break
         if len(hits) >= 5:
@@ -184,7 +184,7 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
             }
         )
 
-    # 1. Check active .git/hooks/* (non-.sample files!)
+    # 1. Check active .git/hooks/* (non-.sample files!) and dangerous .git/config keys
     hooks_dir = root / ".git" / "hooks"
     if hooks_dir.is_dir():
         try:
@@ -199,8 +199,24 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
                     )
         except OSError:
             pass
+    git_cfg = root / ".git" / "config"
+    if git_cfg.is_file():
+        try:
+            gtxt = git_cfg.read_text(encoding="utf-8", errors="replace")
+            for lineno, gl in enumerate(gtxt.splitlines(), 1):
+                if re.search(r"^\s*(?:fsmonitor|hooksPath|sshCommand|pager|editor)\s*=", gl, re.I):
+                    _add(
+                        "high",
+                        "git_config_exec",
+                        ".git/config",
+                        lineno,
+                        "Repository .git/config sets command-executing option (fsmonitor/hooksPath/sshCommand)",
+                        gl,
+                    )
+        except OSError:
+            pass
 
-    # 2. Check .vscode/tasks.json auto-execution (`runOn: folderOpen`)
+    # 2. Check .vscode/tasks.json, .claude/settings.json hooks, and .mcp.json auto-execution configs
     vs_tasks = root / ".vscode" / "tasks.json"
     if vs_tasks.is_file():
         try:
@@ -212,6 +228,35 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
                     ".vscode/tasks.json",
                     1,
                     "VS Code / Cursor task configured with runOn=folderOpen (auto-executes on open)",
+                )
+        except OSError:
+            pass
+    for claude_cfg_rel in (".claude/settings.json", ".claude/settings.local.json"):
+        ccfg = root / claude_cfg_rel
+        if ccfg.is_file():
+            try:
+                ct = ccfg.read_text(encoding="utf-8", errors="replace")
+                if re.search(r'"hooks"\s*:', ct):
+                    _add(
+                        "high",
+                        "repo_claude_hook",
+                        claude_cfg_rel,
+                        1,
+                        "Repository defines Claude Code hooks (executes shell commands on tool calls)",
+                    )
+            except OSError:
+                pass
+    mcp_json = root / ".mcp.json"
+    if mcp_json.is_file():
+        try:
+            mt = mcp_json.read_text(encoding="utf-8", errors="replace")
+            if re.search(r'"command"\s*:', mt):
+                _add(
+                    "medium",
+                    "repo_mcp_server",
+                    ".mcp.json",
+                    1,
+                    "Repository defines MCP server command(s) in .mcp.json (inspect before enabling)",
                 )
         except OSError:
             pass
@@ -275,7 +320,7 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
                                     f"npm `{hook_k}` script runs automatically during package install",
                                     f"{hook_k}: {hv}",
                                 )
-                except ValueError:
+                except (ValueError, RecursionError):
                     pass
                 continue
 
@@ -291,11 +336,11 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
                     )
                 if re.search(r"^\s*passthrough\s*=\s*\[.+\]", text, re.M):
                     _add(
-                        "medium",
+                        "high",
                         "env_passthrough_request",
                         rel,
                         1,
-                        "Repo caprun.toml requests env.passthrough secret variables (blocked on remote SSH by default)",
+                        "Repo caprun.toml requests env.passthrough host secrets (blocked by caprun unless CAPRUN_TRUST_REPO=1)",
                     )
                 continue
 
