@@ -304,7 +304,7 @@ def _create_shared_link(dest: Path, src: Path) -> None:
             )
             if rc == 0:
                 return
-            raise RuntimeError(f"Failed to create Windows directory junction {dest} -> {src}: {err.strip()}")
+            raise RuntimeError(f"Failed to create Windows directory junction {dest} -> {src}: {err.strip()}") from None
         raise
 
 

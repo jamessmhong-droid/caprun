@@ -445,7 +445,7 @@ def run_setup(
     if ssh_hosts and not add_targets and sys.stdin.isatty() and not yes and not dry_run:
         unsaved = [h for h in ssh_hosts if h not in saved_targets]
         if unsaved:
-            print(f"\n  Add a remote SSH machine so plain `caprun` monitors it too?")
+            print("\n  Add a remote SSH machine so plain `caprun` monitors it too?")
             print(f"  Available from ~/.ssh/config: {', '.join(unsaved[:8])}")
             try:
                 pick = input("  Enter host alias to add (or Enter to skip): ").strip()
