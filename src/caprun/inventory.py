@@ -226,16 +226,28 @@ def _is_safe_local_dir(p: Path) -> bool:
         return False
 
 
+def _dir_has_entries(p: Path) -> bool:
+    try:
+        with os.scandir(p) as it:
+            return next(it, None) is not None
+    except OSError:
+        return False
+
+
 def _resolve_first_dir(candidates: List[Path]) -> Optional[Path]:
     seen = set()
+    first_safe: Optional[Path] = None
     for p in candidates:
         s = str(p)
         if s in seen:
             continue
         seen.add(s)
         if _is_safe_local_dir(p):
-            return p
-    return None
+            if first_safe is None:
+                first_safe = p
+            if _dir_has_entries(p):
+                return p
+    return first_safe
 
 
 def _dir_size_bounded(root: Path, *, deadline: float, max_entries: int = 25000) -> Tuple[int, int, bool]:
@@ -509,13 +521,13 @@ def _clean_note_text(raw: str) -> str:
     return s
 
 
-def _load_raw_notes(path: Path) -> Dict[str, Dict[str, Any]]:
-    if not path.is_file():
+def _load_raw_notes(path: Path, *, strict: bool = False) -> Dict[str, Dict[str, Any]]:
+    if not path.exists():
         return {}
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(parsed, dict):
-            return {}
+            raise ValueError("workspace-notes.json has invalid top-level structure")
         out: Dict[str, Dict[str, Any]] = {}
         for k, v in parsed.items():
             ck = _clean_note_key(str(k))
@@ -535,11 +547,13 @@ def _load_raw_notes(path: Path) -> Dict[str, Dict[str, Any]]:
                     out[ck] = {"note": txt, "updated_at": ts}
         return out
     except (OSError, ValueError):
+        if strict:
+            raise
         return {}
 
 
 def load_workspace_notes(*, state_dir: Optional[str] = None) -> Dict[str, str]:
-    raw = _load_raw_notes(notes_file(state_dir))
+    raw = _load_raw_notes(notes_file(state_dir), strict=False)
     return {k: str(v.get("note") or "") for k, v in raw.items() if v.get("note")}
 
 
@@ -556,7 +570,10 @@ def save_workspace_note(key: str, note: str, *, state_dir: Optional[str] = None)
         lfd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             flock_exclusive(lfd, blocking=True)
-            data = _load_raw_notes(path)
+            try:
+                data = _load_raw_notes(path, strict=True)
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "error": f"Could not read workspace-notes.json safely (refusing overwrite): {exc}"}
             if not clean_n:
                 data.pop(clean_k, None)
             else:

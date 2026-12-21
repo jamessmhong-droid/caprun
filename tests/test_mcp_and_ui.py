@@ -1888,6 +1888,96 @@ class TestMCPAndUI(unittest.TestCase):
                 self.assertTrue(fm_gpu._llm_key_matches(ol_llms[0], {"local:ollama:11434"}, target_alias="local"))
                 self.assertTrue(fm_gpu._llm_key_matches(ol_llms[0], {"ollama:11434"}, target_alias="local"))
 
+            # 11. Fable Backend + UX audit regressions:
+            # 11a. ComfyUI cancel only calls /interrupt if OUR prompt_id is in queue_running (never kills other clients!)
+            comfy_calls: list[tuple[str, str, object]] = []
+            cancel_c_ev = threading.Event()
+
+            def _mock_comfy_other_running(url: str, *, method: str = "GET", payload=None, timeout: float = 30.0):
+                comfy_calls.append((method, url, payload))
+                if url.endswith("/prompt"):
+                    cancel_c_ev.set()
+                    return (200, {"prompt_id": "our-pid"})
+                if method == "GET" and url.endswith("/queue"):
+                    return (200, {"queue_running": [[0, "someone-else-pid"]], "queue_pending": []})
+                return (200, {})
+
+            with mock.patch.object(flow, "_http_json", side_effect=_mock_comfy_other_running):
+                ok_cc, _, err_cc = fm._run_single_node("r-cc", comfy_node, "hi", cancel_c_ev)
+                self.assertFalse(ok_cc)
+                self.assertEqual(err_cc, "Canceled")
+                self.assertFalse(any("/interrupt" in u for _, u, _ in comfy_calls), comfy_calls)
+
+            # 11b. ComfyUI allows >8KB workflows without truncation; non-ComfyUI rejects >8KB explicitly
+            big_wf = json.dumps({"6": {"inputs": {"text": "A" * 15000}}})
+            norm_big, err_big = flow.validate_and_normalize_flow(
+                {"id": "big-comfy", "name": "Big", "nodes": [{"id": "c1", "title": "C1", "engine": "comfyui", "prompt": big_wf}]}
+            )
+            self.assertIsNotNone(norm_big, err_big)
+            assert norm_big is not None
+            self.assertEqual(len(norm_big["nodes"][0]["prompt"]), len(big_wf))
+            norm_too_big, _ = flow.validate_and_normalize_flow(
+                {"id": "big-llm", "name": "BigLLM", "nodes": [{"id": "l1", "title": "L1", "engine": "ollama", "prompt": "X" * 9000}]}
+            )
+            self.assertIsNone(norm_too_big)
+
+            # 11c. 400-digit integer OverflowError guard + [{id:""}, {id:"n1"}] edge remapping
+            norm_ov, err_ov = flow.validate_and_normalize_flow(
+                {
+                    "id": "ov-test",
+                    "name": "OV",
+                    "nodes": [
+                        {"id": "", "title": "First", "engine": "mock_demo", "x": 10**400},
+                        {"id": "n1", "title": "Second", "engine": "mock_demo"},
+                        {"id": "n2", "title": "Third", "engine": "mock_demo"},
+                    ],
+                    "edges": [{"from": "n1", "to": "n2"}],
+                }
+            )
+            self.assertIsNotNone(norm_ov, err_ov)
+            assert norm_ov is not None
+            second_id = norm_ov["nodes"][1]["id"]
+            self.assertEqual(norm_ov["edges"][0]["from"], second_id)
+
+            # 11d. Corrupt workspace-notes.json refused (never wipes notes) + _resolve_first_dir prefers populated dir
+            corrupt_notes_dir = str(Path(tmp) / "corrupt_notes")
+            nf = inventory.notes_file(corrupt_notes_dir)
+            nf.parent.mkdir(parents=True, exist_ok=True)
+            nf.write_text("{corrupt notes", encoding="utf-8")
+            rn_bad = inventory.save_workspace_note("k1", "v1", state_dir=corrupt_notes_dir)
+            self.assertFalse(rn_bad["ok"])
+            self.assertEqual(nf.read_text(encoding="utf-8"), "{corrupt notes")
+
+            empty_d = Path(tmp) / "empty_models"
+            full_d = Path(tmp) / "full_models"
+            empty_d.mkdir()
+            full_d.mkdir()
+            (full_d / "model.safetensors").write_bytes(b"1234")
+            self.assertEqual(inventory._resolve_first_dir([empty_d, full_d]), full_d)
+
+            # 11e. Fail-closed LLM unlock on corrupt flows.json + remote endpoint suffix lock match
+            with mock.patch.object(flow, "_http_json") as m_corrupt_http:
+                fm_corrupt._unload_model_safely(
+                    "r-corrupt",
+                    {"title": "N1", "engine": "ollama", "endpoint": "http://127.0.0.1:11434", "model_name": "qwen"},
+                )
+                m_corrupt_http.assert_not_called()
+
+            fm_gpu.set_llm_protected("remotebox:ollama:11434", True)
+            with mock.patch.object(flow, "_http_json") as m_rem_http:
+                fm_gpu._unload_model_safely(
+                    "r-rem",
+                    {"title": "Remote", "engine": "ollama", "target": "local", "endpoint": "http://10.0.0.9:11434", "model_name": "qwen"},
+                )
+                m_rem_http.assert_not_called()
+
+            # 11f. UX 9-Law markup + CSS specificity invariants in UI_HTML
+            self.assertIn('id="simpleNav"', UI_HTML)
+            self.assertIn('id="flowProgressBox"', UI_HTML)
+            self.assertIn('id="flowCompleteBanner"', UI_HTML)
+            self.assertIn(".btn-cta-danger:hover:not(:disabled)", UI_HTML)
+            self.assertIn("scroll-margin-top:", UI_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

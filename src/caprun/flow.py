@@ -25,6 +25,7 @@ import os
 import re
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -312,7 +313,7 @@ def default_flows() -> List[Dict[str, Any]]:
                     "model_profile": "cpu-seatbelt",
                     "endpoint": "",
                     "model_name": "",
-                    "prompt": "python3 -c \"import os; print('Received from LLM:', os.environ.get('CAPRUN_PREV_OUTPUT', '')[:200])\"",
+                    "prompt": f"{'python' if sys.platform == 'win32' else 'python3'} -c \"import os; print('Received from LLM:', os.environ.get('CAPRUN_PREV_OUTPUT', '')[:200])\"",
                     "target": "local",
                     "unload_after": False,
                     "min_vram_gb": 0.0,
@@ -330,7 +331,7 @@ def default_flows() -> List[Dict[str, Any]]:
 def _safe_finite_float(val: Any, default: float, lo: float, hi: float) -> float:
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if not math.isfinite(f):
         return default
@@ -386,6 +387,10 @@ def validate_and_normalize_flow(raw: Dict[str, Any]) -> Tuple[Optional[Dict[str,
         nx = int(round(_safe_finite_float(rn.get("x"), float(36 + idx * 300), 0.0, 4000.0)))
         ny = int(round(_safe_finite_float(rn.get("y"), 54.0, 0.0, 3000.0)))
         target = re.sub(r"[^A-Za-z0-9_-]", "", str(rn.get("target") or "local").strip())[:48] or "local"
+        prompt_raw = str(rn.get("prompt") or "")
+        prompt_cap = 512_000 if engine == "comfyui" else 8_000
+        if len(prompt_raw) > prompt_cap:
+            return (None, f"Node {title}: prompt too long ({len(prompt_raw)} > {prompt_cap} chars)")
         nodes.append(
             {
                 "id": nid,
@@ -396,7 +401,7 @@ def validate_and_normalize_flow(raw: Dict[str, Any]) -> Tuple[Optional[Dict[str,
                 "model_profile": " ".join(str(rn.get("model_profile") or "").split())[:64],
                 "endpoint": clean_ep,
                 "model_name": " ".join(str(rn.get("model_name") or "").split())[:120],
-                "prompt": str(rn.get("prompt") or "")[:8000],
+                "prompt": prompt_raw,
                 "target": target,
                 "unload_after": bool(rn.get("unload_after", False)),
                 "min_vram_gb": min_vram,
@@ -415,8 +420,8 @@ def validate_and_normalize_flow(raw: Dict[str, Any]) -> Tuple[Optional[Dict[str,
                 continue
             raw_src = str(re_item.get("from") or "").strip()
             raw_dst = str(re_item.get("to") or "").strip()
-            src = raw_src if raw_src in node_ids else raw_id_map.get(raw_src, "")
-            dst = raw_dst if raw_dst in node_ids else raw_id_map.get(raw_dst, "")
+            src = raw_id_map.get(raw_src) or (raw_src if raw_src in node_ids else "")
+            dst = raw_id_map.get(raw_dst) or (raw_dst if raw_dst in node_ids else "")
             if src not in node_ids or dst not in node_ids or src == dst:
                 continue
             if (src, dst) in seen_pairs:
@@ -965,6 +970,15 @@ class FlowManager:
             if active_edge_id is not None:
                 rec["active_edge_id"] = active_edge_id
 
+    def _read_protected_set_strict(self) -> Optional[Set[str]]:
+        """Read protected_llms strictly; returns None if flows.json is unreadable/corrupt (fail closed)."""
+        with _FLOW_STORE_LOCK:
+            try:
+                store = _read_flow_store_unlocked(flows_file(self.state_dir), strict=True)
+            except (OSError, ValueError):
+                return None
+        return {_normalize_llm_lock_key(x) for x in (store.get("protected_llms") or []) if _normalize_llm_lock_key(x)}
+
     def _wait_for_busy_llms_and_vram(
         self,
         run_id: str,
@@ -981,8 +995,19 @@ class FlowManager:
 
         deadline = time.monotonic() + max_wait_s
         while not cancel_ev.is_set():
-            store = load_flow_store(state_dir=self.state_dir)
-            prot_set = {_normalize_llm_lock_key(x) for x in (store.get("protected_llms") or []) if x}
+            prot_set = self._read_protected_set_strict()
+            if prot_set is None:
+                # Fail closed when flows.json is temporarily unreadable/corrupt (never silently bypass locks!)
+                self._set_node_state(
+                    run_id,
+                    node["id"],
+                    state="waiting_llm",
+                    status_note="🔒 Waiting: could not read flows.json protection locks",
+                )
+                if time.monotonic() >= deadline:
+                    return (False, "Could not read flows.json protection locks (failing closed to keep local LLMs safe).")
+                cancel_ev.wait(1.0)
+                continue
             info = self.inspect_active_llms(target, prot_set)
             # Always protect explicitly locked busy LLMs even if respect_busy_llm is OFF!
             busy_to_wait = info["busy_llms"] if respect_busy_llm else info["busy_locked_llms"]
@@ -1036,14 +1061,19 @@ class FlowManager:
         model = str(node.get("model_name") or "").strip()
         target = _normalize_llm_lock_key(str(node.get("target") or "local"))
         port = ""
+        ep_host = ""
         if ep:
             try:
-                p = urllib.parse.urlparse(ep).port
+                parsed_ep = urllib.parse.urlparse(ep)
+                p = parsed_ep.port
                 port = str(p) if p else ""
+                ep_host = (parsed_ep.hostname or "").strip().lower()
             except ValueError:
                 port = ""
-        store = load_flow_store(state_dir=self.state_dir)
-        prot_set = {_normalize_llm_lock_key(x) for x in (store.get("protected_llms") or []) if x}
+        prot_set = self._read_protected_set_strict()
+        if prot_set is None:
+            self._append_event(run_id, f"🔒 {node['title']}: skipped VRAM unload (could not verify protection locks).")
+            return
 
         cands = {c for c in (engine, _normalize_llm_lock_key(model)) if c}
         if engine and port:
@@ -1052,7 +1082,12 @@ class FlowManager:
                 cands.add(f"{target}:{engine}:{port}")
         if target and engine:
             cands.add(f"{target}:{engine}")
-        if any(c in prot_set for c in cands):
+        is_remote_ep = bool(ep_host and ep_host not in ("127.0.0.1", "localhost", "::1"))
+        suffix_locked = is_remote_ep and bool(
+            (engine and port and any(p.endswith(f":{engine}:{port}") for p in prot_set))
+            or (engine and not port and any(p.endswith(f":{engine}") for p in prot_set))
+        )
+        if any(c in prot_set for c in cands) or suffix_locked:
             self._append_event(run_id, f"🔒 {node['title']}: skipped VRAM unload (LLM is protected).")
             return
 
@@ -1183,10 +1218,13 @@ class FlowManager:
                                     files.append(str(item["filename"]))
                     return (True, ", ".join(files) if files else f"ComfyUI job {pid} completed", "")
                 cancel_ev.wait(1.0)
+            # Abort our prompt on cancel OR timeout without interrupting OTHER clients' ComfyUI renders!
+            _http_json(f"{ep}/queue", method="POST", payload={"delete": [pid]}, timeout=5.0)
+            q_code, q_data = _http_json(f"{ep}/queue", method="GET", timeout=5.0)
+            q_running = (q_data.get("queue_running") or []) if q_code == 200 and isinstance(q_data, dict) else []
+            if any(isinstance(it, list) and len(it) > 1 and str(it[1]) == pid for it in q_running):
+                _http_json(f"{ep}/interrupt", method="POST", payload={"prompt_id": pid}, timeout=5.0)
             if cancel_ev.is_set():
-                # Best-effort stop on ComfyUI so GPU isn't left occupied after cancel
-                _http_json(f"{ep}/queue", method="POST", payload={"delete": [pid]}, timeout=5.0)
-                _http_json(f"{ep}/interrupt", method="POST", payload={}, timeout=5.0)
                 return (False, "", "Canceled")
             return (False, "", f"ComfyUI prompt {pid} timed out")
 
@@ -1228,6 +1266,10 @@ class FlowManager:
                     if wres.get("state") not in ("running", "launching", "queued", "stopping"):
                         res = wres
                         break
+                else:
+                    if self._cancel_caprun_job:
+                        self._cancel_caprun_job(target_alias, jid)
+                    return (False, "", f"Script job {jid} timed out after 600s and was canceled")
             tail = "\n".join(res.get("tail") or []).strip()
             if res.get("state") != "succeeded":
                 return (False, tail, f"Job ended in state={res.get('state')} (exit {res.get('exit_code')})")
@@ -1254,6 +1296,7 @@ class FlowManager:
         respect_busy = bool(flow.get("respect_busy_llm", True))
         prev_profile = ""
         final_state = "succeeded"
+        current_nid = ""
 
         try:
             for idx, nid in enumerate(order):
@@ -1262,6 +1305,7 @@ class FlowManager:
                     for rem_id in order[idx:]:
                         self._set_node_state(run_id, rem_id, state="canceled", status_note="Canceled")
                     break
+                current_nid = nid
                 node = node_map[nid]
                 parent_pairs = parents_by_node.get(nid) or []
                 active_edge = parent_pairs[0][1] if parent_pairs else ""
@@ -1281,20 +1325,22 @@ class FlowManager:
                 else:
                     self._set_node_state(run_id, nid, active_edge_id=active_edge)
 
-                ok_guard, guard_err = self._wait_for_busy_llms_and_vram(
-                    run_id,
-                    node,
-                    respect_busy_llm=respect_busy,
-                    cancel_ev=cancel_ev,
-                )
-                if not ok_guard:
-                    final_state = "canceled" if cancel_ev.is_set() else "failed"
-                    self._set_node_state(run_id, nid, state=final_state, error=guard_err)
-                    if cancel_ev.is_set():
-                        for rem_id in order[idx + 1 :]:
-                            self._set_node_state(run_id, rem_id, state="canceled", status_note="Canceled")
-                    self._append_event(run_id, f"⚠️ {node['title']}: {guard_err}")
-                    break
+                # Mock zero-setup demo touches no GPU/VRAM so never stall behind a busy resident LLM
+                if node.get("engine") != "mock_demo":
+                    ok_guard, guard_err = self._wait_for_busy_llms_and_vram(
+                        run_id,
+                        node,
+                        respect_busy_llm=respect_busy,
+                        cancel_ev=cancel_ev,
+                    )
+                    if not ok_guard:
+                        final_state = "canceled" if cancel_ev.is_set() else "failed"
+                        self._set_node_state(run_id, nid, state=final_state, error=guard_err)
+                        if cancel_ev.is_set():
+                            for rem_id in order[idx + 1 :]:
+                                self._set_node_state(run_id, rem_id, state="canceled", status_note="Canceled")
+                        self._append_event(run_id, f"⚠️ {node['title']}: {guard_err}")
+                        break
 
                 ok, out_text, err_text = self._run_single_node(run_id, node, prev_output, cancel_ev)
                 if cancel_ev.is_set():
@@ -1317,17 +1363,15 @@ class FlowManager:
                     status_note="Done",
                     output=out_text,
                 )
+                current_nid = ""
                 self._append_event(run_id, f"✅ {node['title']} done")
                 if node.get("unload_after"):
                     self._unload_model_safely(run_id, node)
                 prev_profile = cur_profile
         except Exception as exc:
             final_state = "failed"
-            with self._lock:
-                rec_err = self._runs.get(run_id)
-                active_nid = str(rec_err.get("active_node_id") or "") if rec_err is not None else ""
-            if active_nid:
-                self._set_node_state(run_id, active_nid, state="failed", error=str(exc))
+            if current_nid:
+                self._set_node_state(run_id, current_nid, state="failed", error=str(exc))
             self._append_event(run_id, f"❌ Flow internal error: {exc}")
         finally:
             with self._lock:

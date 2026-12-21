@@ -125,8 +125,8 @@ UI_HTML = r"""<!DOCTYPE html>
     font-family: var(--sans);
     transition: background 0.15s, border-color 0.15s, transform 0.08s;
   }
-  .btn:hover { background: var(--panel-3); border-color: rgba(148, 163, 184, 0.42); }
-  .btn:active { transform: translateY(1px); }
+  .btn:hover:not(:disabled) { background: var(--panel-3); border-color: rgba(148, 163, 184, 0.42); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
   .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn-primary {
     background: linear-gradient(135deg, #4f46e5, #2563eb);
@@ -309,6 +309,7 @@ UI_HTML = r"""<!DOCTYPE html>
     border: 1px solid var(--border);
     border-radius: 13px;
     padding: 16px;
+    scroll-margin-top: 76px;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 6px 24px rgba(0, 0, 0, 0.22);
   }
   .section-head {
@@ -1081,8 +1082,8 @@ UI_HTML = r"""<!DOCTYPE html>
   body.simple-mode #protectedSection { display: none; }
   body.simple-mode #protectedSection.has-active { display: block; order: 2; }
   body.simple-mode #detectedSection { order: 1; }
-  body.simple-mode #simpleSafetySection { order: 3; }
-  body.simple-mode #flowSection { order: 4; }
+  body.simple-mode #flowSection { order: 3; }
+  body.simple-mode #simpleSafetySection { order: 4; }
   body.simple-mode #inventorySection { order: 1; }
   body.simple-mode #machinesSection { order: 2; }
   body.simple-mode #llmSection { order: 3; }
@@ -1620,17 +1621,234 @@ UI_HTML = r"""<!DOCTYPE html>
     background: #0b1120;
     color: #93c5fd;
     border-radius: 999px;
-    padding: 2px 8px;
-    font-size: 10.5px;
+    padding: 5px 12px;
+    min-height: 28px;
+    font-size: 11.5px;
     font-weight: 700;
     cursor: pointer;
     font-family: var(--mono);
+    transition: background 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
   }
   .flow-port-btn.port-out { color: #86efac; }
   .flow-port-btn:hover, .flow-port-btn.active {
     background: rgba(56, 189, 248, 0.22);
     border-color: #38bdf8;
     color: #fff;
+  }
+  .flow-port-btn:active { transform: translateY(1px); }
+  /* UX Psychology Laws: Fitts / Von Restorff / Doherty / Goal-Gradient / Peak-End / Miller / Tesler */
+  .btn { transition: background 0.12s ease, border-color 0.12s ease, transform 0.08s ease, opacity 0.12s ease; }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn.is-loading { opacity: 0.78; cursor: wait; }
+  .btn-cta {
+    padding: 9px 16px;
+    min-height: 36px;
+    font-size: 13px;
+    font-weight: 700;
+    border-radius: 9px;
+    background: linear-gradient(135deg, #2563eb, #4f46e5);
+    border: 1px solid #60a5fa;
+    color: #ffffff;
+    box-shadow: 0 4px 16px rgba(59, 130, 246, 0.34);
+  }
+  .btn-cta:hover:not(:disabled) {
+    background: linear-gradient(135deg, #3b82f6, #6366f1);
+    border-color: #93c5fd;
+  }
+  .btn-cta-ok {
+    background: linear-gradient(135deg, #16a34a, #059669);
+    border-color: #4ade80;
+    box-shadow: 0 4px 16px rgba(34, 197, 94, 0.28);
+  }
+  .btn-cta-ok:hover:not(:disabled) {
+    background: linear-gradient(135deg, #22c55e, #10b981);
+    border-color: #86efac;
+  }
+  .btn-cta-danger {
+    background: linear-gradient(135deg, #dc2626, #b91c1c);
+    border-color: #f87171;
+    box-shadow: 0 4px 14px rgba(239, 68, 68, 0.30);
+  }
+  .btn-cta-danger:hover:not(:disabled) {
+    background: linear-gradient(135deg, #ef4444, #dc2626);
+    border-color: #fca5a5;
+  }
+  .btn-order {
+    min-width: 30px;
+    min-height: 28px;
+    padding: 3px 8px;
+    font-weight: 700;
+  }
+  .simple-nav {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+    padding: 8px 10px;
+    background: rgba(14, 20, 33, 0.86);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+  }
+  body.simple-mode .simple-nav { display: flex; }
+  .simple-nav-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    min-height: 32px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #cbd5e1;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: var(--sans);
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+  .simple-nav-btn:hover {
+    background: var(--panel-2);
+    border-color: var(--border-hi);
+    color: var(--text);
+  }
+  .simple-nav-btn.active {
+    background: rgba(59, 130, 246, 0.16);
+    border-color: rgba(96, 165, 250, 0.45);
+    color: #93c5fd;
+  }
+  .flow-progress {
+    margin-bottom: 10px;
+    padding: 10px 12px;
+    background: rgba(15, 23, 42, 0.88);
+    border: 1px solid rgba(56, 189, 248, 0.36);
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .flow-progress.done {
+    border-color: rgba(34, 197, 94, 0.42);
+    background: rgba(20, 40, 32, 0.48);
+  }
+  .flow-progress.fail {
+    border-color: rgba(239, 68, 68, 0.42);
+    background: rgba(45, 20, 26, 0.48);
+  }
+  .flow-progress-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .flow-progress-bar {
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    overflow: hidden;
+    appearance: none;
+    border: none;
+    background: rgba(148, 163, 184, 0.18);
+  }
+  .flow-progress-bar::-webkit-progress-bar {
+    background: rgba(148, 163, 184, 0.18);
+    border-radius: 999px;
+  }
+  .flow-progress-bar::-webkit-progress-value {
+    background: linear-gradient(90deg, #38bdf8, #6366f1);
+    border-radius: 999px;
+    transition: width 0.3s ease;
+  }
+  .flow-progress-bar::-moz-progress-bar {
+    background: linear-gradient(90deg, #38bdf8, #6366f1);
+    border-radius: 999px;
+  }
+  .flow-progress.done .flow-progress-bar::-webkit-progress-value { background: linear-gradient(90deg, #22c55e, #10b981); }
+  .flow-progress.done .flow-progress-bar::-moz-progress-bar { background: linear-gradient(90deg, #22c55e, #10b981); }
+  .flow-progress.fail .flow-progress-bar::-webkit-progress-value { background: #ef4444; }
+  .flow-progress.fail .flow-progress-bar::-moz-progress-bar { background: #ef4444; }
+  .peak-banner {
+    margin-bottom: 10px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    background: linear-gradient(135deg, rgba(20, 83, 45, 0.42), rgba(14, 24, 38, 0.94));
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .peak-banner.warn {
+    border-color: rgba(245, 158, 11, 0.45);
+    background: linear-gradient(135deg, rgba(66, 32, 6, 0.42), rgba(14, 24, 38, 0.94));
+  }
+  .peak-banner-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .peak-banner-title {
+    font-size: 13.5px;
+    font-weight: 800;
+    color: #bbf7d0;
+  }
+  .peak-banner.warn .peak-banner-title { color: #fde68a; }
+  .peak-banner-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .cleanup-peak {
+    padding: 9px 12px;
+    border-radius: 9px;
+    border: 1px solid rgba(34, 197, 94, 0.44);
+    background: rgba(20, 83, 45, 0.34);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #bbf7d0;
+  }
+  .flow-autofill-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    background: rgba(30, 58, 138, 0.18);
+    border: 1px solid rgba(96, 165, 250, 0.28);
+    border-radius: 8px;
+    font-size: 12px;
+  }
+  .flow-adv-details {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    background: rgba(7, 11, 18, 0.55);
+  }
+  .flow-adv-details > summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 700;
+    color: #93c5fd;
+    user-select: none;
+    list-style: none;
+  }
+  .flow-adv-details > summary::-webkit-details-marker { display: none; }
+  .flow-adv-inner {
+    margin-top: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
   .flow-editor {
     margin-top: 11px;
@@ -1703,6 +1921,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
 <div class="shell">
   <section id="healthBanner" class="health-banner"></section>
+  <nav id="simpleNav" class="simple-nav" aria-label="Quick sections"></nav>
   <section id="kpiStrip" class="kpi-strip"></section>
   <section id="valueStrip" class="value-strip hidden">
     <div class="value-tile">
@@ -1772,6 +1991,8 @@ UI_HTML = r"""<!DOCTYPE html>
         <div id="flowToolbar" class="flow-toolbar"></div>
         <div id="flowLlmBar" class="flow-llm-bar"></div>
         <div id="flowDesc" class="flow-desc"></div>
+        <div id="flowProgressBox" class="hidden"></div>
+        <div id="flowCompleteBanner" class="hidden"></div>
         <div id="flowCanvasHost"></div>
         <div id="flowNodeEditor" class="hidden"></div>
         <div id="flowRunPanel" class="hidden"></div>
@@ -2504,6 +2725,9 @@ UI_HTML = r"""<!DOCTYPE html>
   let inventoryLoading = false;
   let confirmCleanupIdle = false;
   let confirmCleanupSnapshot = null;
+  let cleanupIdleInFlight = "";
+  let lastCleanupResult = null;
+  let activeSimpleTab = "detectedSection";
   let flowStore = { flows: [], protected_llms: [], runs: [] };
   let flowProtectedLlms = [];
   let selectedFlowId = "demo-swap-pipeline";
@@ -2515,10 +2739,37 @@ UI_HTML = r"""<!DOCTYPE html>
     return "cards";
   })();
   let flowEditingNodeId = null;
+  let activeFlowEditorApply = null;
   let flowWiringFromId = null;
   let flowDragging = false;
   let flowDirty = false;
   let flowPollTimer = null;
+  const dismissedFlowRunIds = new Set();
+  const seenFlowRunIds = new Set();
+  let flowStartingFlowId = "";
+  const busyActionKeys = new Set();
+
+  async function withInstantFeedback(btn, loadingText, fn, actionKey) {
+    if (btn && btn.classList.contains("is-loading")) return;
+    if (actionKey && busyActionKeys.has(actionKey)) return;
+    const prevText = btn ? btn.textContent : "";
+    if (actionKey) busyActionKeys.add(actionKey);
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add("is-loading");
+      if (loadingText) btn.textContent = loadingText;
+    }
+    try {
+      return await fn();
+    } finally {
+      if (actionKey) busyActionKeys.delete(actionKey);
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        btn.classList.remove("is-loading");
+        if (loadingText) btn.textContent = prevText;
+      }
+    }
+  }
   let selectedTargetFilter = "ALL";
   let agentFilter = "all";
   let agentSort = "default";
@@ -2841,21 +3092,23 @@ UI_HTML = r"""<!DOCTYPE html>
     } catch (_) {}
   }
 
-  async function saveProjectNote(noteKey, noteText) {
+  async function saveProjectNote(noteKey, noteText, btn) {
     if (READ_ONLY || !SESSION_TOKEN) return;
-    try {
-      const res = await postAction("/api/action/save_note", { key: noteKey, note: noteText });
-      if (!res.ok) {
-        showToast(res.error || "Could not save note", true);
-        return;
+    await withInstantFeedback(btn, lang === "ko" ? "⏳ 저장 중..." : "⏳ Saving...", async () => {
+      try {
+        const res = await postAction("/api/action/save_note", { key: noteKey, note: noteText });
+        if (!res.ok) {
+          showToast(res.error || "Could not save note", true);
+          return;
+        }
+        if (res.notes && typeof res.notes === "object") workspaceNotes = res.notes;
+        editingNoteKey = null;
+        showToast(lang === "ko" ? "✅ 작업 메모 저장됨" : "✅ Project note saved", false);
+        if (latestPayload) renderAll(latestPayload);
+      } catch (e) {
+        showToast(String(e), true);
       }
-      if (res.notes && typeof res.notes === "object") workspaceNotes = res.notes;
-      editingNoteKey = null;
-      showToast(lang === "ko" ? "작업 메모 저장됨" : "Project note saved", false);
-      if (latestPayload) renderAll(latestPayload);
-    } catch (e) {
-      showToast(String(e), true);
-    }
+    });
   }
 
   async function loadInventory(force) {
@@ -2880,44 +3133,59 @@ UI_HTML = r"""<!DOCTYPE html>
 
   async function openInventoryDir(storageKey, btn) {
     if (READ_ONLY || !SESSION_TOKEN) return;
-    if (btn) btn.disabled = true;
-    try {
-      const res = await postAction("/api/action/open_inventory_folder", { key: storageKey });
-      if (!res.ok) showToast(res.error || "Could not open folder", true);
-      else showToast((lang === "ko" ? "폴더 열림: " : "Opened: ") + (res.display_path || storageKey), false);
-    } catch (e) {
-      showToast(String(e), true);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
+    await withInstantFeedback(btn, lang === "ko" ? "⏳ 여는 중..." : "⏳ Opening...", async () => {
+      try {
+        const res = await postAction("/api/action/open_inventory_folder", { key: storageKey });
+        if (!res.ok) showToast(res.error || "Could not open folder", true);
+        else showToast((lang === "ko" ? "📂 폴더 열림: " : "📂 Opened: ") + (res.display_path || storageKey), false);
+      } catch (e) {
+        showToast(String(e), true);
+      }
+    });
   }
 
   async function cleanupIdleAgents(idleEntries, op, btn) {
-    if (READ_ONLY || !SESSION_TOKEN || !idleEntries.length) return;
-    if (btn) btn.disabled = true;
-    try {
-      const items = idleEntries.map(x => ({
-        target: x.target,
-        pid: x.agent.pid,
-        proc_start_time: x.agent.proc_start_time || ""
-      }));
-      const res = await postAction("/api/action/cleanup_idle", { op: op, items: items });
-      confirmCleanupIdle = false;
-      if (!res.ok) {
-        showToast(res.error || "Cleanup failed", true);
-      } else {
-        const n = Number(res.count || 0);
-        const msg = op === "pause"
-          ? (lang === "ko" ? ("오래 안 쓴 AI " + n + "개를 잠재웠어요 (대화 내용 유지)") : ("Paused " + n + " idle AI session(s) (context kept)"))
-          : (lang === "ko" ? ("방치된 AI 세션 " + n + "개를 정리했어요") : ("Closed " + n + " idle AI session(s)"));
-        showToast(msg, false);
+    if (READ_ONLY || !SESSION_TOKEN || !idleEntries.length || cleanupIdleInFlight) return;
+    const loadTxt = op === "pause"
+      ? (lang === "ko" ? "⏳ 잠재우는 중..." : "⏳ Pausing...")
+      : (lang === "ko" ? "⏳ 정리 중..." : "⏳ Closing...");
+    const rssByKey = new Map(idleEntries.map(x => [x.target + ":" + x.agent.pid, Number((x.agent && x.agent.rss_bytes) || 0)]));
+    cleanupIdleInFlight = op;
+    await withInstantFeedback(btn, loadTxt, async () => {
+      try {
+        const items = idleEntries.map(x => ({
+          target: x.target,
+          pid: x.agent.pid,
+          proc_start_time: x.agent.proc_start_time || ""
+        }));
+        const res = await postAction("/api/action/cleanup_idle", { op: op, items: items });
+        confirmCleanupIdle = false;
+        confirmCleanupSnapshot = null;
+        if (!res.ok) {
+          showToast(res.error || "Cleanup failed", true);
+        } else {
+          const n = Number(res.count || 0);
+          let freedBytes = 0;
+          if (op === "terminate" && Array.isArray(res.succeeded)) {
+            for (const s of res.succeeded) {
+              freedBytes += Number(rssByKey.get(s.target + ":" + s.pid) || 0);
+            }
+          }
+          if (n > 0) {
+            lastCleanupResult = { count: n, op: op, freedBytes: freedBytes, ts: Date.now() };
+          }
+          const msg = op === "pause"
+            ? (lang === "ko" ? ("🎉 오래 안 쓴 AI " + n + "개를 잠재웠어요 (대화 내용 유지)") : ("🎉 Paused " + n + " idle AI session(s) (context kept)"))
+            : (lang === "ko" ? ("🎉 방치된 AI 세션 " + n + "개를 정리했어요") : ("🎉 Closed " + n + " idle AI session(s)"));
+          showToast(msg, false);
+        }
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        cleanupIdleInFlight = "";
+        if (latestPayload) renderAll(latestPayload);
       }
-      if (latestPayload) renderAll(latestPayload);
-    } catch (e) {
-      showToast(String(e), true);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
+    }, "cleanup_idle");
   }
 
   notifyBtn.addEventListener("click", async () => {
@@ -3669,6 +3937,8 @@ UI_HTML = r"""<!DOCTYPE html>
 
   langBtn.addEventListener("click", () => {
     editingNoteKey = null;
+    flowEditingNodeId = null;
+    activeFlowEditorApply = null;
     lang = (lang === "ko") ? "en" : "ko";
     try { localStorage.setItem("caprun_lang", lang); } catch (_) {}
     applyStaticLabels();
@@ -4310,14 +4580,15 @@ UI_HTML = r"""<!DOCTYPE html>
             inp.maxLength = 120;
             inp.value = existingNote;
             inp.placeholder = lang === "ko" ? "이 폴더에서 하는 작업 메모 (예: 블로그 메인 수정)" : "Short note for this project (e.g. Landing page)";
+            const svB = el("button", "btn btn-xs btn-primary", t("saveMemoBtn"));
+            svB.type = "button";
+            svB.addEventListener("click", () => saveProjectNote(noteKey, inp.value, svB));
             inp.addEventListener("keydown", (ev) => {
-              if (ev.key === "Enter") { ev.preventDefault(); saveProjectNote(noteKey, inp.value); }
+              if (ev.isComposing) return;
+              if (ev.key === "Enter") { ev.preventDefault(); saveProjectNote(noteKey, inp.value, svB); }
               else if (ev.key === "Escape") { editingNoteKey = null; if (latestPayload) renderAll(latestPayload); }
             });
             noteRow.appendChild(inp);
-            const svB = el("button", "btn btn-xs btn-primary", t("saveMemoBtn"));
-            svB.type = "button";
-            svB.addEventListener("click", () => saveProjectNote(noteKey, inp.value));
             const cnB = el("button", "btn btn-xs btn-ghost", t("confirmNo"));
             cnB.type = "button";
             cnB.addEventListener("click", () => { editingNoteKey = null; if (latestPayload) renderAll(latestPayload); });
@@ -5536,6 +5807,29 @@ UI_HTML = r"""<!DOCTYPE html>
     box.className = "health-banner " + level;
     box.replaceChildren();
 
+    // Peak-End Rule: celebratory confirmation card right after 1-click idle cleanup
+    if (lastCleanupResult && lastCleanupResult.count > 0 && (Date.now() - lastCleanupResult.ts) < 30000) {
+      const pk = el("div", "cleanup-peak");
+      const freedTxt = (lastCleanupResult.op === "terminate" && lastCleanupResult.freedBytes > 0)
+        ? (" · " + (isKo ? "약 " : "~") + fmtBytes(lastCleanupResult.freedBytes))
+        : "";
+      const pkText = lastCleanupResult.op === "pause"
+        ? (isKo
+          ? ("🎉 정리 완료! 방치 AI " + lastCleanupResult.count + "개 잠재움 (대화 내용 그대로 유지)")
+          : ("🎉 Done! Paused " + lastCleanupResult.count + " idle AI session(s) (chat context preserved)"))
+        : (isKo
+          ? ("🎉 깔끔하게 정리됐어요! 방치 AI " + lastCleanupResult.count + "개 종료" + freedTxt + " 확보")
+          : ("🎉 All clean! Closed " + lastCleanupResult.count + " idle AI session(s)" + freedTxt + " freed"));
+      pk.appendChild(el("span", "", pkText));
+      const pkX = el("button", "btn btn-xs btn-ghost", "✕");
+      pkX.type = "button";
+      pkX.addEventListener("click", () => { lastCleanupResult = null; if (latestPayload) renderAll(latestPayload); });
+      pk.appendChild(pkX);
+      box.appendChild(pk);
+    } else if (lastCleanupResult) {
+      lastCleanupResult = null;
+    }
+
     const top = el("div", "health-top");
     const copy = el("div", "health-copy");
     const titleRow = el("div", "health-title-row");
@@ -5558,9 +5852,21 @@ UI_HTML = r"""<!DOCTYPE html>
     top.appendChild(copy);
 
     const acts = el("div", "health-actions");
-    if (!hideMut && cleanupCandidates.length > 0) {
+    if (!hideMut && cleanupIdleInFlight) {
+      const busyB = el(
+        "button",
+        "btn btn-cta " + (cleanupIdleInFlight === "pause" ? "btn-cta-ok" : "btn-cta-danger") + " is-loading",
+        cleanupIdleInFlight === "pause"
+          ? (isKo ? "⏳ 잠재우는 중..." : "⏳ Pausing...")
+          : (isKo ? "⏳ 정리 중..." : "⏳ Closing...")
+      );
+      busyB.type = "button";
+      busyB.disabled = true;
+      acts.appendChild(busyB);
+    } else if (!hideMut && cleanupCandidates.length > 0) {
       if (pauseCandidates.length > 0) {
-        const pauseAllB = el("button", "btn btn-xs btn-ok", isKo ? ("💤 안 쓰는 AI 잠재우기 (" + pauseCandidates.length + ")") : ("💤 Pause Idle (" + pauseCandidates.length + ")"));
+        // Hick + Fitts + Von Restorff: ONE recommended prominent CTA
+        const pauseAllB = el("button", "btn btn-cta btn-cta-ok", isKo ? ("💤 안 쓰는 AI 잠재우기 (" + pauseCandidates.length + ")") : ("💤 Pause Idle (" + pauseCandidates.length + ")"));
         pauseAllB.type = "button";
         pauseAllB.addEventListener("click", () => cleanupIdleAgents(pauseCandidates, "pause", pauseAllB));
         acts.appendChild(pauseAllB);
@@ -5568,7 +5874,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
       if (confirmCleanupIdle && confirmCleanupSnapshot && confirmCleanupSnapshot.length > 0) {
         const snapList = confirmCleanupSnapshot;
-        const yB = el("button", "btn btn-xs btn-danger", isKo ? ("정말 " + snapList.length + "개 종료") : ("Close " + snapList.length + " now"));
+        const yB = el("button", "btn btn-cta btn-cta-danger", isKo ? ("정말 " + snapList.length + "개 종료") : ("Close " + snapList.length + " now"));
         yB.type = "button";
         yB.addEventListener("click", () => {
           confirmCleanupIdle = false;
@@ -5581,7 +5887,8 @@ UI_HTML = r"""<!DOCTYPE html>
         acts.appendChild(yB);
         acts.appendChild(nB);
       } else {
-        const closeAllB = el("button", "btn btn-xs btn-ghost", isKo ? ("🧹 방치 종료 (" + cleanupCandidates.length + ")") : ("🧹 Close Idle (" + cleanupCandidates.length + ")"));
+        const closeCls = pauseCandidates.length > 0 ? "btn btn-xs btn-ghost" : "btn btn-cta";
+        const closeAllB = el("button", closeCls, isKo ? ("🧹 방치 종료 (" + cleanupCandidates.length + ")") : ("🧹 Close Idle (" + cleanupCandidates.length + ")"));
         closeAllB.type = "button";
         closeAllB.addEventListener("click", () => {
           confirmCleanupSnapshot = cleanupCandidates.slice();
@@ -5599,7 +5906,7 @@ UI_HTML = r"""<!DOCTYPE html>
       acts.appendChild(olB);
     }
     if (!hideMut && detectedEntries.length === 0) {
-      const startB = el("button", "btn btn-xs btn-primary", t("launchBtnSimple"));
+      const startB = el("button", "btn btn-cta", t("launchBtnSimple"));
       startB.type = "button";
       startB.addEventListener("click", () => openLaunchModal());
       acts.appendChild(startB);
@@ -5855,6 +6162,39 @@ UI_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  function renderSimpleNav(detectedEntries) {
+    const nav = document.getElementById("simpleNav");
+    if (!nav) return;
+    // Preserve keyboard Tab focus across 1Hz SSE ticks
+    if (nav.contains(document.activeElement)) return;
+    const isKo = lang === "ko";
+    const flowRunning = Boolean(flowStartingFlowId || (flowStore.runs || []).some(r => r.state === "running"));
+    const invCount = (inventoryData && Number(inventoryData.installed_count || 0)) || 0;
+    // Miller's Law (4 clear chunks) + Jakob's Law (familiar top section tabs matching CSS order)
+    const tabs = [
+      { id: "detectedSection", label: isKo ? "📋 내 AI 작업" : "📋 My AI Work", badge: String((detectedEntries || []).length), cls: "pill-muted" },
+      { id: "flowSection", label: isKo ? "⚡ AI 자동화 (Flow)" : "⚡ AI Flow", badge: flowRunning ? (isKo ? "실행중" : "Live") : (isKo ? "추천" : "Try"), cls: flowRunning ? "pill-wait" : "pill-cap" },
+      { id: "simpleSafetySection", label: isKo ? "🛡️ 자동 안전" : "🛡️ Safety", badge: "", cls: "pill-muted" },
+      { id: "inventorySection", label: isKo ? "📦 AI 도구·용량" : "📦 Tools & Disk", badge: invCount ? String(invCount) : "", cls: "pill-muted" }
+    ];
+    nav.replaceChildren();
+    for (const item of tabs) {
+      const b = el("button", "simple-nav-btn" + (activeSimpleTab === item.id ? " active" : ""));
+      b.type = "button";
+      b.appendChild(el("span", "", item.label));
+      if (item.badge) b.appendChild(el("span", "pill " + item.cls, item.badge));
+      b.addEventListener("click", () => {
+        activeSimpleTab = item.id;
+        renderSimpleNav(detectedEntries);
+        const targetEl = document.getElementById(item.id);
+        if (targetEl && targetEl.scrollIntoView) {
+          targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
+      nav.appendChild(b);
+    }
+  }
+
   function renderAll(payload) {
     latestPayload = payload;
     checkNotifications(payload);
@@ -5886,6 +6226,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
     document.getElementById("headline").textContent = t("headline")(detectedEntries.length, runningCnt, queuedCnt);
     renderHealthBanner(targetMap, detectedEntries, llmEntries, nowTs);
+    renderSimpleNav(detectedEntries);
     renderKpiStrip(targetMap, detectedEntries, activeJobs, recentJobs);
     const recentSimpleDemos = recentJobs.filter(x => {
       const p = x.job && x.job.preset;
@@ -6079,11 +6420,20 @@ UI_HTML = r"""<!DOCTYPE html>
         flowStore.protected_llms = d.protected_llms || [];
         flowProtectedLlms = flowStore.protected_llms.slice();
         flowStore.runs = d.runs || [];
+        for (const rr of flowStore.runs) {
+          if (rr && rr.run_id && rr.state === "running") seenFlowRunIds.add(rr.run_id);
+        }
         scheduleFlowPollIfActive();
+        const llms = collectVisibleLlms();
         if (!flowDragging && !flowEditingNodeId) {
-          const llms = collectVisibleLlms();
           renderFlowSection(llms);
           if (latestPayload) renderLocalLlms(llms);
+        } else {
+          // Keep live badge & progress bar fresh even while user has a step editor open
+          const curFlow = getSelectedFlow();
+          const curRun = curFlow ? getLatestFlowRun(curFlow.id) : null;
+          syncFlowRunBadge(curFlow, curRun);
+          renderFlowProgressAndPeak(curFlow, curRun);
         }
       }
     } catch (_) {}
@@ -6119,41 +6469,76 @@ UI_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  function syncFlowRunBadge(flow, run) {
+    const rBadge = document.getElementById("flowRunBadge");
+    if (!rBadge) return;
+    const isKo = lang === "ko";
+    const isRunning = Boolean(run && run.state === "running");
+    const isStartingThis = Boolean(flow && flowStartingFlowId === flow.id);
+    if (isStartingThis && !isRunning) {
+      rBadge.className = "pill pill-wait";
+      rBadge.textContent = isKo ? "⏳ 시작 중..." : "⏳ Starting...";
+    } else if (run) {
+      rBadge.className = "pill " + flowStatePillClass(run.state);
+      rBadge.textContent = flowStateLabel(run.state);
+    } else {
+      rBadge.className = "pill pill-muted";
+      rBadge.textContent = isKo ? "준비됨" : "Ready";
+    }
+  }
+
   async function runCurrentFlow(flow, btn) {
     if (READ_ONLY || !SESSION_TOKEN || !flow) return;
-    if (btn) btn.disabled = true;
-    try {
-      if (flowDirty) {
-        const okSave = await saveCurrentFlow(flow, true);
-        if (!okSave) return;
+    await withInstantFeedback(btn, lang === "ko" ? "⏳ 시작 중..." : "⏳ Starting...", async () => {
+      let targetFlow = flow;
+      try {
+        // Apply and save any open node editor draft FIRST before entering optimistic starting state
+        if (flowEditingNodeId !== null && typeof activeFlowEditorApply === "function") {
+          const edRes = await activeFlowEditorApply();
+          if (!edRes || !edRes.ok) {
+            return;
+          }
+          targetFlow = getSelectedFlow() || flow;
+        } else if (flowDirty) {
+          const okSave = await saveCurrentFlow(targetFlow, true);
+          if (!okSave) {
+            renderFlowSection(collectVisibleLlms());
+            return;
+          }
+          targetFlow = getSelectedFlow() || targetFlow;
+        }
+        flowStartingFlowId = targetFlow.id;
+        syncFlowRunBadge(targetFlow, null);
+        renderFlowProgressAndPeak(targetFlow, null);
+        const res = await postAction("/api/action/flow_run", { flow_id: targetFlow.id });
+        if (!res.ok) {
+          showToast(res.error || "Flow run failed", true);
+        } else {
+          if (res.run_id) seenFlowRunIds.add(res.run_id);
+          showToast(lang === "ko" ? "⚡ 파이프라인 실행 시작 (작업 중인 LLM 자동 보호 ON)" : "⚡ Flow started (Active LLM protection enabled)", false);
+          await loadFlows(false);
+        }
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        flowStartingFlowId = "";
+        renderFlowSection(collectVisibleLlms());
       }
-      const res = await postAction("/api/action/flow_run", { flow_id: flow.id });
-      if (!res.ok) {
-        showToast(res.error || "Flow run failed", true);
-      } else {
-        showToast(lang === "ko" ? "⚡ 파이프라인 실행 시작 (작업 중인 LLM 자동 보호 ON)" : "⚡ Flow started (Active LLM protection enabled)", false);
-        await loadFlows(false);
-      }
-    } catch (e) {
-      showToast(String(e), true);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
+    }, "flow_run");
   }
 
   async function cancelFlowRun(runId, btn) {
     if (READ_ONLY || !SESSION_TOKEN || !runId) return;
-    if (btn) btn.disabled = true;
-    try {
-      const res = await postAction("/api/action/flow_cancel", { run_id: runId });
-      if (!res.ok) showToast(res.error || "Cancel failed", true);
-      else showToast(lang === "ko" ? "파이프라인 중지 요청됨" : "Flow cancel requested", false);
-      await loadFlows(false);
-    } catch (e) {
-      showToast(String(e), true);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
+    await withInstantFeedback(btn, lang === "ko" ? "⏳ 중지 중..." : "⏳ Stopping...", async () => {
+      try {
+        const res = await postAction("/api/action/flow_cancel", { run_id: runId });
+        if (!res.ok) showToast(res.error || "Cancel failed", true);
+        else showToast(lang === "ko" ? "파이프라인 중지 요청됨" : "Flow cancel requested", false);
+        await loadFlows(false);
+      } catch (e) {
+        showToast(String(e), true);
+      }
+    }, "flow_cancel:" + runId);
   }
 
   function llmLockCandidates(item) {
@@ -6181,29 +6566,28 @@ UI_HTML = r"""<!DOCTYPE html>
 
   async function toggleLlmProtect(llmKey, nextProt, btn) {
     if (READ_ONLY || !SESSION_TOKEN || !llmKey) return;
-    if (btn) btn.disabled = true;
-    try {
-      const res = await postAction("/api/action/llm_protect", { key: llmKey, protected: nextProt });
-      if (!res.ok) {
-        showToast(res.error || "Failed to update LLM lock", true);
-      } else {
-        flowProtectedLlms = res.protected_llms || [];
-        flowStore.protected_llms = flowProtectedLlms.slice();
-        showToast(
-          nextProt
-            ? (lang === "ko" ? ("🔒 " + llmKey + " 보호 잠금 ON — 모델 교체 시 절대 내리지 않아요") : ("🔒 Protected " + llmKey + " — Flow will never unload it"))
-            : (lang === "ko" ? ("🔓 " + llmKey + " 보호 해제") : ("🔓 Unlocked " + llmKey)),
-          false
-        );
-        const llms = collectVisibleLlms();
-        renderLocalLlms(llms);
-        renderFlowSection(llms);
+    await withInstantFeedback(btn, "⏳...", async () => {
+      try {
+        const res = await postAction("/api/action/llm_protect", { key: llmKey, protected: nextProt });
+        if (!res.ok) {
+          showToast(res.error || "Failed to update LLM lock", true);
+        } else {
+          flowProtectedLlms = res.protected_llms || [];
+          flowStore.protected_llms = flowProtectedLlms.slice();
+          showToast(
+            nextProt
+              ? (lang === "ko" ? ("🔒 " + llmKey + " 보호 잠금 ON — 모델 교체 시 절대 내리지 않아요") : ("🔒 Protected " + llmKey + " — Flow will never unload it"))
+              : (lang === "ko" ? ("🔓 " + llmKey + " 보호 해제") : ("🔓 Unlocked " + llmKey)),
+            false
+          );
+          const llms = collectVisibleLlms();
+          renderLocalLlms(llms);
+          renderFlowSection(llms);
+        }
+      } catch (e) {
+        showToast(String(e), true);
       }
-    } catch (e) {
-      showToast(String(e), true);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
+    });
   }
 
   function flowKindIcon(kind) {
@@ -6253,25 +6637,131 @@ UI_HTML = r"""<!DOCTYPE html>
     return true;
   }
 
+  const KNOWN_DEFAULT_ENDPOINTS = new Set([
+    "",
+    "http://127.0.0.1:11434",
+    "http://127.0.0.1:1234/v1",
+    "http://127.0.0.1:8000/v1",
+    "http://127.0.0.1:8080/v1",
+    "http://127.0.0.1:8188"
+  ]);
+
+  function defaultEnginePreset(eng) {
+    const sampleWf = JSON.stringify({ "6": { class_type: "CLIPTextEncode", inputs: { text: "{{prev_output}}", clip: ["4", 1] } } }, null, 2);
+    if (eng === "ollama") {
+      return { kind: "llm", endpoint: "http://127.0.0.1:11434", model_name: "qwen2.5:7b", model_profile: "ollama-local", unload_after: true, min_vram_gb: 0, promptDefault: "" };
+    }
+    if (eng === "comfyui") {
+      return { kind: "comfyui", endpoint: "http://127.0.0.1:8188", model_name: "workflow-api", model_profile: "comfyui", unload_after: true, min_vram_gb: 4, promptDefault: sampleWf };
+    }
+    if (eng === "openai_compat") {
+      return { kind: "llm", endpoint: "http://127.0.0.1:1234/v1", model_name: "local-model", model_profile: "local-openai", unload_after: false, min_vram_gb: 0, promptDefault: "" };
+    }
+    if (eng === "shell_caprun") {
+      return { kind: "script", endpoint: "", model_name: "", model_profile: "cpu-seatbelt", unload_after: false, min_vram_gb: 0, promptDefault: "python3 -c \"import os; print(os.environ.get('CAPRUN_PREV_OUTPUT', '')[:200])\"" };
+    }
+    return { kind: "llm", endpoint: "", model_name: "demo-model", model_profile: "demo-slot", unload_after: false, min_vram_gb: 0, promptDefault: "" };
+  }
+
+  // Tesler's Law: build 1-click auto-fill presets from live detected local LLMs + sensible defaults
+  function _modelSlug(raw) {
+    return String(raw || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 18);
+  }
+
+  function buildLlmAutofillPresets() {
+    const presets = [];
+    const seen = new Set();
+    const llms = collectVisibleLlms();
+    for (const item of llms) {
+      if (item.target !== "local") continue;
+      const m = item.llm || {};
+      const eng = String(m.engine || "").toLowerCase();
+      if (!eng) continue;
+      const port = m.port ? String(m.port) : "";
+      const rawModel = String(m.model || "").trim();
+      // Filter out Ollama internal sha256 blob hashes and "..."-truncated display strings!
+      const usableModel = (rawModel && !/^sha256[-:]/i.test(rawModel) && !rawModel.endsWith("…")) ? rawModel : "";
+      const slug = _modelSlug(usableModel);
+      const key = eng + ":" + port + ":" + usableModel;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (eng === "ollama") {
+        const p = port || "11434";
+        presets.push({
+          live: true,
+          label: "🧠 " + (m.display_name || "Ollama") + (usableModel ? (" · " + usableModel) : (" :" + p)),
+          engine: "ollama",
+          kind: "llm",
+          endpoint: "http://127.0.0.1:" + p,
+          model_name: usableModel || "qwen2.5:7b",
+          model_profile: "ollama-" + p + (slug ? ("-" + slug) : ""),
+          target: "local",
+          unload_after: true,
+          min_vram_gb: 0
+        });
+      } else if (eng === "comfyui") {
+        const p = port || "8188";
+        presets.push({
+          live: true,
+          label: "🎨 ComfyUI :" + p,
+          engine: "comfyui",
+          kind: "comfyui",
+          endpoint: "http://127.0.0.1:" + p,
+          model_name: "workflow-api",
+          model_profile: "comfyui-" + p,
+          target: "local",
+          unload_after: true,
+          min_vram_gb: 4
+        });
+      } else {
+        const defP = (eng.includes("lmstudio") || eng.includes("lm-studio")) ? "1234" : ((eng.includes("llama") || eng.includes("basalt")) ? "8080" : "8000");
+        const p = port || defP;
+        presets.push({
+          live: true,
+          label: "🧠 " + (m.display_name || eng) + (usableModel ? (" · " + usableModel) : (" :" + p)),
+          engine: "openai_compat",
+          kind: "llm",
+          endpoint: "http://127.0.0.1:" + p + "/v1",
+          model_name: usableModel || "local-model",
+          model_profile: eng + "-" + p + (slug ? ("-" + slug) : ""),
+          target: "local",
+          unload_after: false,
+          min_vram_gb: 0
+        });
+      }
+    }
+    if (!presets.length) {
+      presets.push(
+        { live: false, label: "🧠 Ollama (11434)", engine: "ollama", kind: "llm", endpoint: "http://127.0.0.1:11434", model_name: "qwen2.5:7b", model_profile: "ollama-local", target: "local", unload_after: true, min_vram_gb: 0 },
+        { live: false, label: "🧠 LM Studio (1234)", engine: "openai_compat", kind: "llm", endpoint: "http://127.0.0.1:1234/v1", model_name: "local-model", model_profile: "lmstudio", target: "local", unload_after: false, min_vram_gb: 0 },
+        { live: false, label: "🎨 ComfyUI (8188)", engine: "comfyui", kind: "comfyui", endpoint: "http://127.0.0.1:8188", model_name: "workflow-api", model_profile: "comfyui", target: "local", unload_after: true, min_vram_gb: 4 }
+      );
+    }
+    return presets.slice(0, 5);
+  }
+
   function addNodeToFlow(flow) {
     const idx = (flow.nodes || []).length;
     const nid = "n" + (idx + 1) + "_" + Math.random().toString(36).slice(2, 5);
     const prevNode = idx > 0 ? flow.nodes[idx - 1] : null;
     const col = idx % 3;
     const row = Math.floor(idx / 3);
+    // Prefer a live local LLM (never auto-insert non-runnable ComfyUI sample JSON on "+ Add Node")
+    const livePreset = buildLlmAutofillPresets().find(p => p.live && p.kind === "llm") || null;
+    const baseProf = livePreset ? livePreset.model_profile : "ollama";
     const newNode = {
       id: nid,
       title: (idx + 1) + ". " + (lang === "ko" ? "새 작업 스텝" : "New Step"),
       title_en: (idx + 1) + ". New Step",
-      kind: "llm",
-      engine: "ollama",
-      model_profile: "ollama-step-" + (idx + 1),
-      endpoint: "http://127.0.0.1:11434",
-      model_name: "qwen2.5:7b",
+      kind: livePreset ? livePreset.kind : "llm",
+      engine: livePreset ? livePreset.engine : "ollama",
+      model_profile: baseProf + "-s" + (idx + 1),
+      endpoint: livePreset ? livePreset.endpoint : "http://127.0.0.1:11434",
+      model_name: livePreset ? livePreset.model_name : "qwen2.5:7b",
       prompt: prevNode ? "{{prev_output}}" : "",
-      target: "local",
-      unload_after: true,
-      min_vram_gb: 0,
+      target: livePreset ? livePreset.target : "local",
+      unload_after: livePreset ? livePreset.unload_after : true,
+      min_vram_gb: livePreset ? livePreset.min_vram_gb : 0,
       x: Math.min(3600, 36 + col * 300),
       y: Math.min(2600, 54 + row * 210)
     };
@@ -6344,6 +6834,7 @@ UI_HTML = r"""<!DOCTYPE html>
     const box = document.getElementById("flowNodeEditor");
     if (!box) return;
     if (!flow || !flowEditingNodeId || READ_ONLY || !SESSION_TOKEN) {
+      activeFlowEditorApply = null;
       box.classList.add("hidden");
       box.replaceChildren();
       return;
@@ -6351,6 +6842,7 @@ UI_HTML = r"""<!DOCTYPE html>
     const node = (flow.nodes || []).find(n => n.id === flowEditingNodeId);
     if (!node) {
       flowEditingNodeId = null;
+      activeFlowEditorApply = null;
       box.classList.add("hidden");
       box.replaceChildren();
       return;
@@ -6360,34 +6852,33 @@ UI_HTML = r"""<!DOCTYPE html>
     box.replaceChildren();
 
     const head = el("div", "setup-row");
-    head.appendChild(el("strong", "", (isKo ? "✏️ 스텝/노드 설정 · " : "✏️ Edit Node · ") + flowNodeTitle(node)));
+    head.appendChild(el("strong", "", (isKo ? "✏️ 스텝 설정 · " : "✏️ Edit Step · ") + flowNodeTitle(node)));
     const closeB = el("button", "btn btn-xs btn-ghost", t("closeBtn"));
     closeB.type = "button";
-    closeB.addEventListener("click", () => { flowEditingNodeId = null; renderFlowSection(collectVisibleLlms()); });
+    closeB.addEventListener("click", () => { flowEditingNodeId = null; activeFlowEditorApply = null; renderFlowSection(collectVisibleLlms()); });
     head.appendChild(closeB);
     box.appendChild(head);
 
-    const grid = el("div", "flow-editor-grid");
-    const addField = (lbl, inputEl) => {
+    // Tesler's Law: 1-click Auto-Fill bar from live detected local LLMs (or quick presets)
+    const afPresets = buildLlmAutofillPresets();
+    const afBar = el("div", "flow-autofill-bar");
+    const hasLiveAf = afPresets.some(p => p.live);
+    afBar.appendChild(el("span", "field-label", hasLiveAf
+      ? (isKo ? "⚡ 실행 중 AI 자동 입력:" : "⚡ Auto-fill live AI:")
+      : (isKo ? "⚡ 빠른 프리셋 입력:" : "⚡ Quick auto-fill:")));
+    const afStatus = el("span", "pill pill-ok hidden", isKo ? "✓ 자동 입력됨" : "✓ Auto-filled");
+
+    const coreGrid = el("div", "flow-editor-grid");
+    const advGrid = el("div", "flow-editor-grid");
+    const addFieldTo = (targetGrid, lbl, inputEl) => {
       const wrap = el("div", "form-row");
       wrap.appendChild(el("span", "field-label", lbl));
       wrap.appendChild(inputEl);
-      grid.appendChild(wrap);
+      targetGrid.appendChild(wrap);
     };
 
     const titleIn = document.createElement("input");
     titleIn.type = "text"; titleIn.className = "text-input"; titleIn.value = flowNodeTitle(node);
-    addField(isKo ? "이름" : "Title", titleIn);
-
-    const kindSel = document.createElement("select");
-    kindSel.className = "select-input";
-    for (const [v, l] of [["llm", "🧠 LLM"], ["comfyui", "🎨 ComfyUI"], ["agent", "🤖 Agent"], ["script", "⚙️ Script"]]) {
-      const o = document.createElement("option"); o.value = v; o.textContent = l;
-      if (node.kind === v) o.selected = true;
-      kindSel.appendChild(o);
-    }
-    addField(isKo ? "종류" : "Kind", kindSel);
-
     const engSel = document.createElement("select");
     engSel.className = "select-input";
     const engOpts = [
@@ -6402,22 +6893,26 @@ UI_HTML = r"""<!DOCTYPE html>
       if (node.engine === v) o.selected = true;
       engSel.appendChild(o);
     }
-    addField(isKo ? "엔진" : "Engine", engSel);
-
-    const profIn = document.createElement("input");
-    profIn.type = "text"; profIn.className = "text-input"; profIn.value = node.model_profile || "";
-    profIn.placeholder = "qwen-local / comfyui-flux";
-    addField(isKo ? "모델 슬롯" : "Model Slot", profIn);
-
-    const epIn = document.createElement("input");
-    epIn.type = "text"; epIn.className = "text-input"; epIn.value = node.endpoint || "";
-    epIn.placeholder = "http://127.0.0.1:11434";
-    addField(isKo ? "서버 주소" : "Endpoint", epIn);
 
     const modIn = document.createElement("input");
     modIn.type = "text"; modIn.className = "text-input"; modIn.value = node.model_name || "";
     modIn.placeholder = "qwen2.5:7b / FLUX-Klein";
-    addField(isKo ? "모델명" : "Model", modIn);
+
+    const kindSel = document.createElement("select");
+    kindSel.className = "select-input";
+    for (const [v, l] of [["llm", "🧠 LLM"], ["comfyui", "🎨 ComfyUI"], ["agent", "🤖 Agent"], ["script", "⚙️ Script"]]) {
+      const o = document.createElement("option"); o.value = v; o.textContent = l;
+      if (node.kind === v) o.selected = true;
+      kindSel.appendChild(o);
+    }
+
+    const profIn = document.createElement("input");
+    profIn.type = "text"; profIn.className = "text-input"; profIn.value = node.model_profile || "";
+    profIn.placeholder = "qwen-local / comfyui-flux";
+
+    const epIn = document.createElement("input");
+    epIn.type = "text"; epIn.className = "text-input"; epIn.value = node.endpoint || "";
+    epIn.placeholder = "http://127.0.0.1:11434";
 
     const tgtSel = document.createElement("select");
     tgtSel.className = "select-input";
@@ -6428,26 +6923,165 @@ UI_HTML = r"""<!DOCTYPE html>
       if ((node.target || "local") === tn) o.selected = true;
       tgtSel.appendChild(o);
     }
-    addField(isKo ? "실행 기기" : "Machine", tgtSel);
 
     const vramIn = document.createElement("input");
     vramIn.type = "number"; vramIn.min = "0"; vramIn.step = "0.5"; vramIn.className = "budget-input";
     vramIn.value = String(node.min_vram_gb || 0);
-    addField(isKo ? "필요 VRAM(G)" : "Min VRAM(G)", vramIn);
-    box.appendChild(grid);
 
     const unlLabel = el("label", "form-row");
     const unlChk = document.createElement("input");
     unlChk.type = "checkbox"; unlChk.checked = Boolean(node.unload_after);
     unlLabel.appendChild(unlChk);
     unlLabel.appendChild(el("span", "section-sub", isKo ? "이 스텝 완료 후 VRAM 자동 언로드 (Ollama keep_alive=0 / ComfyUI /free — 보호 잠금 LLM 제외)" : "Auto-unload VRAM after this step (skips locked protected LLMs)"));
-    box.appendChild(unlLabel);
 
-    box.appendChild(el("span", "field-label", isKo ? "프롬프트 / ComfyUI API JSON (이전 결과: {{prev_output}}) · 셸 스텝은 $CAPRUN_PREV_OUTPUT 환경변수로 전달" : "Prompt / ComfyUI API JSON (use {{prev_output}}) · Shell nodes read $CAPRUN_PREV_OUTPUT env var"));
     const prTa = document.createElement("textarea");
     prTa.className = "flow-textarea";
     prTa.value = node.prompt || "";
+
+    const advDetails = document.createElement("details");
+    advDetails.className = "flow-adv-details";
+    const advSummary = document.createElement("summary");
+    const refreshAdvSummary = () => {
+      advSummary.textContent = isKo
+        ? ("⚙️ 세부 설정 펼치기 (서버 주소 · 기기 · VRAM 스왑) — 현재: " + (epIn.value.trim() || "자동") + " · " + tgtSel.value)
+        : ("⚙️ Advanced Settings (Endpoint · Machine · VRAM Swap) — " + (epIn.value.trim() || "auto") + " · " + tgtSel.value);
+    };
+    refreshAdvSummary();
+
+    const KNOWN_AUTO_PROMPTS = new Set([
+      "",
+      defaultEnginePreset("comfyui").promptDefault.trim(),
+      defaultEnginePreset("shell_caprun").promptDefault.trim()
+    ]);
+    const presetEndpoints = new Set(afPresets.map(p => p.endpoint));
+    const presetProfiles = new Set([
+      "",
+      "ollama-local", "comfyui", "local-openai", "cpu-seatbelt", "demo-slot",
+      ...afPresets.map(p => p.model_profile)
+    ]);
+    let prevDef = defaultEnginePreset(node.engine);
+
+    function isReplaceableEndpoint(cur) {
+      const s = String(cur || "").trim();
+      return KNOWN_DEFAULT_ENDPOINTS.has(s) || presetEndpoints.has(s) || /^http:\/\/127\.0\.0\.1:\d+(\/v1)?\/?$/.test(s);
+    }
+
+    function isReplaceableProfile(cur) {
+      const s = String(cur || "").trim();
+      return presetProfiles.has(s) || s === prevDef.model_profile || /-s\d+$/.test(s) || /^ollama-step-\d+$/.test(s);
+    }
+
+    // Wire Tesler auto-fill buttons (never overwrites non-default custom prompts!)
+    for (const preset of afPresets) {
+      const pb = el("button", "btn btn-xs " + (preset.live ? "btn-ok" : "btn-ghost"), preset.label);
+      pb.type = "button";
+      pb.addEventListener("click", () => {
+        engSel.value = preset.engine;
+        kindSel.value = preset.kind;
+        epIn.value = preset.endpoint;
+        modIn.value = preset.model_name;
+        profIn.value = preset.model_profile;
+        tgtSel.value = preset.target;
+        vramIn.value = String(preset.min_vram_gb || 0);
+        unlChk.checked = Boolean(preset.unload_after);
+        if (KNOWN_AUTO_PROMPTS.has(prTa.value.trim())) {
+          prTa.value = defaultEnginePreset(preset.engine).promptDefault || "";
+        }
+        prevDef = {
+          kind: preset.kind,
+          endpoint: preset.endpoint,
+          model_name: preset.model_name,
+          model_profile: preset.model_profile,
+          unload_after: preset.unload_after,
+          min_vram_gb: preset.min_vram_gb,
+          promptDefault: defaultEnginePreset(preset.engine).promptDefault
+        };
+        refreshAdvSummary();
+        afStatus.classList.remove("hidden");
+      });
+      afBar.appendChild(pb);
+    }
+    afBar.appendChild(afStatus);
+    box.appendChild(afBar);
+
+    // Tesler's Law: switching engine only replaces fields still at previous engine's defaults (never silently clobbers custom VRAM/unload/prompt!)
+    engSel.addEventListener("change", () => {
+      const def = defaultEnginePreset(engSel.value);
+      let hiddenChanged = false;
+      if (kindSel.value === prevDef.kind) { kindSel.value = def.kind; hiddenChanged = true; }
+      if (isReplaceableEndpoint(epIn.value)) { epIn.value = def.endpoint; hiddenChanged = true; }
+      if (!modIn.value.trim() || modIn.value.trim() === prevDef.model_name) {
+        modIn.value = def.model_name;
+      }
+      if (isReplaceableProfile(profIn.value)) { profIn.value = def.model_profile; hiddenChanged = true; }
+      if (unlChk.checked === Boolean(prevDef.unload_after)) { unlChk.checked = Boolean(def.unload_after); hiddenChanged = true; }
+      if (Number(vramIn.value || 0) === Number(prevDef.min_vram_gb || 0)) { vramIn.value = String(def.min_vram_gb || 0); hiddenChanged = true; }
+      if (KNOWN_AUTO_PROMPTS.has(prTa.value.trim())) {
+        prTa.value = def.promptDefault || "";
+      }
+      prevDef = def;
+      refreshAdvSummary();
+      if (hiddenChanged) advDetails.open = true;
+    });
+    epIn.addEventListener("input", refreshAdvSummary);
+    tgtSel.addEventListener("change", refreshAdvSummary);
+
+    // Miller's Law: ONLY 3 core fields visible by default (Title, Engine+Model, Prompt)
+    addFieldTo(coreGrid, isKo ? "1. 스텝 이름" : "1. Step Title", titleIn);
+    addFieldTo(coreGrid, isKo ? "2. AI 엔진" : "2. AI Engine", engSel);
+    addFieldTo(coreGrid, isKo ? "모델명" : "Model Name", modIn);
+    box.appendChild(coreGrid);
+
+    box.appendChild(el("span", "field-label", isKo ? "3. 지시 내용 / 프롬프트 (이전 결과: {{prev_output}}) · 셸 스텝은 $CAPRUN_PREV_OUTPUT" : "3. Prompt / ComfyUI JSON (use {{prev_output}}) · Shell nodes read $CAPRUN_PREV_OUTPUT"));
     box.appendChild(prTa);
+
+    // Collapsible Advanced Settings (keeps cognitive load minimal for beginners)
+    addFieldTo(advGrid, isKo ? "종류" : "Kind", kindSel);
+    addFieldTo(advGrid, isKo ? "모델 슬롯" : "Model Slot", profIn);
+    addFieldTo(advGrid, isKo ? "서버 주소" : "Endpoint", epIn);
+    addFieldTo(advGrid, isKo ? "실행 기기" : "Machine", tgtSel);
+    addFieldTo(advGrid, isKo ? "필요 VRAM(G)" : "Min VRAM(G)", vramIn);
+    advDetails.appendChild(advSummary);
+    const advInner = el("div", "flow-adv-inner");
+    advInner.appendChild(advGrid);
+    advInner.appendChild(unlLabel);
+    advDetails.appendChild(advInner);
+    box.appendChild(advDetails);
+
+    async function applyAndSaveEditor() {
+      const draftFlow = JSON.parse(JSON.stringify(flow));
+      const draftNode = (draftFlow.nodes || []).find(n => n.id === node.id);
+      if (!draftNode) return { ok: false };
+      const newTitle = titleIn.value.trim();
+      if (newTitle) {
+        if (isKo) {
+          draftNode.title = newTitle;
+          if (!draftNode.title_en || !draftFlow.builtin) draftNode.title_en = newTitle;
+        } else {
+          draftNode.title_en = newTitle;
+          if (!draftNode.title || !draftFlow.builtin) draftNode.title = newTitle;
+        }
+      }
+      draftNode.kind = kindSel.value;
+      draftNode.engine = engSel.value;
+      draftNode.model_profile = profIn.value.trim();
+      draftNode.endpoint = epIn.value.trim();
+      draftNode.model_name = modIn.value.trim();
+      draftNode.target = tgtSel.value;
+      draftNode.min_vram_gb = Number(vramIn.value || 0);
+      draftNode.unload_after = Boolean(unlChk.checked);
+      draftNode.prompt = prTa.value;
+      const ok = await saveCurrentFlow(draftFlow, false);
+      if (ok) {
+        flowEditingNodeId = null;
+        activeFlowEditorApply = null;
+        renderFlowSection(collectVisibleLlms());
+        return { ok: true };
+      }
+      advDetails.open = true;
+      return { ok: false };
+    }
+    activeFlowEditorApply = applyAndSaveEditor;
 
     const foot = el("div", "setup-row");
     const delB = el("button", "btn btn-xs btn-danger", isKo ? "이 노드 삭제" : "Delete Node");
@@ -6460,44 +7094,14 @@ UI_HTML = r"""<!DOCTYPE html>
       flow.nodes = flow.nodes.filter(n => n.id !== node.id);
       flow.edges = (flow.edges || []).filter(e => e.from !== node.id && e.to !== node.id);
       flowEditingNodeId = null;
+      activeFlowEditorApply = null;
       flowDirty = true;
       saveCurrentFlow(flow, false);
     });
-    const saveB = el("button", "btn btn-xs btn-primary", isKo ? "💾 적용 & 저장" : "💾 Apply & Save");
+    const saveB = el("button", "btn btn-cta", isKo ? "💾 적용 & 저장" : "💾 Apply & Save");
     saveB.type = "button";
     saveB.addEventListener("click", async () => {
-      saveB.disabled = true;
-      try {
-        const draftFlow = JSON.parse(JSON.stringify(flow));
-        const draftNode = (draftFlow.nodes || []).find(n => n.id === node.id);
-        if (!draftNode) return;
-        const newTitle = titleIn.value.trim();
-        if (newTitle) {
-          if (isKo) {
-            draftNode.title = newTitle;
-            if (!draftNode.title_en || !draftFlow.builtin) draftNode.title_en = newTitle;
-          } else {
-            draftNode.title_en = newTitle;
-            if (!draftNode.title || !draftFlow.builtin) draftNode.title = newTitle;
-          }
-        }
-        draftNode.kind = kindSel.value;
-        draftNode.engine = engSel.value;
-        draftNode.model_profile = profIn.value.trim();
-        draftNode.endpoint = epIn.value.trim();
-        draftNode.model_name = modIn.value.trim();
-        draftNode.target = tgtSel.value;
-        draftNode.min_vram_gb = Number(vramIn.value || 0);
-        draftNode.unload_after = Boolean(unlChk.checked);
-        draftNode.prompt = prTa.value;
-        const ok = await saveCurrentFlow(draftFlow, false);
-        if (ok) {
-          flowEditingNodeId = null;
-          renderFlowSection(collectVisibleLlms());
-        }
-      } finally {
-        saveB.disabled = false;
-      }
+      await withInstantFeedback(saveB, isKo ? "⏳ 저장 중..." : "⏳ Saving...", applyAndSaveEditor, "flow_editor_save");
     });
     foot.appendChild(delB);
     foot.appendChild(saveB);
@@ -6542,7 +7146,7 @@ UI_HTML = r"""<!DOCTYPE html>
       const linearOk = isLinearFlow(flow);
       if (!hideMut) {
         if (linearOk && idx > 0) {
-          const upB = el("button", "btn btn-xs btn-ghost", "↑");
+          const upB = el("button", "btn btn-xs btn-ghost btn-order", "↑");
           upB.type = "button";
           upB.title = isKo ? "위로 이동" : "Move up";
           upB.addEventListener("click", () => {
@@ -6556,7 +7160,7 @@ UI_HTML = r"""<!DOCTYPE html>
           acts.appendChild(upB);
         }
         if (linearOk && idx < ordered.length - 1) {
-          const dnB = el("button", "btn btn-xs btn-ghost", "↓");
+          const dnB = el("button", "btn btn-xs btn-ghost btn-order", "↓");
           dnB.type = "button";
           dnB.title = isKo ? "아래로 이동" : "Move down";
           dnB.addEventListener("click", () => {
@@ -6671,10 +7275,12 @@ UI_HTML = r"""<!DOCTYPE html>
         if (!src || !dst) continue;
         const srcEl = nodeEls.get(e.from);
         const dstEl = nodeEls.get(e.to);
+        const srcPorts = srcEl && srcEl.querySelector(".flow-node-ports");
+        const dstPorts = dstEl && dstEl.querySelector(".flow-node-ports");
         const x1 = Number(src.x || 0) + 244;
-        const y1 = Number(src.y || 0) + (srcEl && srcEl.offsetHeight ? Math.max(40, srcEl.offsetHeight - 20) : 96);
+        const y1 = Number(src.y || 0) + ((srcPorts && srcPorts.offsetHeight > 0) ? Math.round(srcPorts.offsetTop + srcPorts.offsetHeight / 2) : (srcEl && srcEl.offsetHeight ? Math.max(40, srcEl.offsetHeight - 22) : 96));
         const x2 = Number(dst.x || 0);
-        const y2 = Number(dst.y || 0) + (dstEl && dstEl.offsetHeight ? Math.max(40, dstEl.offsetHeight - 20) : 96);
+        const y2 = Number(dst.y || 0) + ((dstPorts && dstPorts.offsetHeight > 0) ? Math.round(dstPorts.offsetTop + dstPorts.offsetHeight / 2) : (dstEl && dstEl.offsetHeight ? Math.max(40, dstEl.offsetHeight - 22) : 96));
         const dx = Math.max(60, Math.abs(x2 - x1) * 0.45);
         const dStr = "M " + x1 + " " + y1 + " C " + (x1 + dx) + " " + y1 + ", " + (x2 - dx) + " " + y2 + ", " + x2 + " " + y2;
 
@@ -6836,17 +7442,169 @@ UI_HTML = r"""<!DOCTYPE html>
     drawWires();
   }
 
-  function renderFlowSection(llmEntries) {
-    const sec = document.getElementById("flowSection");
-    // NEVER wipe the node editor or graph mid-edit / mid-drag on 1Hz SSE ticks!
-    if (!sec || flowDragging || flowEditingNodeId !== null) {
+  function renderFlowProgressAndPeak(flow, run) {
+    const progBox = document.getElementById("flowProgressBox");
+    const peakBox = document.getElementById("flowCompleteBanner");
+    if (!progBox || !peakBox) return;
+    const isKo = lang === "ko";
+    const hideMut = READ_ONLY || !SESSION_TOKEN;
+    const isStartingThis = Boolean(flow && flowStartingFlowId === flow.id);
+
+    // Goal-Gradient Effect: show exact numeric step count & remaining steps
+    if (isStartingThis && (!run || run.state !== "running")) {
+      const total = Math.max(1, ((flow && flow.nodes) || []).length);
+      progBox.className = "flow-progress";
+      progBox.replaceChildren();
+      const ph = el("div", "flow-progress-head");
+      ph.appendChild(el("span", "", isKo ? ("⚡ " + total + "단계 중 1단계 준비 중...") : ("⚡ Preparing Step 1 of " + total + "...")));
+      ph.appendChild(el("span", "pill pill-wait", isKo ? ("0% · " + total + "단계 남음") : ("0% · " + total + " left")));
+      progBox.appendChild(ph);
+      const pb = document.createElement("progress");
+      pb.className = "flow-progress-bar";
+      pb.max = 100;
+      pb.value = 8;
+      progBox.appendChild(pb);
+      peakBox.className = "hidden";
+      peakBox.replaceChildren();
       return;
     }
+
+    if (!run || !flow) {
+      progBox.className = "hidden";
+      progBox.replaceChildren();
+      peakBox.className = "hidden";
+      peakBox.replaceChildren();
+      return;
+    }
+
+    const order = (run.order && run.order.length) ? run.order : ((flow.nodes || []).map(n => n.id));
+    const total = Math.max(1, order.length);
+    const nodeById = new Map((flow.nodes || []).map(n => [n.id, n]));
+    const rNodes = run.nodes || {};
+    let doneCnt = 0;
+    let failedIdx = -1;
+    let activeIdx = -1;
+    order.forEach((nid, i) => {
+      const st = (rNodes[nid] && rNodes[nid].state) || "pending";
+      if (st === "succeeded") doneCnt++;
+      else if (st === "failed" || st === "canceled") { if (failedIdx < 0) failedIdx = i; }
+      else if (st === "running" || st === "swapping" || st === "waiting_llm") activeIdx = i;
+    });
+
+    const isRunning = run.state === "running";
+    const remaining = Math.max(0, total - doneCnt);
+    const stepNum = isRunning
+      ? Math.min(total, (activeIdx >= 0 ? activeIdx : doneCnt) + 1)
+      : (run.state === "succeeded" ? total : Math.min(total, (failedIdx >= 0 ? failedIdx : doneCnt) + 1));
+    const pct = run.state === "succeeded"
+      ? 100
+      : (isRunning
+        ? Math.min(96, Math.max(10, Math.round(((doneCnt + 0.35) / total) * 100)))
+        : Math.round((doneCnt / total) * 100));
+
+    const curNid = order[stepNum - 1];
+    const curNode = nodeById.get(curNid);
+    const curTitle = curNode ? flowNodeTitle(curNode) : "";
+
+    progBox.className = "flow-progress" + (run.state === "succeeded" ? " done" : (run.state === "failed" || run.state === "canceled" ? " fail" : ""));
+    progBox.replaceChildren();
+    const pHead = el("div", "flow-progress-head");
+    const leftTxt = isRunning
+      ? (isKo ? ("⚡ " + total + "단계 중 " + stepNum + "단계 진행 중" + (curTitle ? (" · " + curTitle) : "")) : ("⚡ Step " + stepNum + " of " + total + (curTitle ? (" · " + curTitle) : "")))
+      : (run.state === "succeeded"
+        ? (isKo ? ("✅ 전체 " + total + "단계 중 " + total + "단계 완료") : ("✅ Completed " + total + " of " + total + " steps"))
+        : (isKo ? ("⚠️ " + total + "단계 중 " + stepNum + "단계에서 멈춤 (" + doneCnt + "단계 완료)") : ("⚠️ Stopped at Step " + stepNum + " of " + total + " (" + doneCnt + " done)")));
+    const rightTxt = isRunning
+      ? (isKo ? (pct + "% · " + remaining + "단계 남음") : (pct + "% · " + remaining + " left"))
+      : (pct + "%");
+    pHead.appendChild(el("span", "", leftTxt));
+    pHead.appendChild(el("span", "pill " + (run.state === "succeeded" ? "pill-ok" : (isRunning ? "pill-wait" : "pill-warn")), rightTxt));
+    progBox.appendChild(pHead);
+    const pBar = document.createElement("progress");
+    pBar.className = "flow-progress-bar";
+    pBar.max = 100;
+    pBar.value = pct;
+    progBox.appendChild(pBar);
+
+    // Peak-End Rule: show only for runs observed in this session or finished <60s ago; respect Set dismissals & keyboard focus
+    const isFreshRun = seenFlowRunIds.has(run.run_id) || (Number(run.finished_at || 0) > 0 && ((Date.now() / 1000) - Number(run.finished_at)) < 60);
+    if (!isRunning && isFreshRun && !dismissedFlowRunIds.has(run.run_id)) {
+      if (peakBox.contains(document.activeElement) && peakBox.dataset.runId === run.run_id) return;
+      const elapsedS = (run.finished_at && run.started_at) ? Math.max(0.1, Number(run.finished_at) - Number(run.started_at)) : 0;
+      const elapsedTxt = elapsedS > 0 ? (elapsedS.toFixed(1) + (isKo ? "초" : "s")) : "";
+      const isOk = run.state === "succeeded";
+      peakBox.dataset.runId = run.run_id;
+      peakBox.className = "peak-banner" + (isOk ? "" : " warn");
+      peakBox.replaceChildren();
+
+      const pkHead = el("div", "peak-banner-head");
+      const titleMsg = isOk
+        ? (isKo
+          ? ("🎉 파이프라인 완료! " + total + "/" + total + "단계 성공" + (elapsedTxt ? (" (" + elapsedTxt + ")") : ""))
+          : ("🎉 Pipeline Complete! " + total + "/" + total + " steps succeeded" + (elapsedTxt ? (" in " + elapsedTxt) : "")))
+        : (run.state === "canceled"
+          ? (isKo ? ("⏹ 사용자 요청으로 " + stepNum + "/" + total + "단계에서 안전하게 중지했어요") : ("⏹ Safely canceled at Step " + stepNum + " of " + total))
+          : (isKo ? ("⚠️ " + stepNum + "/" + total + "단계에서 멈췄어요 — 아래 원인을 확인해 보세요") : ("⚠️ Paused at Step " + stepNum + " of " + total + " — see details below")));
+      pkHead.appendChild(el("span", "peak-banner-title", titleMsg));
+
+      const pkActs = el("div", "toolbar-group");
+      if (!hideMut) {
+        const reB = el("button", "btn btn-xs btn-ok", isKo ? "▶ 다시 실행" : "▶ Run Again");
+        reB.type = "button";
+        reB.addEventListener("click", () => runCurrentFlow(flow, reB));
+        pkActs.appendChild(reB);
+      }
+      const xB = el("button", "btn btn-xs btn-ghost", "✕");
+      xB.type = "button";
+      xB.addEventListener("click", () => { dismissedFlowRunIds.add(run.run_id); renderFlowProgressAndPeak(flow, run); });
+      pkActs.appendChild(xB);
+      pkHead.appendChild(pkActs);
+      peakBox.appendChild(pkHead);
+
+      const chips = el("div", "peak-banner-chips");
+      const evMsgs = (run.events || []).map(e => String(e.msg || ""));
+      const didUnload = evMsgs.some(m => m.includes("Unloading Ollama") || m.includes("Releasing ComfyUI"));
+      const skippedUnload = evMsgs.some(m => m.includes("skipped VRAM unload"));
+      const protCnt = (run.protected_llms || []).length;
+      if (protCnt > 0) {
+        chips.appendChild(el("span", "pill pill-ok", isKo ? ("🔒 보호 LLM " + protCnt + "개 안전 유지") : ("🔒 " + protCnt + " locked LLM(s) kept safe")));
+      } else if (isOk && flow.respect_busy_llm !== false) {
+        chips.appendChild(el("span", "pill pill-ok", isKo ? "🛡️ 작업 중 LLM 보호 적용됨" : "🛡️ Active LLM guard enabled"));
+      }
+      if (isOk && didUnload) {
+        chips.appendChild(el("span", "pill pill-cap", isKo ? "🔄 VRAM 모델 자동 반환 완료" : "🔄 VRAM model unloaded"));
+      } else if (isOk && skippedUnload) {
+        chips.appendChild(el("span", "pill pill-ok", isKo ? "🔒 보호된 모델 언로드 건너뜀" : "🔒 Skipped protected model unload"));
+      }
+      const lastNid = order[order.length - 1];
+      const lastOut = isOk ? String((rNodes[lastNid] && rNodes[lastNid].output) || "").trim() : "";
+      if (lastOut) {
+        chips.appendChild(el("span", "section-sub", (isKo ? "최종 결과: " : "Final output: ") + lastOut.slice(0, 96) + (lastOut.length > 96 ? "…" : "")));
+      }
+      if (chips.childNodes.length) peakBox.appendChild(chips);
+    } else {
+      peakBox.className = "hidden";
+      peakBox.replaceChildren();
+    }
+  }
+
+  function renderFlowSection(llmEntries) {
+    const sec = document.getElementById("flowSection");
+    if (!sec) return;
     const isKo = lang === "ko";
     const hideMut = READ_ONLY || !SESSION_TOKEN;
     const flow = getSelectedFlow();
     const run = flow ? getLatestFlowRun(flow.id) : null;
     const isRunning = Boolean(run && run.state === "running");
+
+    // ALWAYS keep live run badge & progress bar fresh even while user is dragging or editing a step!
+    syncFlowRunBadge(flow, run);
+    renderFlowProgressAndPeak(flow, run);
+
+    // NEVER wipe the node editor or graph mid-edit / mid-drag on 1Hz SSE ticks!
+    if (flowDragging || flowEditingNodeId !== null) {
+      return;
+    }
 
     // Preserve graph canvas scroll position across 1Hz / 0.55s live updates
     const prevCanvas = document.querySelector("#flowCanvasHost .flow-graph-canvas");
@@ -6867,15 +7625,6 @@ UI_HTML = r"""<!DOCTYPE html>
       swBox.appendChild(b);
     }
 
-    const rBadge = document.getElementById("flowRunBadge");
-    if (run) {
-      rBadge.className = "pill " + flowStatePillClass(run.state);
-      rBadge.textContent = flowStateLabel(run.state);
-    } else {
-      rBadge.className = "pill pill-muted";
-      rBadge.textContent = isKo ? "준비됨" : "Ready";
-    }
-
     // Toolbar: skip rebuilding while <select> is focused so dropdown never slams shut on 1Hz SSE!
     const tb = document.getElementById("flowToolbar");
     const tbSelectFocused = Boolean(tb && tb.contains(document.activeElement) && document.activeElement.tagName === "SELECT");
@@ -6887,13 +7636,17 @@ UI_HTML = r"""<!DOCTYPE html>
       for (const f of (flowStore.flows || [])) {
         const opt = document.createElement("option");
         opt.value = f.id;
-        opt.textContent = isKo ? f.name : (f.name_en || f.name);
+        const baseName = isKo ? f.name : (f.name_en || f.name);
+        opt.textContent = (f.id === "demo-swap-pipeline")
+          ? ((isKo ? "⭐ 추천 · " : "⭐ Recommended · ") + baseName)
+          : baseName;
         if (flow && f.id === flow.id) opt.selected = true;
         sel.appendChild(opt);
       }
       sel.addEventListener("change", () => {
         selectedFlowId = sel.value;
         flowEditingNodeId = null;
+        activeFlowEditorApply = null;
         flowWiringFromId = null;
         flowDirty = false;
         renderFlowSection(collectVisibleLlms());
@@ -6914,20 +7667,28 @@ UI_HTML = r"""<!DOCTYPE html>
       tb.appendChild(left);
 
       const right = el("div", "toolbar-group");
+      const isStartingThis = Boolean(flow && flowStartingFlowId === flow.id);
       if (!hideMut && flow) {
         if (flowDirty) {
           const svB = el("button", "btn btn-xs btn-ok", isKo ? "💾 저장" : "💾 Save");
           svB.type = "button";
-          svB.addEventListener("click", () => saveCurrentFlow(flow, false));
+          svB.addEventListener("click", async () => {
+            if (flowEditingNodeId !== null && typeof activeFlowEditorApply === "function") {
+              await activeFlowEditorApply();
+            } else {
+              await saveCurrentFlow(flow, false);
+            }
+          });
           right.appendChild(svB);
         }
-        if (isRunning && run) {
-          const stB = el("button", "btn btn-xs btn-danger", isKo ? "⏹ 중지" : "⏹ Stop");
+        if ((isRunning && run) || isStartingThis) {
+          const stB = el("button", "btn btn-cta btn-cta-danger", isKo ? "⏹ 실행 중지" : "⏹ Stop Flow");
           stB.type = "button";
-          stB.addEventListener("click", () => cancelFlowRun(run.run_id, stB));
+          stB.disabled = !(isRunning && run) || busyActionKeys.has("flow_cancel:" + (run && run.run_id));
+          stB.addEventListener("click", () => { if (run) cancelFlowRun(run.run_id, stB); });
           right.appendChild(stB);
         } else {
-          const runB = el("button", "btn btn-xs btn-primary", isKo ? "▶ 파이프라인 실행" : "▶ Run Flow");
+          const runB = el("button", "btn btn-cta", isKo ? "▶ 파이프라인 실행" : "▶ Run Flow");
           runB.type = "button";
           runB.addEventListener("click", () => runCurrentFlow(flow, runB));
           right.appendChild(runB);
