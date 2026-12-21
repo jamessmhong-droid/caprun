@@ -1314,6 +1314,16 @@ class TestMCPAndUI(unittest.TestCase):
                     conn.request(
                         "POST",
                         "/api/action/cleanup_idle",
+                        body=json.dumps({"op": "pause", "items": [{"target": "local", "pid": 1}]}),
+                        headers=auth_hdrs,
+                    )
+                    r_p1 = conn.getresponse()
+                    r_p1.read()
+                    self.assertEqual(r_p1.status, 400)
+
+                    conn.request(
+                        "POST",
+                        "/api/action/cleanup_idle",
                         body=json.dumps({"op": "pause", "items": [{"target": "local", "pid": os.getpid()}]}),
                         headers=auth_hdrs,
                     )
@@ -1548,6 +1558,8 @@ class TestMCPAndUI(unittest.TestCase):
             "http://127.0.0.1:8080/a#frag",
             "http://user:pass@127.0.0.1:8080",
             "http://0.0.0.0:11434",
+            "http://127.0.0.1:11434/a b",
+            "http://127.0.0.1:11434/a\x7fb",
         )
         for bad_ep in bad_endpoints:
             ok_ep, _ = flow.validate_flow_endpoint(bad_ep)
@@ -1589,6 +1601,16 @@ class TestMCPAndUI(unittest.TestCase):
                 st_dns, body_dns = flow._http_json("http://rebind.example:80/api", method="GET", timeout=5.0)
                 self.assertEqual(st_dns, 0)
                 self.assertIn("blocked", str(body_dns).lower())
+
+            # HTTPException (e.g. BadStatusLine on non-HTTP port) MUST be caught cleanly inside _http_json
+            with mock.patch.object(
+                flow._PinnedHTTPConnection,
+                "getresponse",
+                side_effect=http.client.BadStatusLine("NOT_HTTP"),
+            ):
+                st_bad, body_bad = flow._http_json(f"http://127.0.0.1:{tport}/ok", method="GET", timeout=5.0)
+                self.assertEqual(st_bad, 0)
+                self.assertIn("NOT_HTTP", str(body_bad))
         finally:
             tsrv.shutdown()
             tsrv.server_close()
@@ -1838,6 +1860,33 @@ class TestMCPAndUI(unittest.TestCase):
                         r_tty = worker.action_control_agent(wroot, {"op": "pause", "pid": 99001, "only_if_idle": True})
                         self.assertFalse(r_tty["ok"])
                         self.assertIn("tty", r_tty["error"].lower())
+
+            # 10. Carbon 2nd-pass P1-1/P1-2: install.ps1 pure 7-bit ASCII (no UTF-8 BOM) + Ollama runner port ignore + worker py3.9 AST
+            repo_root = Path(__file__).resolve().parents[1]
+            ps1_bytes = (repo_root / "install.ps1").read_bytes()
+            self.assertFalse(ps1_bytes.startswith(b"\xef\xbb\xbf"), "install.ps1 must not have UTF-8 BOM")
+            self.assertTrue(all(b < 128 for b in ps1_bytes), "install.ps1 must be pure 7-bit ASCII for PS 5.1 irm|iex")
+
+            import ast
+
+            ast.parse((repo_root / "src" / "caprun" / "worker.py").read_text(encoding="utf-8"), feature_version=(3, 9))
+
+            fake_ol_procs = {
+                50001: {"pid": 50001, "ppid": 1, "comm": "ollama", "args": "/usr/local/bin/ollama serve", "rss": 60 * 1024 * 1024, "cpu": 1.0},
+                50002: {"pid": 50002, "ppid": 50001, "comm": "ollama", "args": "/usr/local/bin/ollama runner --ollama-engine --model qwen.gguf --port 54321", "rss": 80 * 1024 * 1024, "cpu": 2.0},
+            }
+            fake_ol_children = {1: [50001], 50001: [50002]}
+            with (
+                mock.patch.object(worker, "_snapshot_host_processes", return_value=(fake_ol_procs, fake_ol_children)),
+                mock.patch.object(worker, "read_nvidia_gpus", return_value=[]),
+            ):
+                ol_llms = worker.detect_live_llms(pre_snap=(fake_ol_procs, fake_ol_children))
+                self.assertEqual(len(ol_llms), 1)
+                self.assertEqual(ol_llms[0]["engine"], "ollama")
+                self.assertIsNone(ol_llms[0]["port"])
+                # Locking local:ollama:11434 or ollama:11434 MUST match port-less ollama serve!
+                self.assertTrue(fm_gpu._llm_key_matches(ol_llms[0], {"local:ollama:11434"}, target_alias="local"))
+                self.assertTrue(fm_gpu._llm_key_matches(ol_llms[0], {"ollama:11434"}, target_alias="local"))
 
 
 if __name__ == "__main__":

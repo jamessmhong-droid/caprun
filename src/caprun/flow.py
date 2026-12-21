@@ -130,7 +130,7 @@ def validate_flow_endpoint(url: str) -> Tuple[bool, str]:
     raw = str(url or "").strip()
     if not raw:
         return (True, "")
-    if len(raw) > 512 or any(ord(ch) < 32 for ch in raw):
+    if len(raw) > 512 or any(ch.isspace() or ord(ch) <= 32 or ord(ch) == 127 for ch in raw):
         return (False, "Invalid endpoint URL")
     parsed = urllib.parse.urlparse(raw)
     if parsed.scheme not in ("http", "https"):
@@ -658,7 +658,7 @@ def _http_json(
             return (status, json.loads(raw) if raw.strip() else {})
         except ValueError:
             return (status, raw[:1000])
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         return (0, {"error": str(exc)})
     finally:
         try:
@@ -780,6 +780,10 @@ class FlowManager:
             cands.add(f"{eng}:{port}")
             if tgt:
                 cands.add(f"{tgt}:{eng}:{port}")
+        elif eng == "ollama" and not port:
+            cands.add("ollama:11434")
+            if tgt:
+                cands.add(f"{tgt}:ollama:11434")
         if tgt and eng:
             cands.add(f"{tgt}:{eng}")
         return any(c in protected_set for c in cands)
@@ -1319,6 +1323,11 @@ class FlowManager:
                 prev_profile = cur_profile
         except Exception as exc:
             final_state = "failed"
+            with self._lock:
+                rec_err = self._runs.get(run_id)
+                active_nid = str(rec_err.get("active_node_id") or "") if rec_err is not None else ""
+            if active_nid:
+                self._set_node_state(run_id, active_nid, state="failed", error=str(exc))
             self._append_event(run_id, f"❌ Flow internal error: {exc}")
         finally:
             with self._lock:

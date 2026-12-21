@@ -1,14 +1,20 @@
-﻿# caprun 1-line installer for Windows 10/11 (PowerShell, no Admin or git required)
+# caprun 1-line installer for Windows 10/11 (PowerShell, no Admin or git required)
 # Usage:
 #   irm https://raw.githubusercontent.com/jamessmhong-droid/caprun/main/install.ps1 | iex
+# Kept 100% pure 7-bit ASCII (no UTF-8 BOM) so both `irm ... | iex` and local `.\install.ps1`
+# parse cleanly on Windows PowerShell 5.1 and PowerShell 7 across all locales.
 
 $ErrorActionPreference = "Stop"
 $RepoUrl = if ($env:CAPRUN_REPO_URL) { $env:CAPRUN_REPO_URL.TrimEnd("/") } else { "https://github.com/jamessmhong-droid/caprun" }
 
+function ConvertFrom-Utf8B64([string]$B64) {
+    return [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($B64))
+}
+
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  caprun — AI Workspace Organizer & PC Speed Guard" -ForegroundColor Cyan
-Write-Host "  AI 도구 정리함 · 컴퓨터 속도 지킴이 자동 설치를 시작합니다" -ForegroundColor Cyan
+Write-Host (ConvertFrom-Utf8B64 "ICBjYXBydW4g4oCUIEFJIFdvcmtzcGFjZSBPcmdhbml6ZXIgJiBQQyBTcGVlZCBHdWFyZA==") -ForegroundColor Cyan
+Write-Host (ConvertFrom-Utf8B64 "ICBBSSDrj4Tqtawg7KCV66as7ZWoIMK3IOy7tO2TqO2EsCDsho3rj4Qg7KeA7YK07J20IOyekOuPmSDshKTsuZjrpbwg7Iuc7J6R7ZWp64uI64uk") -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -25,7 +31,7 @@ Add-ToPathIfMissing (Join-Path $HOME ".cargo\bin")
 $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
 if (-not $uvCmd) {
     Write-Host "[1/4] Installing uv (fast Python runtime manager, no Admin required)..." -ForegroundColor Yellow
-    Write-Host "      uv(파이썬 자동 관리 도구)를 설치합니다..."
+    Write-Host (ConvertFrom-Utf8B64 "ICAgICAgdXYo7YyM7J207I2sIOyekOuPmSDqtIDrpqwg64+E6rWsKeulvCDshKTsuZjtlanri4jri6QuLi4=")
     irm https://astral.sh/uv/install.ps1 | iex
     Add-ToPathIfMissing (Join-Path $HOME ".local\bin")
     Add-ToPathIfMissing (Join-Path $HOME ".cargo\bin")
@@ -43,7 +49,7 @@ $PkgSpec = if ($gitCmd) { "git+$RepoUrl" } else { "$RepoUrl/archive/refs/heads/m
 
 Write-Host ""
 Write-Host "[2/4] Installing caprun (pure Python stdlib, zero external packages)..." -ForegroundColor Yellow
-Write-Host "      caprun을 설치합니다 (외부 패키지 0개)..."
+Write-Host (ConvertFrom-Utf8B64 "ICAgICAgY2FwcnVu7J2EIOyEpOy5mO2VqeuLiOuLpCAo7Jm467aAIO2MqO2CpOyngCAw6rCcKS4uLg==")
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 & $uvCmd.Source tool install --python ">=3.11" --force $PkgSpec
@@ -74,7 +80,7 @@ if (-not (Test-Path $caprunExe)) {
 # 3. Install Start Menu & Desktop 1-click icon (no black console window flash)
 Write-Host ""
 Write-Host "[3/4] Installing Start Menu & Desktop icon..." -ForegroundColor Yellow
-Write-Host "      시작 메뉴와 바탕화면에 바로가기 아이콘을 설치합니다..."
+Write-Host (ConvertFrom-Utf8B64 "ICAgICAg7Iuc7J6RIOuplOuJtOyZgCDrsJTtg5XtmZTrqbTsl5Ag67CU66Gc6rCA6riwIOyVhOydtOy9mOydhCDshKTsuZjtlanri4jri6QuLi4=")
 $ErrorActionPreference = "Continue"
 & $caprunExe install-app --desktop
 $appRc = $LASTEXITCODE
@@ -85,7 +91,7 @@ if ($appRc -ne 0) {
 
 # 4. Launch caprun in the browser immediately
 Write-Host ""
-Write-Host "[4/4] Done! / 설치가 완료되었습니다." -ForegroundColor Green
+Write-Host (ConvertFrom-Utf8B64 "WzQvNF0gRG9uZSEgLyDshKTsuZjqsIAg7JmE66OM65CY7JeI7Iq164uI64ukLg==") -ForegroundColor Green
 Write-Host "  - Open from Desktop/Start Menu icon or run 'caprun' anytime."
 Write-Host ""
 

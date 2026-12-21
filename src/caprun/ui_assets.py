@@ -4952,14 +4952,14 @@ UI_HTML = r"""<!DOCTYPE html>
       const left = el("span", "", "🧠 " + (m.display_name || m.engine) + (m.port ? " :" + m.port : ""));
       head.appendChild(left);
       const rightG = el("div", "toolbar-group");
-      const engKey = String(m.engine || m.display_name || "").toLowerCase();
-      const llmLockKey = (engKey && m.port) ? (engKey + ":" + m.port) : engKey;
-      const isProt = flowProtectedLlms.includes(llmLockKey) || flowProtectedLlms.includes(engKey);
-      if (!READ_ONLY && SESSION_TOKEN && llmLockKey) {
+      const lkInfo = llmLockCandidates(item);
+      const matchedLock = lkInfo.cands.find(k => flowProtectedLlms.includes(k)) || "";
+      const isProt = Boolean(matchedLock);
+      if (!READ_ONLY && SESSION_TOKEN && lkInfo.primary) {
         const lkB = el("button", "btn btn-xs " + (isProt ? "btn-ok" : "btn-ghost"), isProt ? (lang === "ko" ? "🔒 보호됨" : "🔒 Protected") : (lang === "ko" ? "🔓 보호" : "🔓 Protect"));
         lkB.type = "button";
         lkB.title = lang === "ko" ? "Flow 모델 교체 시 이 LLM을 절대 내리지 않도록 잠급니다" : "Lock this LLM so Flow model swaps never unload it";
-        lkB.addEventListener("click", () => toggleLlmProtect(flowProtectedLlms.includes(engKey) && isProt ? engKey : llmLockKey, !isProt, lkB));
+        lkB.addEventListener("click", () => toggleLlmProtect(isProt ? matchedLock : lkInfo.primary, !isProt, lkB));
         rightG.appendChild(lkB);
       }
       rightG.appendChild(el("span", "pill pill-muted", item.target));
@@ -6156,6 +6156,29 @@ UI_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  function llmLockCandidates(item) {
+    const m = (item && item.llm) || {};
+    const eng = String(m.engine || "").trim().toLowerCase();
+    const disp = String(m.display_name || "").trim().toLowerCase();
+    const model = String(m.model || "").trim().toLowerCase();
+    const port = m.port ? String(m.port).trim() : "";
+    const tgt = String((item && item.target) || "local").trim().toLowerCase();
+    const primary = (eng && port) ? (tgt + ":" + eng + ":" + port) : (eng ? (tgt + ":" + eng) : disp);
+    const cands = [];
+    const add = (k) => { if (k && !cands.includes(k)) cands.push(k); };
+    add(primary);
+    if (eng && port) add(eng + ":" + port);
+    if (eng === "ollama" && !port) {
+      add(tgt + ":ollama:11434");
+      add("ollama:11434");
+    }
+    if (tgt && eng) add(tgt + ":" + eng);
+    add(eng);
+    add(disp);
+    add(model);
+    return { primary, cands };
+  }
+
   async function toggleLlmProtect(llmKey, nextProt, btn) {
     if (READ_ONLY || !SESSION_TOKEN || !llmKey) return;
     if (btn) btn.disabled = true;
@@ -6337,7 +6360,7 @@ UI_HTML = r"""<!DOCTYPE html>
     box.replaceChildren();
 
     const head = el("div", "setup-row");
-    head.appendChild(el("strong", "", (isKo ? "✏️ 스텝/노드 설정 · " : "✏️ Edit Node · ") + node.title));
+    head.appendChild(el("strong", "", (isKo ? "✏️ 스텝/노드 설정 · " : "✏️ Edit Node · ") + flowNodeTitle(node)));
     const closeB = el("button", "btn btn-xs btn-ghost", t("closeBtn"));
     closeB.type = "button";
     closeB.addEventListener("click", () => { flowEditingNodeId = null; renderFlowSection(collectVisibleLlms()); });
@@ -6353,7 +6376,7 @@ UI_HTML = r"""<!DOCTYPE html>
     };
 
     const titleIn = document.createElement("input");
-    titleIn.type = "text"; titleIn.className = "text-input"; titleIn.value = node.title || "";
+    titleIn.type = "text"; titleIn.className = "text-input"; titleIn.value = flowNodeTitle(node);
     addField(isKo ? "이름" : "Title", titleIn);
 
     const kindSel = document.createElement("select");
@@ -6448,9 +6471,16 @@ UI_HTML = r"""<!DOCTYPE html>
         const draftFlow = JSON.parse(JSON.stringify(flow));
         const draftNode = (draftFlow.nodes || []).find(n => n.id === node.id);
         if (!draftNode) return;
-        const newTitle = titleIn.value.trim() || draftNode.title;
-        draftNode.title = newTitle;
-        draftNode.title_en = newTitle;
+        const newTitle = titleIn.value.trim();
+        if (newTitle) {
+          if (isKo) {
+            draftNode.title = newTitle;
+            if (!draftNode.title_en || !draftFlow.builtin) draftNode.title_en = newTitle;
+          } else {
+            draftNode.title_en = newTitle;
+            if (!draftNode.title || !draftFlow.builtin) draftNode.title = newTitle;
+          }
+        }
         draftNode.kind = kindSel.value;
         draftNode.engine = engSel.value;
         draftNode.model_profile = profIn.value.trim();
@@ -6911,8 +6941,18 @@ UI_HTML = r"""<!DOCTYPE html>
             if (res.ok) {
               flowStore.flows = res.flows || [];
               selectedFlowId = (flowStore.flows[0] && flowStore.flows[0].id) || "";
+              flowEditingNodeId = null;
               flowDirty = false;
               renderFlowSection(collectVisibleLlms());
+            } else if (res.status === 400 && String(res.error || "").toLowerCase().includes("not found")) {
+              flowStore.flows = (flowStore.flows || []).filter(f => f.id !== flow.id);
+              selectedFlowId = (flowStore.flows[0] && flowStore.flows[0].id) || "";
+              flowEditingNodeId = null;
+              flowDirty = false;
+              renderFlowSection(collectVisibleLlms());
+              showToast(isKo ? "저장되지 않은 초안을 삭제했어요" : "Removed unsaved draft flow", false);
+            } else {
+              showToast(res.error || (isKo ? "파이프라인 삭제에 실패했어요" : "Could not delete flow"), true);
             }
           });
           right.appendChild(rmB);
@@ -6946,15 +6986,15 @@ UI_HTML = r"""<!DOCTYPE html>
     const guardRight = el("div", "toolbar-group");
     const seenLlmKeys = new Set();
     const tgtMap = (latestPayload && latestPayload.targets) || {};
+    const multiTarget = Object.keys(tgtMap).length > 1;
     for (const item of (llmEntries || [])) {
       const m = item.llm || {};
-      const eng = String(m.engine || m.display_name || "").toLowerCase();
-      if (!eng) continue;
-      const lk = m.port ? (eng + ":" + m.port) : eng;
-      const dedupKey = item.target + "::" + lk;
-      if (seenLlmKeys.has(dedupKey)) continue;
-      seenLlmKeys.add(dedupKey);
-      const isProt = flowProtectedLlms.includes(lk) || flowProtectedLlms.includes(eng);
+      const lkInfo = llmLockCandidates(item);
+      if (!lkInfo.primary) continue;
+      if (seenLlmKeys.has(lkInfo.primary)) continue;
+      seenLlmKeys.add(lkInfo.primary);
+      const matchedLock = lkInfo.cands.find(k => flowProtectedLlms.includes(k)) || "";
+      const isProt = Boolean(matchedLock);
       const hostGpus = ((tgtMap[item.target] && tgtMap[item.target].host && tgtMap[item.target].host.gpus) || []);
       const gpuBusy = (m.gpus || []).some(mg => {
         const hit = hostGpus.find(hg => Number(hg.index) === Number(mg.index));
@@ -6963,10 +7003,11 @@ UI_HTML = r"""<!DOCTYPE html>
       const isBusy = Number(m.cpu_pct || 0) >= 25 || gpuBusy;
       const busyTag = isBusy ? (isKo ? " · 작업중" : " · busy") : "";
       const portTag = m.port ? (":" + m.port) : "";
-      const b = el("button", "btn btn-xs " + (isProt ? "btn-ok" : "btn-ghost"), (isProt ? "🔒 " : "🔓 ") + (m.display_name || m.engine) + portTag + busyTag);
+      const tgtPrefix = multiTarget ? (item.target + "/") : "";
+      const b = el("button", "btn btn-xs " + (isProt ? "btn-ok" : "btn-ghost"), (isProt ? "🔒 " : "🔓 ") + tgtPrefix + (m.display_name || m.engine) + portTag + busyTag);
       b.type = "button";
       b.disabled = hideMut;
-      b.addEventListener("click", () => toggleLlmProtect(flowProtectedLlms.includes(eng) && isProt ? eng : lk, !isProt, b));
+      b.addEventListener("click", () => toggleLlmProtect(isProt ? matchedLock : lkInfo.primary, !isProt, b));
       guardRight.appendChild(b);
     }
     if (!seenLlmKeys.size) {

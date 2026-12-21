@@ -184,7 +184,8 @@ class TargetHub:
         if not tr:
             return {"ok": False, "error": f"Unknown target: {target_alias}"}
         with self._lock:
-            t_os = str(((self._latest.get(target_alias) or {}).get("host") or {}).get("os") or sys.platform)
+            default_os = "linux" if tr.is_remote else sys.platform
+            t_os = str(((self._latest.get(target_alias) or {}).get("host") or {}).get("os") or default_os)
         is_win = t_os.startswith("win")
         argv = ["cmd", "/c", cmd_text] if is_win else ["/bin/sh", "-c", cmd_text]
         try:
@@ -1333,7 +1334,7 @@ def make_handler(
                     else:
                         failed.append({"target": tgt, "pid": pid, "error": str(r_one.get("error") or "failed")})
                 self._send_json(
-                    HTTPStatus.OK if succeeded or not failed else HTTPStatus.BAD_REQUEST,
+                    HTTPStatus.OK if succeeded else HTTPStatus.BAD_REQUEST,
                     {
                         "ok": bool(succeeded),
                         "op": op,

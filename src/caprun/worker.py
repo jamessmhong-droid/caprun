@@ -2280,6 +2280,8 @@ def detect_live_llms(
                 for gi, vb in gpu_by_pid[tp].items():
                     vram_per_gpu[gi] = vram_per_gpu.get(gi, 0) + vb
             m_i, p_i = _extract_llm_model_and_port(pi["args"], engine)
+            if engine == "ollama" and "runner" in str(pi["args"] or "").lower():
+                p_i = None
             if not model and m_i:
                 model = m_i
             if port is None and p_i is not None:
