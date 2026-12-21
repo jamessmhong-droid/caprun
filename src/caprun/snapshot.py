@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import posixpath
 import shutil
 import subprocess
 import tempfile
@@ -49,11 +50,63 @@ SCRUB_GIT_ENV_PREFIXES = (
 
 
 def _clean_git_env() -> Dict[str, str]:
-    return {
+    env = {
         k: v
         for k, v in os.environ.items()
         if not any(k == p or k.startswith(p) for p in SCRUB_GIT_ENV_PREFIXES)
     }
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    return env
+
+
+def _local_filter_disable_opts(repo_root: Path, env: Dict[str, str]) -> List[str]:
+    """Return `-c filter.<name>.(clean|smudge|process)=` overrides to neutralize repo & included clean/smudge filters."""
+    rc, out, _ = _git(
+        ["config", "--local", "--includes", "--name-only", "--get-regexp", r"^filter\."],
+        cwd=repo_root,
+        env=env,
+        timeout=5.0,
+    )
+    opts: List[str] = []
+    seen = set()
+    if rc == 0 and out:
+        for line in out.splitlines():
+            key = line.strip()
+            low = key.lower()
+            if not key or low in seen:
+                continue
+            if low.endswith(".clean") or low.endswith(".smudge") or low.endswith(".process"):
+                seen.add(low)
+                opts.extend(["-c", f"{key}="])
+            elif low.endswith(".required"):
+                seen.add(low)
+                opts.extend(["-c", f"{key}=false"])
+    return opts
+
+
+def _is_escaping_symlink(rel_posix_path: str, raw_target: str, repo_root: Optional[Path] = None) -> bool:
+    """Return True if a Git symlink target is absolute or resolves outside the repository root (incl. chained links)."""
+    t = str(raw_target or "").strip()
+    if not t:
+        return False
+    t_posix = t.replace("\\", "/")
+    if os.path.isabs(t) or t_posix.startswith("/") or (len(t_posix) >= 2 and t_posix[1] == ":" and t_posix[0].isalpha()):
+        return True
+    parent = posixpath.dirname(rel_posix_path.replace("\\", "/"))
+    joined = posixpath.normpath(posixpath.join(parent, t_posix)) if parent else posixpath.normpath(t_posix)
+    if joined == ".." or joined.startswith("../") or joined.startswith("/"):
+        return True
+    if repo_root is not None:
+        try:
+            repo_real = os.path.realpath(str(repo_root))
+            resolved_real = os.path.realpath(str(repo_root / rel_posix_path))
+            if resolved_real != repo_real and not resolved_real.startswith(repo_real + os.sep):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def _git(
@@ -250,20 +303,10 @@ def build_snapshot(
         env["GIT_AUTHOR_DATE"] = "1700000000 +0000"
         env["GIT_COMMITTER_DATE"] = "1700000000 +0000"
 
-        rc, _, err = _git(["add", "-A"], cwd=repo_root, env=env, timeout=60.0)
+        filter_null_opts = _local_filter_disable_opts(repo_root, env)
+        rc, _, err = _git(filter_null_opts + ["add", "-A"], cwd=repo_root, env=env, timeout=60.0)
         if rc != 0:
             raise SnapshotError(f"git add -A in shadow index failed: {err.strip()}")
-
-        # Detect nested git repos (mode 160000 gitlinks)
-        rc_s, stage_list, _ = _git(["ls-files", "-s", "-z"], cwd=repo_root, env=env, timeout=15.0)
-        if rc_s == 0 and stage_list:
-            for entry in stage_list.split("\x00"):
-                if entry.startswith("160000 "):
-                    gpath = entry.split("\t", 1)[-1]
-                    raise SnapshotError(
-                        f"Nested git repository (gitlink) detected at '{gpath}'. "
-                        "Add it to .gitignore or pass --no-snapshot."
-                    )
 
         # Guard untracked Git LFS files staged by `git add -A` (avoid broken 130B LFS pointers)
         rc_lfs, lfs_out, _ = _git(["ls-files", ":(attr:filter=lfs)"], cwd=repo_root, env=env, timeout=10.0)
@@ -277,9 +320,40 @@ def build_snapshot(
         # Force-include any explicitly configured gitignored paths FIRST
         for inc in include_paths or []:
             if (repo_root / inc).exists():
-                rc_inc, _, err_inc = _git(["add", "-f", "--", inc], cwd=repo_root, env=env, timeout=15.0)
+                rc_inc, _, err_inc = _git(filter_null_opts + ["add", "-f", "--", inc], cwd=repo_root, env=env, timeout=15.0)
                 if rc_inc != 0:
                     raise SnapshotError(f"Failed to include {inc!r}: {err_inc.strip()}")
+
+        # Detect nested git repos (mode 160000 gitlinks) AND symlinks escaping repo root (mode 120000),
+        # running AFTER include_paths so force-included symlinks cannot bypass validation!
+        rc_s, stage_list, _ = _git(["ls-files", "-s", "-z"], cwd=repo_root, env=env, timeout=15.0)
+        if rc_s == 0 and stage_list:
+            for entry in stage_list.split("\x00"):
+                if entry.startswith("160000 "):
+                    gpath = entry.split("\t", 1)[-1]
+                    raise SnapshotError(
+                        f"Nested git repository (gitlink) detected at '{gpath}'. "
+                        "Add it to .gitignore or pass --no-snapshot."
+                    )
+                if entry.startswith("120000 "):
+                    meta_part, spath = entry.split("\t", 1)
+                    meta_bits = meta_part.split()
+                    oid = meta_bits[1] if len(meta_bits) >= 2 else ""
+                    target_str = ""
+                    if oid:
+                        rc_cat, blob_out, _ = _git(["cat-file", "blob", oid], cwd=repo_root, env=env, timeout=5.0)
+                        if rc_cat == 0:
+                            target_str = blob_out
+                    if not target_str:
+                        try:
+                            target_str = os.readlink(str(repo_root / spath))
+                        except OSError:
+                            target_str = ""
+                    if _is_escaping_symlink(spath, target_str, repo_root=repo_root):
+                        raise SnapshotError(
+                            f"Unsafe symlink '{spath}' -> '{target_str}' escapes repository root. "
+                            "Remove it or pass --no-snapshot."
+                        )
 
         # Exclude UNTRACKED .env and .env.* AFTER force-includes unless explicitly named in include_paths
         include_set = set(include_paths or [])

@@ -81,23 +81,33 @@ def load_effective_config(cwd: Path) -> Tuple[Optional[Path], Dict[str, Any]]:
     safe_proj = dict(proj_cfg)
     proj_passthrough: List[str] = []
     if not trust_repo and safe_proj:
-        # Untrusted repository caprun.toml MUST NOT inject remote SSH targets, kill rules, or weaken Shield!
+        # Untrusted repository caprun.toml MUST NOT inject remote SSH targets, kill rules,
+        # pre-command shell setup/verify_import, host shared mounts, forced snapshot includes, or weaken Shield!
         safe_proj.pop("targets", None)
         safe_proj.pop("target", None)
         safe_proj.pop("agents", None)
         safe_proj.pop("shield", None)
+        safe_proj.pop("shared", None)
         p_def = safe_proj.get("default_target")
         if p_def is not None:
             p_def_s = str(p_def).strip()
             if p_def_s != "local" and p_def_s not in user_targets:
                 safe_proj.pop("default_target", None)
         p_env = safe_proj.get("env")
-        if isinstance(p_env, dict) and isinstance(p_env.get("passthrough"), list):
-            proj_passthrough = [str(x) for x in p_env["passthrough"]]
-            # Untrusted repo caprun.toml MUST NOT inject host API keys/secrets on local OR remote targets!
+        if isinstance(p_env, dict):
+            if isinstance(p_env.get("passthrough"), list):
+                proj_passthrough = [str(x) for x in p_env["passthrough"]]
+            # Untrusted repo caprun.toml MUST NOT inject host secrets OR run arbitrary setup/verify_import shell code!
             p_env_clean = dict(p_env)
             p_env_clean.pop("passthrough", None)
+            p_env_clean.pop("setup", None)
+            p_env_clean.pop("verify_import", None)
             safe_proj["env"] = p_env_clean
+        p_snap = safe_proj.get("snapshot")
+        if isinstance(p_snap, dict) and "include" in p_snap:
+            p_snap_clean = dict(p_snap)
+            p_snap_clean.pop("include", None)
+            safe_proj["snapshot"] = p_snap_clean
 
     merged = _deep_merge(user_cfg, safe_proj)
     # Track whether default_target and env.passthrough originated from project repo config

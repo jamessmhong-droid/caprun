@@ -24,6 +24,8 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from . import worker
 
 HOST_RE = re.compile(r"^[A-Za-z0-9._@:\[\]-]+$")
+IPV6_ZONE_RE = re.compile(r"^[0-9A-Fa-f:]+(?:%[A-Za-z0-9._-]+)?$")
+USER_PREFIX_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SENTINEL_OK = "CAPRUN_BOOT_OK_39"
 IS_WINDOWS = sys.platform == "win32"
 
@@ -37,6 +39,10 @@ def _worker_source_and_hash() -> Tuple[bytes, str]:
     raw = worker_file.read_bytes()
     sha = hashlib.sha256(raw).hexdigest()[:12]
     return (raw, sha)
+
+
+def _worker_full_sha256(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _subproc_win_kw() -> Dict[str, Any]:
@@ -57,13 +63,15 @@ def parse_ssh_uri(target_uri: str) -> Tuple[str, Optional[int]]:
     host_port = rest
     if "@" in rest:
         user_part, host_port = rest.rsplit("@", 1)
-        if not user_part or user_part.startswith("-"):
+        if not user_part or user_part.startswith("-") or not USER_PREFIX_RE.fullmatch(user_part):
             raise TransportError(f"Invalid SSH username in {target_uri!r}")
         user_prefix = user_part + "@"
 
     port: Optional[int] = None
     host_only = host_port
+    is_ipv6 = False
     if host_port.startswith("["):
+        is_ipv6 = True
         if "]:" in host_port:
             h_inner, port_part = host_port.rsplit("]:", 1)
             host_only = h_inner[1:]
@@ -76,15 +84,23 @@ def parse_ssh_uri(target_uri: str) -> Tuple[str, Optional[int]]:
             raise TransportError(f"Malformed bracketed IPv6 host in {target_uri!r}")
     elif host_port.count(":") == 1:
         h_part, port_part = host_port.rsplit(":", 1)
-        if port_part.isdigit():
-            host_only = h_part
-            port = int(port_part)
+        if not port_part or not port_part.isdigit():
+            raise TransportError(f"Invalid SSH port in {target_uri!r}")
+        host_only = h_part
+        port = int(port_part)
     elif host_port.count(":") >= 2:
         # Unbracketed IPv6 literal (e.g. ssh://::1 or ssh://fe80::1%en8) — keep as literal without port
+        is_ipv6 = True
         host_only = host_port
 
+    if is_ipv6:
+        if not host_only or not IPV6_ZONE_RE.fullmatch(host_only):
+            raise TransportError(f"Invalid IPv6 SSH host: {host_only!r}")
+    else:
+        if not host_only or host_only.startswith("-") or not HOST_RE.fullmatch(host_only) or ":" in host_only:
+            raise TransportError(f"Invalid or unsafe SSH host: {host_only!r}")
     host = user_prefix + host_only
-    if not host_only or host.startswith("-") or not HOST_RE.fullmatch(host):
+    if host.startswith("-"):
         raise TransportError(f"Invalid or unsafe SSH host: {host!r}")
     if port is not None and not (1 <= port <= 65535):
         raise TransportError(f"SSH port out of range: {port}")
@@ -168,25 +184,37 @@ class TargetTransport:
     def remote_python(self) -> str:
         return "python" if self._remote_is_windows else "python3"
 
-    def _win_check_cmd(self, sha: str, expected_len: int) -> str:
+    def _win_check_cmd(self, sha: str, expected_len: int, full_sha256: str = "") -> str:
         # Works identically whether Windows OpenSSH default shell is cmd.exe or PowerShell
+        hash_check = (
+            f"assert hashlib.sha256(p.read_bytes()).hexdigest()=={full_sha256!r}; "
+            if full_sha256
+            else ""
+        )
         code = (
-            "import pathlib,sys; "
+            "import hashlib,pathlib,sys; "
             "assert sys.platform=='win32' and sys.version_info>=(3,9); "
             f"p=pathlib.Path.home()/'.local'/'share'/'caprun'/'worker-{sha}.py'; "
             f"assert p.is_file() and p.stat().st_size=={expected_len}; "
+            f"{hash_check}"
             f"print({SENTINEL_OK!r})"
         )
         return f'python -c "{code}"'
 
-    def _win_upload_cmd(self, sha: str, expected_len: int) -> str:
+    def _win_upload_cmd(self, sha: str, expected_len: int, full_sha256: str = "") -> str:
+        hash_check = (
+            f"assert hashlib.sha256(raw).hexdigest()=={full_sha256!r}, 'HASH_MISMATCH'; "
+            if full_sha256
+            else ""
+        )
         code = (
-            "import os,pathlib,sys; "
+            "import hashlib,os,pathlib,sys; "
             "assert sys.platform=='win32' and sys.version_info>=(3,9); "
             "d=pathlib.Path.home()/'.local'/'share'/'caprun'; "
             "d.mkdir(parents=True,exist_ok=True); "
             "raw=sys.stdin.buffer.read(); "
             f"assert len(raw)=={expected_len}, f'TRUNC:{{len(raw)}}!={expected_len}'; "
+            f"{hash_check}"
             f"tmp=d/f'.worker-{sha}-{{os.getpid()}}.tmp'; "
             "tmp.write_bytes(raw); "
             f"os.replace(tmp, d/'worker-{sha}.py'); "
@@ -215,6 +243,7 @@ class TargetTransport:
         if self._bootstrapped_rel_path and not force:
             return self._bootstrapped_rel_path
         raw, sha = _worker_source_and_hash()
+        full_sha = _worker_full_sha256(raw)
         expected_len = len(raw)
         rel_dir = ".local/share/caprun"
         rel_path = f"{rel_dir}/worker-{sha}.py"
@@ -223,12 +252,13 @@ class TargetTransport:
         if self._remote_is_windows:
             return self._ensure_remote_worker_windows(raw, sha, expected_len, rel_path, force=force)
 
-        # 2. Fast POSIX check: Python >=3.9 AND exact file size match (ignores .bashrc login banners)
+        # 2. Fast POSIX check: Python >=3.9 AND exact file size + SHA-256 integrity match!
         check_script = (
             f'p="$HOME"/{shlex.quote(rel_path)}; '
-            f'python3 -c "import os,sys; '
+            f'python3 -c "import hashlib,os,sys; '
             f'assert sys.version_info>=(3,9); '
             f'assert os.path.isfile(sys.argv[1]) and os.path.getsize(sys.argv[1])=={expected_len}; '
+            f'assert hashlib.sha256(open(sys.argv[1], \'rb\').read()).hexdigest()=={full_sha!r}; '
             f'print({SENTINEL_OK!r})" "$p" 2>/dev/null'
         )
         try:
@@ -316,10 +346,11 @@ class TargetTransport:
         *,
         force: bool = False,
     ) -> str:
+        full_sha = _worker_full_sha256(raw)
         if not force:
             try:
                 chk = subprocess.run(
-                    _ssh_base_args(self.ssh_host, self.ssh_port) + [self._win_check_cmd(sha, expected_len)],
+                    _ssh_base_args(self.ssh_host, self.ssh_port) + [self._win_check_cmd(sha, expected_len, full_sha)],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -335,7 +366,7 @@ class TargetTransport:
 
         try:
             up = subprocess.run(
-                _ssh_base_args(self.ssh_host, self.ssh_port) + [self._win_upload_cmd(sha, expected_len)],
+                _ssh_base_args(self.ssh_host, self.ssh_port) + [self._win_upload_cmd(sha, expected_len, full_sha)],
                 input=raw,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

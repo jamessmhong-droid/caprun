@@ -209,10 +209,20 @@ def _storage_specs(home: Path) -> List[Tuple[str, str, str, str, List[Path]]]:
 
 
 def _is_safe_local_dir(p: Path) -> bool:
-    """Verify `p` is a real local directory (no symlinks, no macOS executable bundles, no Windows UNC)."""
+    """Verify `p` and its ancestor components under HOME are real local dirs (no symlinks, bundles, or UNC)."""
     try:
         if p.is_symlink():
             return False
+        home = Path.home()
+        try:
+            rel_parts = p.relative_to(home).parts
+            cur = home
+            for part in rel_parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    return False
+        except ValueError:
+            pass
         if not p.is_dir():
             return False
         resolved_s = str(p.resolve())

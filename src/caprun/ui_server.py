@@ -943,13 +943,13 @@ def make_handler(
             if fetch_site == "cross-site":
                 self._reject(HTTPStatus.FORBIDDEN, "Cross-site requests blocked", is_api=is_api)
                 return False
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and origin not in allowed_origins:
+                self._reject(HTTPStatus.FORBIDDEN, "Forbidden Origin header", is_api=is_api)
+                return False
             if require_csrf:
                 if fetch_site and fetch_site != "same-origin":
                     self._reject(HTTPStatus.FORBIDDEN, "Same-origin required", is_api=is_api)
-                    return False
-                origin = (self.headers.get("Origin") or "").strip().lower()
-                if origin and origin not in allowed_origins:
-                    self._reject(HTTPStatus.FORBIDDEN, "Forbidden Origin header", is_api=is_api)
                     return False
                 hdr_tok = (self.headers.get("X-Caprun-Token") or "").strip()
                 if not hdr_tok or not hmac.compare_digest(hdr_tok, csrf_token):
@@ -969,10 +969,10 @@ def make_handler(
             self.wfile.write(body)
 
         def do_POST(self) -> None:
+            if not self._validate_request_security(require_csrf=(not read_only), is_api=True):
+                return
             if read_only:
                 self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "Read-only UI"})
-                return
-            if not self._validate_request_security(require_csrf=True, is_api=True):
                 return
             parsed = urllib.parse.urlparse(self.path)
             allowed_post = {

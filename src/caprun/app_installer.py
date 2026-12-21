@@ -361,6 +361,16 @@ def launch_or_open_ui(
             time.sleep(0.15)
 
         if not hit:
+            # Clean up unresponsive child process instead of leaving an orphan background UI
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
             return {
                 "ok": False,
                 "error": f"caprun UI did not become ready within {wait_s:.1f}s (see {log_path})",

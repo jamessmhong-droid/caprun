@@ -119,8 +119,8 @@ def _verify_live_local_agent(
     expected = str(proc_start_time or "").strip()
     if expected:
         cur_start = worker.read_proc_start_time(pid)
-        if cur_start and cur_start != expected:
-            return (None, None, f"PID {pid} changed (process exited or reused)")
+        if not cur_start or cur_start != expected:
+            return (None, None, f"PID {pid} changed or start time unverifiable (process exited or reused)")
     return (target, procs, "")
 
 

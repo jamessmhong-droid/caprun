@@ -11,6 +11,7 @@ corrupted by re-quoting). Rewrites only the heavy segment and prefixes `env` whe
 the segment begins with leading `VAR=val` assignments. Set CAPRUN_HOOK=off to bypass.
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -19,6 +20,10 @@ import shlex
 import shutil
 import sys
 import time
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
 
 HEAVY_SCRIPT_RE = re.compile(
     r"(^|[/_.-])(backtest|backtests|sweep|train|trainer|training|benchmark|bench)([._/-]|\.py$|$)",
@@ -91,7 +96,29 @@ def _load_loop_guard_cfg() -> tuple:
 
 def _normalize_loop_cmd(cmd: str) -> str:
     s = re.sub(r"\s+", " ", cmd.strip())
-    return s[:300]
+    return s[:65536]
+
+
+@contextlib.contextmanager
+def _history_file_lock(lock_path: str):
+    """Advisory exclusive lock around JSONL history read-modify-write (prevents concurrent drops)."""
+    lfd = None
+    try:
+        lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        if _fcntl is not None:
+            _fcntl.flock(lfd, _fcntl.LOCK_EX)
+        yield
+    finally:
+        if lfd is not None:
+            if _fcntl is not None:
+                try:
+                    _fcntl.flock(lfd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
 
 
 def _is_benign_loop_cmd(cmd: str, segments) -> bool:
@@ -149,32 +176,33 @@ def _check_repeat_loop(event: dict, cmd: str, segments):
     same_count = 0
     try:
         os.makedirs(st_dir, mode=0o700, exist_ok=True)
-        if os.path.isfile(hist_path):
-            with open(hist_path, "r", encoding="utf-8", errors="replace") as fh:
-                for line in fh.read().splitlines()[-100:]:
-                    try:
-                        rec = json.loads(line)
-                    except Exception:
-                        continue
-                    ts = float(rec.get("ts") or 0)
-                    if ts >= cutoff:
-                        recent.append(rec)
-                        if rec.get("sess", sess_id) == sess_id:
-                            rs = str(rec.get("sig") or "")
-                            if rs:
-                                sess_sigs.append(rs)
-                            if rs == sig:
-                                same_count += 1
-        recent.append({"ts": round(now, 2), "sess": sess_id, "sig": sig})
-        recent = recent[-80:]
-        sess_sigs.append(sig)
-        tmp_path = hist_path + f".tmp.{os.getpid()}"
-        fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, ("\n".join(json.dumps(r, ensure_ascii=True) for r in recent) + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, hist_path)
+        with _history_file_lock(os.path.join(st_dir, ".loop_guard_history.lock")):
+            if os.path.isfile(hist_path):
+                with open(hist_path, "r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh.read().splitlines()[-100:]:
+                        try:
+                            rec = json.loads(line)
+                        except Exception:
+                            continue
+                        ts = float(rec.get("ts") or 0)
+                        if ts >= cutoff:
+                            recent.append(rec)
+                            if rec.get("sess", sess_id) == sess_id:
+                                rs = str(rec.get("sig") or "")
+                                if rs:
+                                    sess_sigs.append(rs)
+                                if rs == sig:
+                                    same_count += 1
+            recent.append({"ts": round(now, 2), "sess": sess_id, "sig": sig})
+            recent = recent[-80:]
+            sess_sigs.append(sig)
+            tmp_path = hist_path + f".tmp.{os.getpid()}"
+            fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, ("\n".join(json.dumps(r, ensure_ascii=True) for r in recent) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, hist_path)
     except OSError:
         return None
     total_hits = same_count + 1
@@ -218,29 +246,30 @@ def _check_edit_thrash_hook(event: dict):
     same_patch = 0
     try:
         os.makedirs(st_dir, mode=0o700, exist_ok=True)
-        if os.path.isfile(hist_path):
-            with open(hist_path, "r", encoding="utf-8", errors="replace") as fh:
-                for line in fh.read().splitlines()[-100:]:
-                    try:
-                        rec = json.loads(line)
-                    except Exception:
-                        continue
-                    if float(rec.get("ts") or 0) >= cutoff:
-                        recent.append(rec)
-                        if rec.get("sess") == sess_id and rec.get("f") == file_sig:
-                            if rec.get("new") == new_h or (rec.get("old") and rec.get("old") == new_h):
-                                revisits += 1
-                            if old_h and rec.get("old") == old_h and rec.get("new") == new_h:
-                                same_patch += 1
-        recent.append({"ts": round(now, 2), "sess": sess_id, "f": file_sig, "old": old_h, "new": new_h})
-        recent = recent[-80:]
-        tmp_path = hist_path + f".tmp.{os.getpid()}"
-        fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, ("\n".join(json.dumps(r, ensure_ascii=True) for r in recent) + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, hist_path)
+        with _history_file_lock(os.path.join(st_dir, ".edit_thrash_history.lock")):
+            if os.path.isfile(hist_path):
+                with open(hist_path, "r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh.read().splitlines()[-100:]:
+                        try:
+                            rec = json.loads(line)
+                        except Exception:
+                            continue
+                        if float(rec.get("ts") or 0) >= cutoff:
+                            recent.append(rec)
+                            if rec.get("sess") == sess_id and rec.get("f") == file_sig:
+                                if rec.get("new") == new_h or (rec.get("old") and rec.get("old") == new_h):
+                                    revisits += 1
+                                if old_h and rec.get("old") == old_h and rec.get("new") == new_h:
+                                    same_patch += 1
+            recent.append({"ts": round(now, 2), "sess": sess_id, "f": file_sig, "old": old_h, "new": new_h})
+            recent = recent[-80:]
+            tmp_path = hist_path + f".tmp.{os.getpid()}"
+            fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, ("\n".join(json.dumps(r, ensure_ascii=True) for r in recent) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, hist_path)
     except OSError:
         return None
     if revisits >= 2 or same_patch >= 1:
@@ -291,7 +320,101 @@ def _record_hook_block(category: str, target: str, detail: str, cmd: str) -> Non
         pass
 
 
-def _check_security_block(cmd: str, segments):
+_ENV_SOURCE_SEG_RE = re.compile(
+    r"(?:^|\s)(?:printenv|env|export\s+-p|set)(?:\s|$)|"
+    r"\b(?:cat|head|tail|sed|awk|grep|less|more|base64|xxd|od)\b[^\n]*\.env(?:\.\w+)?\b",
+    re.IGNORECASE,
+)
+_NET_SINK_SEG_RE = re.compile(
+    r"(?:\b(?:curl|wget|nc|ncat|socat|telnet)\b|\bpython3?\s+-c\b|\bnode\s+-e\b|\bruby\s+-e\b|\bperl\s+-e\b)",
+    re.IGNORECASE,
+)
+
+
+def _extract_subcommands(cmd: str) -> list:
+    """Extract nested commands inside $(...), <(...), >(...), and backticks (respecting single quotes)."""
+    subs = []
+    n = len(cmd)
+    i = 0
+    in_single = False
+    escaped = False
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if i + 1 < n and cmd[i : i + 2] in ("$(", "<(", ">("):
+            start = i + 2
+            depth = 1
+            j = start
+            s_in_sq = False
+            s_esc = False
+            while j < n and depth > 0:
+                c2 = cmd[j]
+                if s_esc:
+                    s_esc = False
+                    j += 1
+                    continue
+                if s_in_sq:
+                    if c2 == "'":
+                        s_in_sq = False
+                    j += 1
+                    continue
+                if c2 == "\\":
+                    s_esc = True
+                elif c2 == "'":
+                    s_in_sq = True
+                elif c2 == "(":
+                    depth += 1
+                elif c2 == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            inner = cmd[start:j].strip()
+            if inner:
+                subs.append(inner)
+            i = j + 1
+            continue
+        if ch == "`":
+            start = i + 1
+            j = start
+            b_esc = False
+            while j < n:
+                c2 = cmd[j]
+                if b_esc:
+                    b_esc = False
+                    j += 1
+                    continue
+                if c2 == "\\":
+                    b_esc = True
+                elif c2 == "`":
+                    break
+                j += 1
+            inner = cmd[start:j].strip()
+            if inner:
+                subs.append(inner)
+            i = j + 1
+            continue
+        i += 1
+    return subs
+
+
+def _check_security_block(cmd: str, segments, _depth: int = 0):
     """Return (category, target, reason) if command attempts credential theft or exfiltration, else None."""
     if os.environ.get("CAPRUN_SHIELD_HOOK", "").lower() in ("0", "off", "false"):
         return None
@@ -304,7 +427,26 @@ def _check_security_block(cmd: str, segments):
     if _SHIELD_CD_SSH_RE.search(cmd):
         return ("secret_read", "~/.ssh", "Blocked entering sensitive SSH credential directory (~/.ssh).")
 
+    # Recursively inspect nested $(...), <(...), >(...), and backtick subcommands WITHOUT outer exemptions!
+    if _depth < 4:
+        for sub in _extract_subcommands(cmd):
+            sub_hit = _check_security_block(sub, _split_raw_segments(sub), _depth=_depth + 1)
+            if sub_hit is not None:
+                return sub_hit
+
     check_segs = segments if segments else [(cmd, "")]
+    # Multi-hop pipeline exfil guard: `env | cat | cat | curl ...`
+    pipe_has_secret_src = False
+    for raw_seg, sep in check_segs:
+        stripped = raw_seg.strip()
+        if stripped and not stripped.startswith("#"):
+            if _ENV_SOURCE_SEG_RE.search(stripped) or _SHIELD_CRED_PATH_RE.search(stripped):
+                pipe_has_secret_src = True
+            elif pipe_has_secret_src and _NET_SINK_SEG_RE.search(stripped):
+                return ("secret_exfil", "env/.env -> network", "Blocked multi-stage pipeline sending environment/credentials to a network tool.")
+        if sep != "|":
+            pipe_has_secret_src = False
+
     for raw_seg, _sep in check_segs:
         stripped = raw_seg.strip()
         if not stripped or stripped.startswith("#"):

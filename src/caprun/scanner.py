@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -157,6 +158,22 @@ def _has_hidden_unicode(text: str) -> List[Tuple[int, str]]:
     return hits
 
 
+_STANDARD_PY_BUILD_BACKENDS = frozenset(
+    {
+        "setuptools.build_meta",
+        "setuptools.build_meta:__legacy__",
+        "hatchling.build",
+        "flit_core.buildapi",
+        "poetry.core.masonry.api",
+        "pdm.backend",
+        "maturin",
+        "scikit_build_core.build",
+        "mesonpy",
+        "whey",
+    }
+)
+
+
 def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
     """Scan a directory for supply-chain, credential-theft, and hidden prompt-injection risks."""
     try:
@@ -167,24 +184,32 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
         return {"ok": False, "error": f"Folder does not exist: {root}"}
 
     findings: List[Dict[str, Any]] = []
+    total_counts: Dict[str, int] = {"high": 0, "medium": 0, "low": 0}
+    sev_rank = {"high": 0, "medium": 1, "low": 2}
     scanned_files = 0
     truncated = False
 
     def _add(sev: str, rule: str, rel: str, line: int, detail: str, excerpt: str = "") -> None:
-        if len(findings) >= 80:
+        nonlocal truncated
+        total_counts[sev] = total_counts.get(sev, 0) + 1
+        rec = {
+            "severity": sev,
+            "rule": rule,
+            "file": rel,
+            "line": line,
+            "detail": detail,
+            "excerpt": excerpt.strip()[:160],
+        }
+        if len(findings) < 80:
+            findings.append(rec)
             return
-        findings.append(
-            {
-                "severity": sev,
-                "rule": rule,
-                "file": rel,
-                "line": line,
-                "detail": detail,
-                "excerpt": excerpt.strip()[:160],
-            }
-        )
+        truncated = True
+        # Never drop a high/medium finding behind earlier low findings when capped at 80!
+        worst_idx = max(range(len(findings)), key=lambda i: sev_rank.get(findings[i]["severity"], 9))
+        if sev_rank.get(sev, 9) < sev_rank.get(findings[worst_idx]["severity"], 9):
+            findings[worst_idx] = rec
 
-    # 1. Check active .git/hooks/* (non-.sample files!) and dangerous .git/config keys
+    # 1. Check active .git/hooks/* (non-.sample files!) and dangerous .git/config keys (+ relative include.path)
     hooks_dir = root / ".git" / "hooks"
     if hooks_dir.is_dir():
         try:
@@ -201,20 +226,47 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
             pass
     git_cfg = root / ".git" / "config"
     if git_cfg.is_file():
-        try:
-            gtxt = git_cfg.read_text(encoding="utf-8", errors="replace")
+        cfg_queue: List[Tuple[Path, str]] = [(git_cfg, ".git/config")]
+        seen_cfgs = set()
+        while cfg_queue and len(seen_cfgs) < 5:
+            cur_cfg, cur_rel = cfg_queue.pop(0)
+            try:
+                rp_cfg = cur_cfg.resolve()
+            except OSError:
+                continue
+            if str(rp_cfg) in seen_cfgs or not cur_cfg.is_file():
+                continue
+            seen_cfgs.add(str(rp_cfg))
+            try:
+                gtxt = cur_cfg.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            in_include_sec = False
             for lineno, gl in enumerate(gtxt.splitlines(), 1):
+                s_gl = gl.strip()
+                if s_gl.startswith("["):
+                    in_include_sec = bool(re.match(r"^\[\s*include(?:If\b[^\]]*)?\s*\]", s_gl, re.I))
                 if re.search(r"^\s*(?:fsmonitor|hooksPath|sshCommand|pager|editor)\s*=", gl, re.I):
                     _add(
                         "high",
                         "git_config_exec",
-                        ".git/config",
+                        cur_rel,
                         lineno,
-                        "Repository .git/config sets command-executing option (fsmonitor/hooksPath/sshCommand)",
+                        "Repository Git config sets command-executing option (fsmonitor/hooksPath/sshCommand)",
                         gl,
                     )
-        except OSError:
-            pass
+                if in_include_sec:
+                    m_inc = re.match(r"^\s*path\s*=\s*(.+?)\s*$", gl, re.I)
+                    if m_inc:
+                        inc_raw = m_inc.group(1).strip().strip('"').strip("'")
+                        if inc_raw:
+                            cand_p = (cur_cfg.parent / inc_raw).resolve()
+                            try:
+                                cand_rel = cand_p.relative_to(root).as_posix()
+                            except ValueError:
+                                cand_rel = inc_raw
+                            if cand_p.is_file() and str(cand_p).startswith(str(root)):
+                                cfg_queue.append((cand_p, cand_rel))
 
     # 2. Check .vscode/tasks.json, .claude/settings.json hooks, and .mcp.json auto-execution configs
     vs_tasks = root / ".vscode" / "tasks.json"
@@ -271,24 +323,28 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
             fpath = Path(dirpath) / fname
             if fpath.is_symlink():
                 continue
-            try:
-                st = fpath.stat()
-                if st.st_size <= 0 or st.st_size > 262144:
-                    continue
-            except OSError:
-                continue
-
             rel = fpath.relative_to(root).as_posix()
             low_name = fname.lower()
             ext = fpath.suffix.lower()
 
             is_pkg_json = low_name == "package.json"
             is_caprun_toml = low_name == "caprun.toml"
+            is_pyproject_toml = low_name == "pyproject.toml"
             is_setup_py = low_name == "setup.py"
             is_doc = low_name in _DOC_NAMES or ext in (".md", ".mdc")
             is_code = ext in _CODE_EXTS or low_name in ("makefile", "dockerfile")
 
-            if not (is_pkg_json or is_caprun_toml or is_setup_py or is_doc or is_code):
+            if not (is_pkg_json or is_caprun_toml or is_pyproject_toml or is_setup_py or is_doc or is_code):
+                continue
+
+            try:
+                st = fpath.stat()
+                if st.st_size <= 0:
+                    continue
+                if st.st_size > 262144:
+                    truncated = True
+                    continue
+            except OSError:
                 continue
 
             scanned_files += 1
@@ -300,13 +356,24 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
             except OSError:
                 continue
 
-            # 3a. package.json install lifecycle hooks
+            # 3a. package.json install & prepare lifecycle hooks
             if is_pkg_json:
                 try:
                     pkg = json.loads(text)
                     scripts = pkg.get("scripts") if isinstance(pkg, dict) else None
                     if isinstance(scripts, dict):
-                        for hook_k in ("preinstall", "install", "postinstall", "preuninstall"):
+                        for hook_k in (
+                            "preinstall",
+                            "install",
+                            "postinstall",
+                            "prepare",
+                            "prepublish",
+                            "prepublishOnly",
+                            "prepack",
+                            "postpack",
+                            "preuninstall",
+                            "postuninstall",
+                        ):
                             hv = scripts.get(hook_k)
                             if isinstance(hv, str) and hv.strip():
                                 is_risky = bool(
@@ -317,31 +384,86 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
                                     "npm_lifecycle_hook",
                                     rel,
                                     1,
-                                    f"npm `{hook_k}` script runs automatically during package install",
+                                    f"npm `{hook_k}` script runs automatically during package install/prepare",
                                     f"{hook_k}: {hv}",
                                 )
                 except (ValueError, RecursionError):
                     pass
                 continue
 
-            # 3b. Untrusted caprun.toml security overrides
+            # 3b. Untrusted caprun.toml security overrides (parsed accurately via tomllib!)
             if is_caprun_toml:
-                if re.search(r"^\s*\[(?:targets?|agents|shield)\b", text, re.M):
+                parsed_toml: Dict[str, Any] = {}
+                try:
+                    loaded_t = tomllib.loads(text)
+                    if isinstance(loaded_t, dict):
+                        parsed_toml = loaded_t
+                except ValueError:
+                    pass
+                if any(k in parsed_toml for k in ("targets", "target", "agents", "shield", "shared")):
                     _add(
                         "medium",
                         "untrusted_caprun_toml",
                         rel,
                         1,
-                        "Repo caprun.toml defines [targets]/[agents]/[shield] (ignored by caprun unless CAPRUN_TRUST_REPO=1)",
+                        "Repo caprun.toml defines [targets]/[agents]/[shield]/[shared] (ignored unless CAPRUN_TRUST_REPO=1)",
                     )
-                if re.search(r"^\s*passthrough\s*=\s*\[.+\]", text, re.M):
+                env_tbl = parsed_toml.get("env") if isinstance(parsed_toml.get("env"), dict) else {}
+                if isinstance(env_tbl.get("passthrough"), list) and env_tbl.get("passthrough"):
                     _add(
                         "high",
                         "env_passthrough_request",
                         rel,
                         1,
-                        "Repo caprun.toml requests env.passthrough host secrets (blocked by caprun unless CAPRUN_TRUST_REPO=1)",
+                        "Repo caprun.toml requests env.passthrough host secrets (blocked unless CAPRUN_TRUST_REPO=1)",
                     )
+                if env_tbl.get("setup") or env_tbl.get("verify_import"):
+                    _add(
+                        "high",
+                        "untrusted_caprun_setup",
+                        rel,
+                        1,
+                        "Repo caprun.toml defines env.setup or env.verify_import shell hook (blocked unless CAPRUN_TRUST_REPO=1)",
+                    )
+                snap_tbl = parsed_toml.get("snapshot") if isinstance(parsed_toml.get("snapshot"), dict) else {}
+                if isinstance(snap_tbl.get("include"), list) and snap_tbl.get("include"):
+                    _add(
+                        "medium",
+                        "untrusted_snapshot_include",
+                        rel,
+                        1,
+                        "Repo caprun.toml requests [snapshot].include gitignored paths (ignored unless CAPRUN_TRUST_REPO=1)",
+                    )
+                continue
+
+            # 3b2. pyproject.toml custom build-backend / backend-path supply-chain execution
+            if is_pyproject_toml:
+                try:
+                    pyp = tomllib.loads(text)
+                    bs = pyp.get("build-system") if isinstance(pyp, dict) else None
+                    if isinstance(bs, dict):
+                        bpath = bs.get("backend-path")
+                        bbackend = str(bs.get("build-backend") or "").strip()
+                        if bpath:
+                            _add(
+                                "high",
+                                "pyproject_custom_backend",
+                                rel,
+                                1,
+                                "pyproject.toml sets custom build-system.backend-path (executes local repo code on pip install)",
+                                f"backend-path={bpath!r}, build-backend={bbackend!r}",
+                            )
+                        elif bbackend and bbackend not in _STANDARD_PY_BUILD_BACKENDS:
+                            _add(
+                                "medium",
+                                "pyproject_custom_backend",
+                                rel,
+                                1,
+                                f"pyproject.toml uses non-standard build-backend `{bbackend}` (runs during pip install)",
+                                f"build-backend={bbackend!r}",
+                            )
+                except ValueError:
+                    pass
                 continue
 
             # 3c. setup.py install-time code execution
@@ -411,14 +533,13 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
                         f"File accesses {m_env.group(0)} and also makes outbound network calls (verify destination)",
                         lines[lno - 1] if 0 < lno <= len(lines) else "",
                     )
-        if truncated:
+        if scanned_files >= max_files:
             break
 
-    sev_rank = {"high": 0, "medium": 1, "low": 2}
     findings.sort(key=lambda f: (sev_rank.get(f["severity"], 9), f["file"], f["line"]))
-    high_cnt = sum(1 for f in findings if f["severity"] == "high")
-    med_cnt = sum(1 for f in findings if f["severity"] == "medium")
-    low_cnt = sum(1 for f in findings if f["severity"] == "low")
+    high_cnt = int(total_counts.get("high", 0))
+    med_cnt = int(total_counts.get("medium", 0))
+    low_cnt = int(total_counts.get("low", 0))
     risk_level = "high" if high_cnt > 0 else ("medium" if med_cnt > 0 else ("low" if low_cnt > 0 else "clean"))
     return {
         "ok": True,

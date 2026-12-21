@@ -796,7 +796,9 @@ class FlowManager:
     def inspect_active_llms(self, target_alias: str, protected_set: Set[str]) -> Dict[str, Any]:
         """Inspect live local LLMs (CPU + NVIDIA GPU util) & free VRAM on `target_alias`."""
         snap_all = self._get_snapshot() if self._get_snapshot else {}
-        t_snap = ((snap_all.get("targets") or {}).get(target_alias) or {}) if isinstance(snap_all, dict) else {}
+        targets_map = (snap_all.get("targets") or {}) if isinstance(snap_all, dict) else {}
+        target_known = (not targets_map) or (target_alias in targets_map)
+        t_snap = (targets_map.get(target_alias) or {}) if isinstance(targets_map, dict) else {}
         llms = list(t_snap.get("detected_llms") or [])
         gpus = list(((t_snap.get("host") or {}).get("gpus")) or [])
         gpu_util_by_idx: Dict[int, float] = {}
@@ -835,6 +837,7 @@ class FlowManager:
             if int(j.get("req_gpu_count") or 0) > 0 or int(j.get("req_gpu_mem_bytes") or 0) > 0
         ]
         return {
+            "target_known": target_known,
             "llms": llms,
             "busy_llms": busy_llms,
             "locked_llms": locked_llms,
@@ -1009,6 +1012,11 @@ class FlowManager:
                 cancel_ev.wait(1.0)
                 continue
             info = self.inspect_active_llms(target, prot_set)
+            if not info.get("target_known", True) and (respect_busy_llm or prot_set):
+                return (
+                    False,
+                    f"Unknown or disconnected target {target!r} — refusing to bypass Active LLM Guard.",
+                )
             # Always protect explicitly locked busy LLMs even if respect_busy_llm is OFF!
             busy_to_wait = info["busy_llms"] if respect_busy_llm else info["busy_locked_llms"]
             busy_gpu_jobs = info["busy_gpu_jobs"] if respect_busy_llm else []

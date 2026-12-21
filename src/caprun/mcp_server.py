@@ -276,11 +276,11 @@ def handle_tool_call(
     _, cfg = load_effective_config(cwd)
 
     target_arg = arguments.get("target")
+    user_tmap = _targets_map(cfg)
+    allowed_aliases = {"local", default_target_alias} | set(user_tmap.keys())
+    allowed_uris = {"local", default_target_uri} | set(user_tmap.values())
     if target_arg:
         raw_t = str(target_arg).strip()
-        user_tmap = _targets_map(cfg)
-        allowed_aliases = {"local", default_target_alias} | set(user_tmap.keys())
-        allowed_uris = {"local", default_target_uri} | set(user_tmap.values())
         # Never allow an untrusted/prompt-injected MCP agent to redirect SSH to arbitrary external hosts!
         if raw_t not in allowed_aliases and raw_t not in allowed_uris:
             return {
@@ -292,9 +292,21 @@ def handle_tool_call(
             }
         target_alias, target_uri = resolve_target(raw_t, cfg)
     elif name in ("wait_job", "get_logs", "cancel_job") and isinstance(arguments.get("job_id"), str):
-        # Auto-resolve target from local job index when omitted on follow-up calls!
+        # Auto-resolve target from local job index when omitted on follow-up calls — MUST pass same allowlist!
         hit = find_indexed_job_target(arguments["job_id"])
-        target_alias, target_uri = hit if hit is not None else (default_target_alias, default_target_uri)
+        if hit is not None:
+            idx_alias, idx_uri = hit
+            if idx_uri not in allowed_uris:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Indexed job target {idx_alias!r} ({idx_uri!r}) is not in configured MCP allowlist "
+                        f"({sorted(allowed_aliases)}); refusing automatic SSH connection."
+                    ),
+                }
+            target_alias, target_uri = (idx_alias, idx_uri)
+        else:
+            target_alias, target_uri = (default_target_alias, default_target_uri)
     else:
         target_alias, target_uri = (default_target_alias, default_target_uri)
 
