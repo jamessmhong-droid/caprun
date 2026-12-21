@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import http.client
+import http.server
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,8 +18,9 @@ import urllib.parse
 from pathlib import Path
 from unittest import mock
 
-from caprun import app_installer, cli, config, hooks, identity, native_jump, setup_cmd, snapshot, transport, worker
+from caprun import app_installer, cli, config, flow, hooks, identity, inventory, native_jump, setup_cmd, snapshot, transport, worker
 from caprun.mcp_server import TOOLS_SPEC, dispatch_jsonrpc
+from caprun.ui_assets import UI_HTML
 from caprun.ui_server import create_ui_server
 
 
@@ -1180,6 +1183,661 @@ class TestMCPAndUI(unittest.TestCase):
             self.assertIn("--no-snapshot -- cargo build --release", out_cb["hookSpecificOutput"]["permissionDecisionReason"])
             out_nb = json.loads(run_h("npm run build"))
             self.assertIn("--no-snapshot -- npm run build", out_nb["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_beginner_inventory_notes_cleanup_and_ui_csp(self) -> None:
+        # 1. Strict CSP check: zero inline style= attributes in UI_HTML markup
+        head_and_body = UI_HTML.split("<script", 1)[0]
+        self.assertEqual(re.findall(r"<[^>]+style\s*=", head_and_body, re.IGNORECASE), [])
+        self.assertIn("healthBanner", head_and_body)
+        self.assertIn("simpleSafetySection", head_and_body)
+        self.assertIn("inventorySection", head_and_body)
+
+        # 2. Isolated HOME inventory scan + workspace notes + allowlisted folder open
+        with tempfile.TemporaryDirectory(prefix="caprun-inv-", ignore_cleanup_errors=True) as tmp:
+            fake_home = Path(tmp) / "home"
+            state_dir = str(Path(tmp) / "state")
+            (fake_home / ".claude").mkdir(parents=True)
+            (fake_home / ".ollama" / "models").mkdir(parents=True)
+            (fake_home / ".ollama" / "models" / "weights.bin").write_bytes(b"x" * 4096)
+            (fake_home / ".cache" / "huggingface" / "hub").mkdir(parents=True)
+            (fake_home / ".cache" / "huggingface" / "hub" / "m.bin").write_bytes(b"y" * 2048)
+
+            env_patch = {
+                "XDG_CACHE_HOME": str(fake_home / ".cache"),
+                "HF_HOME": "",
+            }
+            with mock.patch.object(Path, "home", return_value=fake_home), mock.patch.dict(os.environ, env_patch):
+                inv = inventory.scan_ai_inventory(force=True)
+                self.assertTrue(inv["ok"])
+                tool_keys = {t["key"] for t in inv["tools"]}
+                self.assertIn("claude", tool_keys)
+                self.assertIn("ollama", tool_keys)
+                storage_map = {s["key"]: s for s in inv["storage"]}
+                self.assertIn("ollama_models", storage_map)
+                self.assertEqual(storage_map["ollama_models"]["bytes"], 4096)
+                self.assertTrue(storage_map["ollama_models"]["display_path"].startswith("~/"))
+                self.assertNotIn(str(fake_home), storage_map["ollama_models"]["display_path"])
+                self.assertGreaterEqual(inv["total_ai_bytes"], 6144)
+
+                # Reject arbitrary/unknown keys on open_inventory_folder
+                self.assertFalse(inventory.open_inventory_folder("../etc")["ok"])
+                self.assertFalse(inventory.open_inventory_folder("/tmp")["ok"])
+
+                # Notes persistence & sanitization
+                r_sv = inventory.save_workspace_note("proj-a", "  Blog\n  redesign  ", state_dir=state_dir)
+                self.assertTrue(r_sv["ok"])
+                self.assertEqual(r_sv["note"], "Blog redesign")
+                self.assertEqual(inventory.load_workspace_notes(state_dir=state_dir), {"proj-a": "Blog redesign"})
+                r_clr = inventory.save_workspace_note("proj-a", "   ", state_dir=state_dir)
+                self.assertTrue(r_clr["ok"])
+                self.assertEqual(inventory.load_workspace_notes(state_dir=state_dir), {})
+
+                # 3. HTTP UI endpoints: auth, CSRF, read-only 405, roundtrip
+                srv, hub, port = create_ui_server(targets=[("local", "local")], port=0, state_dir=state_dir)
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    host_hdr = f"127.0.0.1:{port}"
+                    for ep in ("/api/inventory", "/api/notes"):
+                        conn.request("GET", ep, headers={"Host": host_hdr})
+                        ru = conn.getresponse()
+                        ru.read()
+                        self.assertEqual(ru.status, 401, ep)
+
+                    cookie_hdr = _ui_auth_cookie(conn, host_hdr, srv.caprun_auth_token)
+                    conn.request("GET", "/", headers={"Host": host_hdr, "Cookie": cookie_hdr})
+                    html = conn.getresponse().read().decode("utf-8")
+                    token = re.search(r'SESSION_TOKEN = "([^"]+)"', html).group(1)
+                    auth_hdrs = {
+                        "Host": host_hdr,
+                        "Origin": f"http://{host_hdr}",
+                        "Sec-Fetch-Site": "same-origin",
+                        "X-Caprun-Token": token,
+                        "Cookie": cookie_hdr,
+                        "Content-Type": "application/json",
+                    }
+
+                    conn.request("GET", "/api/inventory?refresh=1", headers={"Host": host_hdr, "Cookie": cookie_hdr})
+                    r_inv = conn.getresponse()
+                    d_inv = json.loads(r_inv.read().decode("utf-8"))
+                    self.assertEqual(r_inv.status, 200, d_inv)
+                    self.assertTrue(d_inv["ok"])
+
+                    # CSRF required on all new POST actions
+                    for ep in ("/api/action/save_note", "/api/action/open_inventory_folder", "/api/action/cleanup_idle"):
+                        conn.request("POST", ep, body="{}", headers={"Host": host_hdr})
+                        r_no = conn.getresponse()
+                        r_no.read()
+                        self.assertEqual(r_no.status, 403, ep)
+
+                    # Save & read back project note
+                    conn.request(
+                        "POST",
+                        "/api/action/save_note",
+                        body=json.dumps({"key": "/work/shop", "note": "Landing page"}),
+                        headers=auth_hdrs,
+                    )
+                    r_n1 = conn.getresponse()
+                    d_n1 = json.loads(r_n1.read().decode("utf-8"))
+                    self.assertEqual(r_n1.status, 200, d_n1)
+                    self.assertEqual(d_n1["notes"].get("/work/shop"), "Landing page")
+
+                    conn.request("GET", "/api/notes", headers={"Host": host_hdr, "Cookie": cookie_hdr})
+                    r_n2 = conn.getresponse()
+                    d_n2 = json.loads(r_n2.read().decode("utf-8"))
+                    self.assertEqual(r_n2.status, 200)
+                    self.assertEqual(d_n2["notes"].get("/work/shop"), "Landing page")
+
+                    # open_inventory_folder rejects bad key
+                    conn.request(
+                        "POST",
+                        "/api/action/open_inventory_folder",
+                        body='{"key":"../../etc"}',
+                        headers=auth_hdrs,
+                    )
+                    r_badk = conn.getresponse()
+                    r_badk.read()
+                    self.assertEqual(r_badk.status, 400)
+
+                    # cleanup_idle rejects invalid op and non-agent self PID
+                    conn.request(
+                        "POST",
+                        "/api/action/cleanup_idle",
+                        body='{"op":"kill9","items":[{"target":"local","pid":123}]}',
+                        headers=auth_hdrs,
+                    )
+                    r_bop = conn.getresponse()
+                    r_bop.read()
+                    self.assertEqual(r_bop.status, 400)
+
+                    conn.request(
+                        "POST",
+                        "/api/action/cleanup_idle",
+                        body=json.dumps({"op": "pause", "items": [{"target": "local", "pid": os.getpid()}]}),
+                        headers=auth_hdrs,
+                    )
+                    r_self = conn.getresponse()
+                    r_self.read()
+                    self.assertEqual(r_self.status, 400)
+                    conn.close()
+                finally:
+                    hub.stop()
+                    srv.shutdown()
+                    srv.server_close()
+
+                # Read-only mode sets can_open=False and returns 405 on new POSTs
+                srv_ro, hub_ro, port_ro = create_ui_server(
+                    targets=[("local", "local")], port=0, state_dir=state_dir, read_only=True
+                )
+                t_ro = threading.Thread(target=srv_ro.serve_forever, daemon=True)
+                t_ro.start()
+                try:
+                    conn_ro = http.client.HTTPConnection("127.0.0.1", port_ro, timeout=5)
+                    ro_host = f"127.0.0.1:{port_ro}"
+                    ro_cookie = _ui_auth_cookie(conn_ro, ro_host, srv_ro.caprun_auth_token)
+                    conn_ro.request("GET", "/api/inventory", headers={"Host": ro_host, "Cookie": ro_cookie})
+                    r_ri = conn_ro.getresponse()
+                    d_ri = json.loads(r_ri.read().decode("utf-8"))
+                    self.assertEqual(r_ri.status, 200)
+                    for item in d_ri.get("storage") or []:
+                        self.assertFalse(item.get("can_open"))
+                    for ep in ("/api/action/save_note", "/api/action/open_inventory_folder", "/api/action/cleanup_idle"):
+                        conn_ro.request("POST", ep, body="{}", headers={"Host": ro_host})
+                        r_405 = conn_ro.getresponse()
+                        r_405.read()
+                        self.assertEqual(r_405.status, 405, ep)
+                    conn_ro.close()
+                finally:
+                    hub_ro.stop()
+                    srv_ro.shutdown()
+                    srv_ro.server_close()
+
+    def test_flow_engine_llm_protection_and_http_api(self) -> None:
+        # 1. Endpoint SSRF validation & DAG cycle rejection
+        self.assertFalse(flow.validate_flow_endpoint("http://169.254.169.254/latest/meta-data")[0])
+        self.assertFalse(flow.validate_flow_endpoint("file:///etc/passwd")[0])
+        self.assertTrue(flow.validate_flow_endpoint("http://127.0.0.1:11434")[0])
+
+        cyclic = {
+            "id": "bad-cycle",
+            "name": "Cyclic",
+            "nodes": [
+                {"id": "a", "title": "A", "engine": "mock_demo"},
+                {"id": "b", "title": "B", "engine": "mock_demo"},
+            ],
+            "edges": [{"from": "a", "to": "b"}, {"from": "b", "to": "a"}],
+        }
+        norm_c, err_c = flow.validate_and_normalize_flow(cyclic)
+        self.assertIsNone(norm_c)
+        self.assertIn("cycle", err_c.lower())
+
+        # 2. Active LLM protection: busy LLM waits cleanly, locked LLM skips unload
+        with tempfile.TemporaryDirectory(prefix="caprun-flow-", ignore_cleanup_errors=True) as tmp:
+            state_dir = str(Path(tmp) / "state")
+            snap_state = {
+                "targets": {
+                    "local": {
+                        "detected_llms": [{"engine": "basalt", "display_name": "Basalt", "cpu_pct": 65.0}],
+                        "running": [],
+                        "host": {"gpus": []},
+                    }
+                }
+            }
+            fm = flow.FlowManager(state_dir=state_dir, get_snapshot=lambda: snap_state)
+            # Lock ollama & verify unload skips HTTP call
+            r_lk = fm.set_llm_protected("ollama", True)
+            self.assertTrue(r_lk["ok"])
+            self.assertIn("ollama", r_lk["protected_llms"])
+            with mock.patch.object(flow, "_http_json") as m_http:
+                fm._unload_model_safely(
+                    "run-test",
+                    {"title": "Step 1", "engine": "ollama", "endpoint": "http://127.0.0.1:11434", "model_name": "qwen"},
+                )
+                m_http.assert_not_called()
+
+            # Busy LLM causes wait until it becomes idle
+            ev = threading.Event()
+            ok_busy, err_busy = fm._wait_for_busy_llms_and_vram(
+                "run-none",
+                {"id": "n1", "target": "local", "engine": "mock_demo", "min_vram_gb": 0},
+                respect_busy_llm=True,
+                cancel_ev=ev,
+                max_wait_s=0.1,
+            )
+            self.assertFalse(ok_busy)
+            self.assertIn("Basalt", err_busy)
+
+            snap_state["targets"]["local"]["detected_llms"][0]["cpu_pct"] = 1.0
+            ok_idle, err_idle = fm._wait_for_busy_llms_and_vram(
+                "run-none",
+                {"id": "n1", "target": "local", "engine": "mock_demo", "min_vram_gb": 0},
+                respect_busy_llm=True,
+                cancel_ev=ev,
+                max_wait_s=1.0,
+            )
+            self.assertTrue(ok_idle, err_idle)
+
+            # 3. HTTP UI endpoints: auth, CSRF, read-only 405, save/protect/run demo flow
+            srv, hub, port = create_ui_server(targets=[("local", "local")], port=0, state_dir=state_dir)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                host_hdr = f"127.0.0.1:{port}"
+                conn.request("GET", "/api/flows", headers={"Host": host_hdr})
+                ru = conn.getresponse()
+                ru.read()
+                self.assertEqual(ru.status, 401)
+
+                cookie_hdr = _ui_auth_cookie(conn, host_hdr, srv.caprun_auth_token)
+                conn.request("GET", "/", headers={"Host": host_hdr, "Cookie": cookie_hdr})
+                html = conn.getresponse().read().decode("utf-8")
+                self.assertIn("flowSection", html)
+                token = re.search(r'SESSION_TOKEN = "([^"]+)"', html).group(1)
+                auth_hdrs = {
+                    "Host": host_hdr,
+                    "Origin": f"http://{host_hdr}",
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-Caprun-Token": token,
+                    "Cookie": cookie_hdr,
+                    "Content-Type": "application/json",
+                }
+
+                for ep in (
+                    "/api/action/flow_save",
+                    "/api/action/flow_delete",
+                    "/api/action/flow_run",
+                    "/api/action/flow_cancel",
+                    "/api/action/llm_protect",
+                ):
+                    conn.request("POST", ep, body="{}", headers={"Host": host_hdr})
+                    r_no = conn.getresponse()
+                    r_no.read()
+                    self.assertEqual(r_no.status, 403, ep)
+
+                # Protect LLM via HTTP
+                conn.request("POST", "/api/action/llm_protect", body='{"key":"basalt","protected":true}', headers=auth_hdrs)
+                r_lp = conn.getresponse()
+                d_lp = json.loads(r_lp.read().decode("utf-8"))
+                self.assertEqual(r_lp.status, 200, d_lp)
+                self.assertIn("basalt", d_lp["protected_llms"])
+
+                # Save a fast custom 2-node mock flow (respect_busy_llm=False so local host CPU won't delay CI)
+                custom_flow = {
+                    "id": "fast-test-flow",
+                    "name": "Fast Test Flow",
+                    "respect_busy_llm": False,
+                    "nodes": [
+                        {"id": "s1", "title": "Step 1", "kind": "llm", "engine": "mock_demo", "model_profile": "p1"},
+                        {"id": "s2", "title": "Step 2", "kind": "agent", "engine": "mock_demo", "model_profile": "p2", "prompt": "Got: {{prev_output}}"},
+                    ],
+                    "edges": [{"id": "e1", "from": "s1", "to": "s2"}],
+                }
+                conn.request("POST", "/api/action/flow_save", body=json.dumps({"flow": custom_flow}), headers=auth_hdrs)
+                r_sv = conn.getresponse()
+                d_sv = json.loads(r_sv.read().decode("utf-8"))
+                self.assertEqual(r_sv.status, 200, d_sv)
+
+                # Run flow & poll until completed
+                conn.request("POST", "/api/action/flow_run", body='{"flow_id":"fast-test-flow"}', headers=auth_hdrs)
+                r_rn = conn.getresponse()
+                d_rn = json.loads(r_rn.read().decode("utf-8"))
+                self.assertEqual(r_rn.status, 200, d_rn)
+                rid = d_rn["run_id"]
+
+                deadline = time.monotonic() + 8.0
+                final_run = None
+                while time.monotonic() < deadline:
+                    conn.request("GET", "/api/flows", headers={"Host": host_hdr, "Cookie": cookie_hdr})
+                    rf = conn.getresponse()
+                    df = json.loads(rf.read().decode("utf-8"))
+                    hit = next((x for x in df.get("runs") or [] if x["run_id"] == rid), None)
+                    if hit and hit["state"] != "running":
+                        final_run = hit
+                        break
+                    time.sleep(0.2)
+                self.assertIsNotNone(final_run)
+                assert final_run is not None
+                self.assertEqual(final_run["state"], "succeeded", final_run)
+                self.assertIn("Photorealistic", final_run["nodes"]["s2"]["output"])
+
+                # Delete custom flow cleanly
+                conn.request("POST", "/api/action/flow_delete", body='{"flow_id":"fast-test-flow"}', headers=auth_hdrs)
+                r_dl = conn.getresponse()
+                r_dl.read()
+                self.assertEqual(r_dl.status, 200)
+                conn.close()
+            finally:
+                hub.stop()
+                srv.shutdown()
+                srv.server_close()
+
+            # Read-only mode blocks all Flow POSTs with 405
+            srv_ro, hub_ro, port_ro = create_ui_server(
+                targets=[("local", "local")], port=0, state_dir=state_dir, read_only=True
+            )
+            t_ro = threading.Thread(target=srv_ro.serve_forever, daemon=True)
+            t_ro.start()
+            try:
+                conn_ro = http.client.HTTPConnection("127.0.0.1", port_ro, timeout=5)
+                ro_host = f"127.0.0.1:{port_ro}"
+                for ep in ("/api/action/flow_save", "/api/action/flow_run", "/api/action/llm_protect"):
+                    conn_ro.request("POST", ep, body="{}", headers={"Host": ro_host})
+                    r_405 = conn_ro.getresponse()
+                    r_405.read()
+                    self.assertEqual(r_405.status, 405, ep)
+                conn_ro.close()
+            finally:
+                hub_ro.stop()
+                srv_ro.shutdown()
+                srv_ro.server_close()
+
+    def test_carbon_audit_flow_and_beginner_hardening(self) -> None:
+        # 1. P0-1 SSRF: IPv6-mapped IPv4, IMDS IPv6, link-local, numeric IPv4, userinfo, query/frag, redirects, DNS pin
+        bad_endpoints = (
+            "http://[::ffff:169.254.169.254]/latest",
+            "http://[fd00:ec2::254]/latest",
+            "http://[fe80::1]/",
+            "http://2852039166/",
+            "http://0xa9fea9fe/",
+            "http://0251.0376.0251.0376/",
+            "http://100.100.100.200/latest",
+            "http://metadata.google.internal./",
+            "http://127.0.0.1:8080/a?x=1",
+            "http://127.0.0.1:8080/a#frag",
+            "http://user:pass@127.0.0.1:8080",
+            "http://0.0.0.0:11434",
+        )
+        for bad_ep in bad_endpoints:
+            ok_ep, _ = flow.validate_flow_endpoint(bad_ep)
+            self.assertFalse(ok_ep, f"Expected SSRF rejection for {bad_ep}")
+
+        class _TestHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                    self.end_headers()
+                    return
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        tsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TestHandler)
+        tport = tsrv.server_address[1]
+        tthr = threading.Thread(target=tsrv.serve_forever, daemon=True)
+        tthr.start()
+        try:
+            st_r, body_r = flow._http_json(f"http://127.0.0.1:{tport}/redir", method="GET", timeout=5.0)
+            self.assertEqual(st_r, 302)
+            self.assertIn("redirect", str(body_r).lower())
+
+            st_ok, body_ok = flow._http_json(f"http://127.0.0.1:{tport}/ok", method="GET", timeout=5.0)
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(body_ok, {"ok": True})
+
+            # DNS rebinding guard: mocked DNS resolving hostname to metadata IP MUST be blocked
+            fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))]
+            with mock.patch.object(flow.socket, "getaddrinfo", return_value=fake_infos):
+                st_dns, body_dns = flow._http_json("http://rebind.example:80/api", method="GET", timeout=5.0)
+                self.assertEqual(st_dns, 0)
+                self.assertIn("blocked", str(body_dns).lower())
+        finally:
+            tsrv.shutdown()
+            tsrv.server_close()
+
+        # 2. P0-2 shell_caprun: disabled by default, opt-in via CAPRUN_ALLOW_FLOW_SHELL=1, no {{prev_output}} injection
+        with tempfile.TemporaryDirectory(prefix="caprun-carbon-flow-", ignore_cleanup_errors=True) as tmp:
+            state_dir = str(Path(tmp) / "state")
+            captured: dict[str, object] = {}
+
+            def _fake_submit(target: str, cmd: str, env_d: dict[str, str]) -> dict[str, object]:
+                captured["target"] = target
+                captured["cmd"] = cmd
+                captured["env"] = dict(env_d)
+                return {"ok": True, "job_id": "j1", "state": "succeeded", "tail": ["safe"]}
+
+            fm = flow.FlowManager(state_dir=state_dir, submit_caprun_job=_fake_submit)
+            sh_node = {
+                "id": "sh1",
+                "title": "Shell",
+                "engine": "shell_caprun",
+                "prompt": "echo {{prev_output}} $CAPRUN_PREV_OUTPUT",
+                "target": "local",
+            }
+            ev = threading.Event()
+            with mock.patch.dict(os.environ, {"CAPRUN_ALLOW_FLOW_SHELL": ""}):
+                ok0, _, err0 = fm._run_single_node("r1", sh_node, "ok; echo PWNED", ev)
+                self.assertFalse(ok0)
+                self.assertIn("CAPRUN_ALLOW_FLOW_SHELL=1", err0)
+                self.assertEqual(captured, {})
+
+            with mock.patch.dict(os.environ, {"CAPRUN_ALLOW_FLOW_SHELL": "1"}):
+                ok1, out1, err1 = fm._run_single_node("r1", sh_node, "ok; echo PWNED", ev)
+                self.assertTrue(ok1, err1)
+                self.assertEqual(out1, "safe")
+                # Raw prompt MUST NOT have prev_output interpolated into the shell command!
+                self.assertEqual(captured["cmd"], "echo {{prev_output}} $CAPRUN_PREV_OUTPUT")
+                self.assertEqual(captured["env"]["CAPRUN_PREV_OUTPUT"], "ok; echo PWNED")
+
+            # End-to-end ui_server run_flow_shell_job + wait_flow_shell_job delivers CAPRUN_PREV_OUTPUT via env_secrets
+            srv_sh, hub_sh, _ = create_ui_server(targets=[("local", "local")], port=0, state_dir=state_dir)
+            try:
+                with mock.patch.dict(os.environ, {"CAPRUN_ALLOW_FLOW_SHELL": "1"}):
+                    sub_res = hub_sh.run_flow_shell_job(
+                        "local",
+                        f'"{sys.executable}" -c "import os; print(\'GOT:\' + os.environ.get(\'CAPRUN_PREV_OUTPUT\', \'\'))"',
+                        {"CAPRUN_PREV_OUTPUT": "hello-env-secret"},
+                    )
+                    self.assertTrue(sub_res.get("ok"), sub_res)
+                    jid = str(sub_res["job_id"])
+                    deadline = time.monotonic() + 10.0
+                    final_w = sub_res
+                    while time.monotonic() < deadline and final_w.get("state") in ("queued", "launching", "running"):
+                        final_w = hub_sh.wait_flow_shell_job("local", jid, 1.0)
+                    self.assertEqual(final_w.get("state"), "succeeded", final_w)
+                    self.assertIn("GOT:hello-env-secret", "\n".join(final_w.get("tail") or []))
+            finally:
+                hub_sh.stop()
+                srv_sh.server_close()
+
+            # 3. P0-3 inventory.py: reject symlinks, .app bundles, and UNC paths
+            fake_home = Path(tmp) / "fake_home"
+            evil_app = Path(tmp) / "Evil.app"
+            evil_app.mkdir(parents=True)
+            (fake_home / ".ollama").mkdir(parents=True)
+            sym_models = fake_home / ".ollama" / "models"
+            try:
+                os.symlink(str(evil_app), str(sym_models))
+                symlink_ok = True
+            except OSError:
+                symlink_ok = False
+            self.assertFalse(inventory._is_safe_local_dir(evil_app))
+            if symlink_ok:
+                self.assertFalse(inventory._is_safe_local_dir(sym_models))
+                with mock.patch.object(Path, "home", return_value=fake_home):
+                    res_open = inventory.open_inventory_folder("ollama_models")
+                    self.assertFalse(res_open["ok"])
+            with mock.patch.object(Path, "resolve", return_value=Path(r"\\evil-server\share")):
+                self.assertFalse(inventory._is_safe_local_dir(fake_home))
+
+            # 4. P1-3 ComfyUI: parse JSON before substituting quotes/newlines + detect error status
+            comfy_node = {
+                "id": "c1",
+                "title": "Comfy",
+                "engine": "comfyui",
+                "endpoint": "http://127.0.0.1:8188",
+                "prompt": json.dumps({"6": {"inputs": {"text": "{{prev_output}}"}}}),
+            }
+            sent_payloads: list[object] = []
+
+            def _mock_comfy_http(url: str, *, method: str = "GET", payload=None, timeout: float = 30.0):
+                if url.endswith("/prompt"):
+                    sent_payloads.append(payload)
+                    return (200, {"prompt_id": "p-err"})
+                if "/history/p-err" in url:
+                    return (200, {"p-err": {"status": {"status_str": "error", "completed": False, "messages": ["OOM"]}, "outputs": {}}})
+                return (200, {})
+
+            with mock.patch.object(flow, "_http_json", side_effect=_mock_comfy_http):
+                ok_c, _, err_c = fm._run_single_node("r-comfy", comfy_node, 'He said "hi"\nline 2', ev)
+                self.assertFalse(ok_c)
+                self.assertIn("failed", err_c.lower())
+                self.assertEqual(len(sent_payloads), 1)
+                self.assertEqual(sent_payloads[0]["prompt"]["6"]["inputs"]["text"], 'He said "hi"\nline 2')
+
+            # 5. P1-4 Cancel marks remaining nodes canceled, skips unload, blocks overlapping runs
+            slow_flow = {
+                "id": "slow-cancel-flow",
+                "name": "Slow Cancel",
+                "respect_busy_llm": False,
+                "nodes": [
+                    {"id": "a1", "title": "A1", "kind": "llm", "engine": "mock_demo", "unload_after": True},
+                    {"id": "a2", "title": "A2", "kind": "comfyui", "engine": "mock_demo", "unload_after": True},
+                ],
+                "edges": [{"id": "e1", "from": "a1", "to": "a2"}],
+            }
+            self.assertTrue(fm.save_flow(slow_flow)["ok"])
+            with mock.patch.object(fm, "_unload_model_safely") as m_unload:
+                r_start = fm.start_run("slow-cancel-flow")
+                self.assertTrue(r_start["ok"], r_start)
+                # Overlapping second run MUST be blocked
+                r_overlap = fm.start_run("slow-cancel-flow")
+                self.assertFalse(r_overlap["ok"])
+                self.assertIn("already active", r_overlap["error"].lower())
+                # Cancel first run cleanly
+                rid_c = r_start["run_id"]
+                self.assertTrue(fm.cancel_run(rid_c)["ok"])
+                dl = time.monotonic() + 5.0
+                rec_c = None
+                while time.monotonic() < dl:
+                    runs = fm.get_state_payload()["runs"]
+                    hit = next((x for x in runs if x["run_id"] == rid_c), None)
+                    if hit and hit["state"] != "running":
+                        rec_c = hit
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(rec_c)
+                assert rec_c is not None
+                self.assertEqual(rec_c["state"], "canceled")
+                self.assertEqual(rec_c["nodes"]["a2"]["state"], "canceled")
+                m_unload.assert_not_called()
+
+            # 6. P1-5 Corrupt flows.json refused on write (never wiped with defaults)
+            corrupt_dir = str(Path(tmp) / "corrupt_state")
+            cf = flow.flows_file(corrupt_dir)
+            cf.parent.mkdir(parents=True, exist_ok=True)
+            cf.write_text("{broken json!!!", encoding="utf-8")
+            fm_corrupt = flow.FlowManager(state_dir=corrupt_dir)
+            res_corrupt = fm_corrupt.save_flow(slow_flow)
+            self.assertFalse(res_corrupt["ok"])
+            self.assertEqual(cf.read_text(encoding="utf-8"), "{broken json!!!")
+
+            # 7. P1-6 LLM protection: spaces preserved, GPU util_pct >= 20 busy, locked LLM blocks even with respect_busy_llm=False, per-port unload lock
+            gpu_snap = {
+                "targets": {
+                    "local": {
+                        "detected_llms": [
+                            {
+                                "engine": "omlx",
+                                "display_name": "oMLX Server",
+                                "port": 8000,
+                                "cpu_pct": 0.5,
+                                "gpus": [{"index": 0}],
+                            }
+                        ],
+                        "running": [],
+                        "host": {"gpus": [{"index": 0, "util_pct": 55.0, "free_bytes": 8 * 1024**3}]},
+                    }
+                }
+            }
+            fm_gpu = flow.FlowManager(state_dir=str(Path(tmp) / "gpu_state"), get_snapshot=lambda: gpu_snap)
+            lk_res = fm_gpu.set_llm_protected("oMLX Server", True)
+            self.assertTrue(lk_res["ok"])
+            self.assertIn("omlx server", lk_res["protected_llms"])
+            info_g = fm_gpu.inspect_active_llms("local", set(lk_res["protected_llms"]))
+            self.assertEqual(len(info_g["busy_llms"]), 1)
+            self.assertEqual(len(info_g["busy_locked_llms"]), 1)
+            # Even with respect_busy_llm=False, explicitly locked busy LLM MUST still wait!
+            ok_g, err_g = fm_gpu._wait_for_busy_llms_and_vram(
+                "r-gpu",
+                {"id": "n1", "target": "local", "engine": "mock_demo", "min_vram_gb": 0},
+                respect_busy_llm=False,
+                cancel_ev=threading.Event(),
+                max_wait_s=0.1,
+            )
+            self.assertFalse(ok_g)
+            self.assertIn("oMLX Server", err_g)
+
+            # Per-port unload lock: locking ollama:11434 skips 11434 but allows 11435
+            fm_gpu.set_llm_protected("ollama:11434", True)
+            with mock.patch.object(flow, "_http_json") as m_port_http:
+                fm_gpu._unload_model_safely(
+                    "r-port",
+                    {"title": "N1", "engine": "ollama", "endpoint": "http://127.0.0.1:11434", "model_name": "qwen"},
+                )
+                m_port_http.assert_not_called()
+                fm_gpu._unload_model_safely(
+                    "r-port",
+                    {"title": "N2", "engine": "ollama", "endpoint": "http://127.0.0.1:11435", "model_name": "qwen"},
+                )
+                m_port_http.assert_called_once()
+
+            # 8. P1-7 Non-finite inf/nan coordinates & min_vram_gb, edge raw_id remapping, server-derived builtin & delete block
+            norm_inf, err_inf = flow.validate_and_normalize_flow(
+                {
+                    "id": "inf-test",
+                    "name": "Inf Test",
+                    "builtin": True,
+                    "nodes": [
+                        {"id": "step 1!", "title": "S1", "engine": "mock_demo", "x": "inf", "y": "nan", "min_vram_gb": "nan"},
+                        {"id": "step 2!", "title": "S2", "engine": "mock_demo", "x": "-inf", "y": 100, "min_vram_gb": "inf"},
+                    ],
+                    "edges": [{"from": "step 1!", "to": "step 2!"}],
+                }
+            )
+            self.assertIsNotNone(norm_inf, err_inf)
+            assert norm_inf is not None
+            self.assertFalse(norm_inf["builtin"])
+            self.assertEqual(norm_inf["nodes"][0]["min_vram_gb"], 0.0)
+            self.assertEqual(norm_inf["nodes"][1]["min_vram_gb"], 0.0)
+            self.assertEqual(len(norm_inf["edges"]), 1)
+            self.assertEqual(norm_inf["edges"][0]["from"], norm_inf["nodes"][0]["id"])
+            self.assertEqual(norm_inf["edges"][0]["to"], norm_inf["nodes"][1]["id"])
+            self.assertFalse(fm_gpu.delete_flow("demo-swap-pipeline")["ok"])
+
+            # 9. P1-1 worker.action_control_agent with only_if_idle refuses active & POSIX TTY interactive idle agents
+            fake_procs = {
+                99000: {"pid": 99000, "ppid": 1, "comm": "zsh", "args": "-zsh"},
+                99001: {"pid": 99001, "ppid": 99000, "comm": "claude", "args": "claude"},
+                99002: {"pid": 99002, "ppid": 99001, "comm": "node", "args": "mcp-server"},
+            }
+            fake_children = {1: [99000], 99000: [99001], 99001: [99002]}
+            active_agent = [{"pid": 99001, "agent_name": "claude", "display_name": "Claude Code", "activity": "active", "tty": "ttys001"}]
+            idle_tty_agent = [{"pid": 99001, "agent_name": "claude", "display_name": "Claude Code", "activity": "idle", "tty": "ttys001"}]
+            wroot = Path(tmp) / "wstate"
+            with (
+                mock.patch.object(worker, "_snapshot_host_processes", return_value=(fake_procs, fake_children)),
+                mock.patch.object(worker, "_self_ancestor_pids", return_value=set()),
+                mock.patch.object(worker, "_pid_owned_by_current_user", return_value=True),
+                mock.patch.object(worker, "read_proc_start_time", return_value="T0"),
+            ):
+                with mock.patch.object(worker, "detect_live_agents", return_value=active_agent):
+                    r_act = worker.action_control_agent(wroot, {"op": "pause", "pid": 99001, "only_if_idle": True})
+                    self.assertFalse(r_act["ok"])
+                    self.assertIn("active", r_act["error"].lower())
+                if not worker.IS_WINDOWS:
+                    with mock.patch.object(worker, "detect_live_agents", return_value=idle_tty_agent):
+                        r_tty = worker.action_control_agent(wroot, {"op": "pause", "pid": 99001, "only_if_idle": True})
+                        self.assertFalse(r_tty["ok"])
+                        self.assertIn("tty", r_tty["error"].lower())
 
 
 if __name__ == "__main__":

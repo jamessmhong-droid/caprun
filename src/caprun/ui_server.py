@@ -38,6 +38,13 @@ from .app_installer import (
     unregister_live_ui,
 )
 from .config import ConfigError, normalize_target_uri
+from .flow import FlowManager
+from .inventory import (
+    load_workspace_notes,
+    open_inventory_folder,
+    save_workspace_note,
+    scan_ai_inventory,
+)
 from .native_jump import (
     focus_agent_window,
     launch_new_agent,
@@ -158,6 +165,68 @@ class TargetHub:
         self._target_stops: Dict[str, threading.Event] = {}
         self._started = False
         self._threads: List[threading.Thread] = []
+        self.flow_manager = FlowManager(
+            state_dir=state_dir,
+            get_snapshot=self.snapshot_payload,
+            submit_caprun_job=self.run_flow_shell_job,
+            wait_caprun_job=self.wait_flow_shell_job,
+            cancel_caprun_job=self.cancel_job,
+        )
+
+    def run_flow_shell_job(
+        self,
+        target_alias: str,
+        cmd_text: str,
+        extra_env: Dict[str, str],
+    ) -> Dict[str, Any]:
+        """Run a Flow script node inside caprun's managed OOM + Security Shield seatbelt (opt-in only)."""
+        tr = self._get_transport(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        with self._lock:
+            t_os = str(((self._latest.get(target_alias) or {}).get("host") or {}).get("os") or sys.platform)
+        is_win = t_os.startswith("win")
+        argv = ["cmd", "/c", cmd_text] if is_win else ["/bin/sh", "-c", cmd_text]
+        try:
+            if tr.is_remote:
+                tr._ensure_remote_worker()
+            return tr.call(
+                "submit",
+                {
+                    "job_id": uuid.uuid4().hex[:12],
+                    "command": argv,
+                    "cwd": "",
+                    "project_name": "caprun-flow",
+                    "use_slot": False,
+                    "cpu": 2,
+                    "clamp_cpu": True,
+                    "mem": "2G",
+                    "clamp_mem": True,
+                    "timeout": "10m",
+                    "preset": "flow",
+                    "shield_enabled": True,
+                    "net_policy": "",
+                    "enforce_policy_floor": True,
+                    "is_local": (not tr.is_remote),
+                    "wait_s": 0.0,
+                    "agent_name": "caprun-flow",
+                    "agent_id": "caprun-flow",
+                    "owner_key": "ui:flow",
+                    "env_secrets": dict(extra_env or {}),
+                },
+                timeout=20.0,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def wait_flow_shell_job(self, target_alias: str, job_id: str, timeout_s: float = 1.0) -> Dict[str, Any]:
+        tr = self._get_transport(target_alias)
+        if not tr:
+            return {"ok": False, "error": f"Unknown target: {target_alias}"}
+        try:
+            return tr.call("wait", {"job_id": job_id, "timeout_s": max(0.2, float(timeout_s))}, timeout=max(5.0, float(timeout_s) + 5.0))
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     def _spawn_target_poller(self, alias: str, uri: str, tr: TargetTransport, stop_ev: threading.Event) -> None:
         t = threading.Thread(
@@ -552,6 +621,7 @@ class TargetHub:
         pid: int,
         proc_start_time: str = "",
         child_pid: int = 0,
+        only_if_idle: bool = False,
     ) -> Dict[str, Any]:
         tr = self._get_transport(target_alias)
         if not tr:
@@ -562,6 +632,8 @@ class TargetHub:
             "proc_start_time": str(proc_start_time or ""),
             "child_pid": int(child_pid or 0),
         }
+        if only_if_idle:
+            req["only_if_idle"] = True
         if self.custom_agents:
             req["custom_agents"] = self.custom_agents
         try:
@@ -924,6 +996,14 @@ def make_handler(
                 "/api/action/scan_repo",
                 "/api/action/guard_policy",
                 "/api/action/guard_demo",
+                "/api/action/save_note",
+                "/api/action/open_inventory_folder",
+                "/api/action/cleanup_idle",
+                "/api/action/flow_save",
+                "/api/action/flow_delete",
+                "/api/action/flow_run",
+                "/api/action/flow_cancel",
+                "/api/action/llm_protect",
             }
             if parsed.path not in allowed_post:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
@@ -932,7 +1012,8 @@ def make_handler(
                 clen = int(self.headers.get("Content-Length") or "0")
             except ValueError:
                 clen = 0
-            if clen < 0 or clen > 16384:
+            max_body = 131072 if parsed.path == "/api/action/flow_save" else 16384
+            if clen < 0 or clen > max_body:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"})
                 return
             raw = self.rfile.read(clen) if clen > 0 else b"{}"
@@ -1211,6 +1292,90 @@ def make_handler(
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
+            if parsed.path == "/api/action/save_note":
+                key = str(payload.get("key") or "").strip()
+                note = str(payload.get("note") or "")
+                res = save_workspace_note(key, note, state_dir=hub.state_dir)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/open_inventory_folder":
+                key = str(payload.get("key") or "").strip()
+                res = open_inventory_folder(key)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/cleanup_idle":
+                op = str(payload.get("op") or "pause").strip().lower()
+                if op not in ("pause", "terminate"):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "op must be pause or terminate"})
+                    return
+                items = payload.get("items")
+                if not isinstance(items, list) or not items:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing idle items list"})
+                    return
+                succeeded: List[Dict[str, Any]] = []
+                failed: List[Dict[str, Any]] = []
+                for entry in items[:32]:
+                    if not isinstance(entry, dict):
+                        continue
+                    tgt = str(entry.get("target") or payload.get("target") or "local").strip()
+                    try:
+                        pid = int(entry.get("pid") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if pid <= 1:
+                        continue
+                    pst = str(entry.get("proc_start_time") or "")
+                    r_one = hub.control_agent(tgt, op=op, pid=pid, proc_start_time=pst, only_if_idle=True)
+                    if r_one.get("ok"):
+                        succeeded.append({"target": tgt, "pid": pid})
+                    else:
+                        failed.append({"target": tgt, "pid": pid, "error": str(r_one.get("error") or "failed")})
+                self._send_json(
+                    HTTPStatus.OK if succeeded or not failed else HTTPStatus.BAD_REQUEST,
+                    {
+                        "ok": bool(succeeded),
+                        "op": op,
+                        "count": len(succeeded),
+                        "succeeded": succeeded,
+                        "failed": failed,
+                        "error": "" if succeeded else (failed[0]["error"] if failed else "No eligible idle agents"),
+                    },
+                )
+                return
+
+            if parsed.path == "/api/action/flow_save":
+                raw_flow = payload.get("flow") if isinstance(payload.get("flow"), dict) else payload
+                res = hub.flow_manager.save_flow(raw_flow)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/flow_delete":
+                fid = str(payload.get("flow_id") or "").strip()
+                res = hub.flow_manager.delete_flow(fid)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/flow_run":
+                fid = str(payload.get("flow_id") or "").strip()
+                res = hub.flow_manager.start_run(fid)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/flow_cancel":
+                rid = str(payload.get("run_id") or "").strip()
+                res = hub.flow_manager.cancel_run(rid)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/llm_protect":
+                llm_key = str(payload.get("key") or "").strip()
+                prot = bool(payload.get("protected", True))
+                res = hub.flow_manager.set_llm_protected(llm_key, prot)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
         def do_PUT(self) -> None:
             self.send_error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed")
 
@@ -1310,6 +1475,24 @@ def make_handler(
                 status["live_targets"] = [{"alias": a, "uri": u} for a, u in hub.list_targets()]
                 status["read_only"] = read_only
                 self._send_json(HTTPStatus.OK, status)
+                return
+
+            if parsed.path == "/api/inventory":
+                qs = urllib.parse.parse_qs(parsed.query)
+                force = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                inv = scan_ai_inventory(force=force)
+                if read_only:
+                    inv = dict(inv)
+                    inv["storage"] = [dict(x, can_open=False) for x in (inv.get("storage") or [])]
+                self._send_json(HTTPStatus.OK, inv)
+                return
+
+            if parsed.path == "/api/notes":
+                self._send_json(HTTPStatus.OK, {"ok": True, "notes": load_workspace_notes(state_dir=hub.state_dir)})
+                return
+
+            if parsed.path == "/api/flows":
+                self._send_json(HTTPStatus.OK, hub.flow_manager.get_state_payload())
                 return
 
             if parsed.path == "/api/launch/options":

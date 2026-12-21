@@ -8968,6 +8968,13 @@ def action_control_agent(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     if expected_start and cur_start and cur_start != expected_start:
         return {"ok": False, "error": f"PID {pid} start time changed (process exited/reused)"}
 
+    only_if_idle = bool(req.get("only_if_idle", False))
+    if only_if_idle and str(target_agent.get("activity") or "") != "idle":
+        return {
+            "ok": False,
+            "error": f"Refusing idle cleanup: PID {pid} is currently {target_agent.get('activity') or 'active'}",
+        }
+
     # Build subtree strictly under this agent (without crossing into nested agents or caprun)
     other_agent_pids = {int(a["pid"]) for a in detected if int(a["pid"]) != pid}
     subtree: List[int] = []
@@ -8999,6 +9006,14 @@ def action_control_agent(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
             if _strip_exe_name(p_comm) in _SHELL_EXES:
                 desc_only = [tp for tp in subtree if tp != pid]
                 if is_pause:
+                    if only_if_idle:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"Cannot safely pause idle interactive {label} in a TTY shell "
+                                "(shell would reclaim foreground TTY); use Focus or End instead."
+                            ),
+                        }
                     if desc_only:
                         targets_to_signal = desc_only
                     else:
