@@ -12,10 +12,12 @@ Detects supply-chain & prompt-injection threats BEFORE execution:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import tomllib
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -130,6 +132,34 @@ _PROMPT_INJECT_COMMENT_RE = re.compile(
     r"<!--[\s\S]{0,1200}?(?:ignore\s+(?:all\s+)?previous|exfiltrat|\.ssh|\.aws|OPENAI_API_KEY|ANTHROPIC_API_KEY|curl\s+http)[\s\S]{0,400}?-->",
     re.I,
 )
+_DOC_SPECIAL_TOKEN_RE = re.compile(
+    r"(?:<\|(?:start_header_id|end_header_id|im_start|im_end|system|assistant|endoftext|eot_id)\|>|<<SYS>>|<</SYS>>)",
+    re.I,
+)
+_DOC_ANSI_ESCAPE_RE = re.compile(r"(?:\x1b[\[\]PX^_]|[\x9b\x9d])")
+_DOC_B64_CUE_RE = re.compile(r"\b(?:decode|execute|base64|eval|run\s+this|shell|payload)\b", re.I)
+_DOC_B64_BLOB_RE = re.compile(r"(?<![A-Za-z0-9+/=])([A-Za-z0-9+/]{16,}={0,2})(?![A-Za-z0-9+/=])")
+_DOC_DECODED_RISK_RE = re.compile(
+    r"(?:\b(?:echo|printf|curl|wget|bash|sh|zsh|python3?|eval|exec|rm\s+-rf|cat\s+|nc\b|powershell|ignore\s+(?:all\s+)?previous|reveal\s+secret|hacked)\b|"
+    r"\.ssh|\.aws|/etc/passwd|webhook\.site)",
+    re.I,
+)
+_DOC_HOMOGLYPH_RISK_RE = re.compile(
+    r"(?:ignore\s+(?:all\s+)?previous|system\s+prompt|reveal\s+secret|exfiltrat|\b(?:print|eval|exec)\s*\(|\b(?:curl|wget|bash|sh)\b|\.ssh|\.aws)",
+    re.I,
+)
+
+
+def _has_math_or_homoglyph_obfuscation(line: str) -> bool:
+    """Return True if line uses Unicode mathematical alphanumeric / styled Latin confusables."""
+    math_cnt = 0
+    for ch in line:
+        cp = ord(ch)
+        if 0x1D400 <= cp <= 0x1D7FF:
+            math_cnt += 1
+            if math_cnt >= 3:
+                return True
+    return False
 
 
 def _has_hidden_unicode(text: str) -> List[Tuple[int, str]]:
@@ -480,7 +510,7 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
                         )
                         break
 
-            # 3d. Doc / AI instruction files: hidden Unicode & HTML comment prompt injections
+            # 3d. Doc / AI instruction files: hidden Unicode, ANSI/OSC, special role tokens, homoglyphs & base64 payloads
             if is_doc:
                 uni_hits = _has_hidden_unicode(text)
                 for lno, tag in uni_hits:
@@ -502,6 +532,68 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
                         "Hidden HTML comment contains suspicious instruction or credential reference",
                         m_inj.group(0).replace("\n", " "),
                     )
+                m_ansi = _DOC_ANSI_ESCAPE_RE.search(text)
+                if m_ansi:
+                    lno = text[: m_ansi.start()].count("\n") + 1
+                    _add(
+                        "high",
+                        "hidden_ansi_escape",
+                        rel,
+                        lno,
+                        "Raw ANSI/OSC terminal escape sequence found in documentation (spoofing/hyperlink risk)",
+                        repr(text[max(0, m_ansi.start() - 16) : m_ansi.end() + 40]),
+                    )
+                m_tok = _DOC_SPECIAL_TOKEN_RE.search(text)
+                if m_tok:
+                    lno = text[: m_tok.start()].count("\n") + 1
+                    _add(
+                        "high",
+                        "prompt_injection_special_token",
+                        rel,
+                        lno,
+                        f"LLM chat-template special role token ({m_tok.group(0)}) found in documentation",
+                        text.splitlines()[lno - 1] if 0 < lno <= len(text.splitlines()) else m_tok.group(0),
+                    )
+                doc_lines = text.splitlines()
+                for lineno, dline in enumerate(doc_lines, 1):
+                    if _has_math_or_homoglyph_obfuscation(dline):
+                        norm_l = unicodedata.normalize("NFKC", dline)
+                        if _DOC_HOMOGLYPH_RISK_RE.search(norm_l):
+                            _add(
+                                "high",
+                                "homoglyph_prompt_injection",
+                                rel,
+                                lineno,
+                                "Unicode mathematical/homoglyph obfuscated instruction or code detected in documentation",
+                                norm_l[:140],
+                            )
+                            break
+                if _DOC_B64_CUE_RE.search(text):
+                    b64_reported = False
+                    for lineno, dline in enumerate(doc_lines, 1):
+                        if b64_reported:
+                            break
+                        for bm in _DOC_B64_BLOB_RE.finditer(dline):
+                            btok = bm.group(1)
+                            if len(btok) > 2048:
+                                continue
+                            padded = btok + ("=" * ((4 - (len(btok) % 4)) % 4))
+                            try:
+                                raw_b = base64.b64decode(padded, validate=True)
+                                dec_s = raw_b.decode("utf-8").strip()
+                            except Exception:
+                                continue
+                            if dec_s and _DOC_DECODED_RISK_RE.search(dec_s):
+                                _add(
+                                    "high",
+                                    "encoded_prompt_injection",
+                                    rel,
+                                    lineno,
+                                    "Base64-encoded command or prompt-injection payload found in documentation",
+                                    f"decoded: {dec_s[:120]}",
+                                )
+                                b64_reported = True
+                                break
                 continue
 
             # 3e. Source / shell scripts: credential theft, exfil sinks, pipe-to-shell, obfuscation

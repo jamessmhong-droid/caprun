@@ -1009,6 +1009,9 @@ def make_handler(
             if parsed.path not in allowed_post:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
                 return
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Transfer-Encoding not supported"})
+                return
             try:
                 clen = int(self.headers.get("Content-Length") or "0")
             except ValueError:

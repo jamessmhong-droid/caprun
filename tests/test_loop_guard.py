@@ -383,6 +383,91 @@ class LoopGuardTests(unittest.TestCase):
             assert cyc is not None
             self.assertEqual((cyc[0], cyc[1]), (2, 3))
 
+    def test_cost_cap_active_only_cross_process_dedup_and_shield_isolation(self) -> None:
+        """Ended historical sessions must stay quiet; active cost_cap dedups across processes & never pollutes Shield."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "state"
+            root.mkdir(parents=True)
+            conn = worker.open_db(root)
+
+            # 1. Historical session (>20m ago turns, $0 in last 10m, 0 turns in 5m, no live PID) with $45 total est cost
+            old_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+            jf_old = Path(td) / "old-big.jsonl"
+            jf_old.write_text(
+                json.dumps(
+                    {
+                        "cwd": "/tmp/old-proj",
+                        "sessionId": "sess-old-big",
+                        "requestId": "req-old-1",
+                        "timestamp": old_iso,
+                        "message": {
+                            "model": "claude-opus-4-6",
+                            "usage": {"input_tokens": 1_000_000, "output_tokens": 400_000},
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # 2. Active session (recent turn now) with $25 total est cost (exceeds $15 cap)
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            jf_act = Path(td) / "active-big.jsonl"
+            jf_act.write_text(
+                json.dumps(
+                    {
+                        "cwd": "/tmp/act-proj",
+                        "sessionId": "sess-act-big",
+                        "requestId": "req-act-1",
+                        "timestamp": now_iso,
+                        "message": {
+                            "model": "claude-opus-4-6",
+                            "usage": {"input_tokens": 500_000, "output_tokens": 250_000},
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            guard_cfg = worker.get_guard_config(conn, root=root)
+            guard_cfg["session_cost_usd"] = 15.0
+
+            with mock.patch.object(
+                worker,
+                "_discover_recent_session_files",
+                return_value=[("claude", jf_old), ("claude", jf_act)],
+            ):
+                worker._LOOP_ALERT_LOGGED.clear()
+                res1 = worker.scan_agent_usage_and_loops(root, conn, guard_cfg, [], ({}, {}))
+                # Simulate a SECOND caprun UI process with a fresh empty in-memory _LOOP_ALERT_LOGGED dict!
+                worker._LOOP_ALERT_LOGGED.clear()
+                res2 = worker.scan_agent_usage_and_loops(root, conn, guard_cfg, [], ({}, {}))
+
+            by_id = {s["session_id"]: s for s in res2["active_sessions"]}
+            # Ended historical session must NOT trigger cost_cap!
+            self.assertEqual(by_id["sess-old-big"]["loop_risk"], "ok")
+            self.assertFalse(by_id["sess-old-big"]["session_active"])
+            # Active session MUST trigger cost_cap!
+            self.assertEqual(by_id["sess-act-big"]["loop_risk"], "cost_cap")
+            self.assertTrue(by_id["sess-act-big"]["session_active"])
+            self.assertEqual(res1["at_risk_count"], 1)
+            self.assertEqual(res2["at_risk_count"], 1)
+            # Passive cost_cap notices must NOT inflate loop_blocked_count!
+            self.assertEqual(res2["loop_blocked_count"], 0)
+            # DB-backed dedup: exactly 1 cost_cap row across both simulated UI processes!
+            cost_rows = conn.execute("SELECT * FROM security_events WHERE category = 'cost_cap'").fetchall()
+            self.assertEqual(len(cost_rows), 1)
+            conn.close()
+
+            # Shield status feed & alert_count MUST exclude passive cost_cap notices!
+            with mock.patch.object(worker, "_discover_recent_session_files", return_value=[]):
+                st = worker.handle_rpc("status", {}, root)
+            sec = st["security"]
+            self.assertEqual(sec["alert_count"], 0)
+            self.assertTrue(all(ev.get("category") != "cost_cap" for ev in sec["events"]))
+
 
 if __name__ == "__main__":
     unittest.main()

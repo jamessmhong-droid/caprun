@@ -2245,7 +2245,7 @@ UI_HTML = r"""<!DOCTYPE html>
       shieldDemoToast: (t) => "Shield Demo started on " + t + ": simulating ~/.ssh read, evil-exfil.invalid POST, API key DLP leak, and raw TCP bypass!",
       scanRunBtn: "Run Scan",
       scanPickBtn: "+ Pick Folder",
-      scanClean: "✓ Clean — no install hooks, secret theft, or hidden prompt-injection patterns found.",
+      scanClean: "✓ No threat patterns detected (static scan — does not guarantee 100% safety).",
       builderNetLbl: "Network Shield",
       builderIsoLbl: "Isolation Sandbox",
       isoHost: "Host Shield (Default · Seatbelt / Landlock)",
@@ -2452,7 +2452,7 @@ UI_HTML = r"""<!DOCTYPE html>
       shieldDemoToast: (t) => t + "에서 보안 방어 체험 시작: ~/.ssh 읽기, 악성 호스트 전송, 허용 도메인 API 키 유출(DLP), raw TCP 우회 4단계를 실제 차단합니다!",
       scanRunBtn: "스캔 시작",
       scanPickBtn: "+ 폴더 선택",
-      scanClean: "✓ 안전 — 자동 실행 훅, 키 탈취 코드, 숨김 유니코드 프롬프트 인젝션이 발견되지 않았습니다.",
+      scanClean: "✓ 감지된 위험 패턴 없음 (정적 패턴 검사 결과이며 100% 안전을 보장하지 않습니다).",
       builderNetLbl: "네트워크 방패",
       builderIsoLbl: "강력 격리 샌드박스",
       isoHost: "호스트 방패 (기본 · Seatbelt / Landlock)",
@@ -4936,7 +4936,10 @@ UI_HTML = r"""<!DOCTYPE html>
       totalBlocked += Number(sec.blocked_count || 0);
       totalAlerts += Number(sec.alert_count || 0);
       for (const a of (sec.live_alerts || [])) allLive.push({ target: alias, item: a });
-      for (const e of (sec.events || [])) allEvs.push({ target: alias, item: e });
+      for (const e of (sec.events || [])) {
+        if (e && e.category === "cost_cap") continue;
+        allEvs.push({ target: alias, item: e });
+      }
     }
 
     document.getElementById("shieldBlockedBadge").textContent = "🛡️ " + totalBlocked;
@@ -5137,10 +5140,10 @@ UI_HTML = r"""<!DOCTYPE html>
     const isKo = lang === "ko";
     const mItems = [
       {
-        lbl: isKo ? "오늘 추정 API 비용" : "Est. API Spend (Today)",
+        lbl: isKo ? "오늘 추정 API 비용 (종량제 환산)" : "Est. API Spend Today (API-rate equiv.)",
         val: "$" + todayUsd.toFixed(2),
         cls: todayUsd >= Number(cfg.hourly_cost_usd || 25) ? "warn" : "",
-        sub: isKo ? ("최근 1시간 $" + hourUsd.toFixed(2) + " · 상한 $" + Number(cfg.hourly_cost_usd || 25).toFixed(0) + "/h") : ("$" + hourUsd.toFixed(2) + " last 1h · cap $" + Number(cfg.hourly_cost_usd || 25).toFixed(0) + "/h"),
+        sub: isKo ? ("최근 1시간 $" + hourUsd.toFixed(2) + " · 상한 $" + Number(cfg.hourly_cost_usd || 25).toFixed(0) + "/h (정액제 실과금 아님)") : ("$" + hourUsd.toFixed(2) + " last 1h · cap $" + Number(cfg.hourly_cost_usd || 25).toFixed(0) + "/h (not subscription billing)"),
       },
       {
         lbl: isKo ? "반복 루프 · API 폭주 브레이크" : "Loop & API Burst Caps",
@@ -5185,6 +5188,8 @@ UI_HTML = r"""<!DOCTYPE html>
         top.appendChild(el("span", "pill pill-err", sRiskMap[s.loop_risk] || "🔁 Loop Detected"));
       } else if (s.paused) {
         top.appendChild(el("span", "pill pill-warn", isKo ? "⏸ 일시정지됨" : "⏸ Paused"));
+      } else if (s.session_active === false) {
+        top.appendChild(el("span", "pill pill-muted", isKo ? "대기/종료" : "Idle/Ended"));
       }
       main.appendChild(top);
       const subBits = [item.target, "10m ~$" + Number(s.cost_10m_usd || 0).toFixed(2), "5m turns " + (s.turns_5m || 0)];

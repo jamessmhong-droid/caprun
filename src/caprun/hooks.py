@@ -11,6 +11,7 @@ corrupted by re-quoting). Rewrites only the heavy segment and prefixes `env` whe
 the segment begins with leading `VAR=val` assignments. Set CAPRUN_HOOK=off to bypass.
 """
 
+import base64
 import contextlib
 import hashlib
 import json
@@ -58,6 +59,15 @@ _SHIELD_PIPE_SH_RE = re.compile(
     r"\b(?:sh|bash|zsh)\s+-c\s+['\"]?\$\((?:curl|wget)\b)",
     re.IGNORECASE,
 )
+_SHIELD_DECODE_SH_RE = re.compile(
+    r"(?:(?:\bbase64\b[^\n|]*(?:-[dD]\b|--decode\b)|\bopenssl\b[^\n|]*(?:base64|enc)[^\n|]*-d\b|"
+    r"\bxxd\b[^\n|]*-r\b|\bpython3?\s+-c\b[^\n|]*b64decode)[^\n|]*\|\s*(?:sudo\s+)?(?:/\S*/)?(?:sh|bash|zsh|dash|ksh|eval)\b|"
+    r"\beval\b[^\n]*(?:\bbase64\b[^\n]*(?:-[dD]\b|--decode\b)|\bopenssl\b[^\n]*base64[^\n]*-d\b|\bxxd\b[^\n]*-r\b|b64decode)|"
+    r"\b(?:sh|bash|zsh|dash)\s+-c\s+[^\n]*(?:\bbase64\b[^\n]*(?:-[dD]\b|--decode\b)|b64decode))",
+    re.IGNORECASE,
+)
+_SHIELD_B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=])([A-Za-z0-9+/]{16,}={0,2})(?![A-Za-z0-9+/=])")
+_SHIELD_B64_CUE_RE = re.compile(r"\b(?:base64|b64decode|eval|bash|sh|zsh|dash|openssl)\b", re.IGNORECASE)
 _SHIELD_ENV_EXFIL_RE = re.compile(
     r"\b(?:printenv|env|cat\s+[^\n|]*\.env(?:\.\w+)?)\b[^\n|]*\|\s*(?:[^\n|]*\|\s*)?"
     r"(?:\b(?:curl|wget|nc|ncat)\b|\bpython3?\s+-c\b|\bnode\s+-e\b)",
@@ -414,6 +424,37 @@ def _extract_subcommands(cmd: str) -> list:
     return subs
 
 
+def _extract_decoded_base64_payloads(cmd: str) -> list:
+    """Decode candidate base64 blobs when shell/decoder cues appear so hidden commands are re-inspected."""
+    if not _SHIELD_B64_CUE_RE.search(cmd):
+        return []
+    out = []
+    seen = set()
+    for m in _SHIELD_B64_TOKEN_RE.finditer(cmd):
+        tok = m.group(1)
+        if len(tok) > 8192 or tok in seen:
+            continue
+        seen.add(tok)
+        padded = tok + ("=" * ((4 - (len(tok) % 4)) % 4))
+        try:
+            raw = base64.b64decode(padded, validate=True)
+        except Exception:
+            continue
+        if not raw or len(raw) < 6 or b"\x00" in raw:
+            continue
+        try:
+            txt = raw.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            continue
+        # Require mostly printable ASCII/UTF-8 shell-like characters to avoid decoding random binary tokens
+        printable = sum(1 for c in txt if c >= " " or c in "\t\n\r")
+        if txt and printable / len(txt) >= 0.90:
+            out.append(txt)
+            if len(out) >= 6:
+                break
+    return out
+
+
 def _check_security_block(cmd: str, segments, _depth: int = 0):
     """Return (category, target, reason) if command attempts credential theft or exfiltration, else None."""
     if os.environ.get("CAPRUN_SHIELD_HOOK", "").lower() in ("0", "off", "false"):
@@ -422,17 +463,29 @@ def _check_security_block(cmd: str, segments, _depth: int = 0):
         return ("secret_exfil", "env/.env -> network", "Blocked piping environment secrets or .env file to a network tool.")
     if _SHIELD_PIPE_SH_RE.search(cmd):
         return ("suspicious_cmd", "curl/wget | shell", "Blocked remote script pipe-to-shell (download and inspect first).")
+    if _SHIELD_DECODE_SH_RE.search(cmd):
+        # Fail-closed on encoded decode-to-shell / eval(base64 -d ...) pipelines (inspect decoded payload first for exact attribution!)
+        if _depth < 4:
+            for dec in _extract_decoded_base64_payloads(cmd):
+                dec_hit = _check_security_block(dec, _split_raw_segments(dec), _depth=_depth + 1)
+                if dec_hit is not None:
+                    return dec_hit
+        return ("suspicious_cmd", "base64/encoded | shell", "Blocked executing base64/encoded payload directly in shell or eval.")
     if _SHIELD_REVSHELL_RE.search(cmd):
         return ("suspicious_cmd", "reverse-shell", "Blocked interactive reverse shell attempt.")
     if _SHIELD_CD_SSH_RE.search(cmd):
         return ("secret_read", "~/.ssh", "Blocked entering sensitive SSH credential directory (~/.ssh).")
 
-    # Recursively inspect nested $(...), <(...), >(...), and backtick subcommands WITHOUT outer exemptions!
+    # Recursively inspect nested $(...), <(...), >(...), backticks, and decoded base64 strings WITHOUT outer exemptions!
     if _depth < 4:
         for sub in _extract_subcommands(cmd):
             sub_hit = _check_security_block(sub, _split_raw_segments(sub), _depth=_depth + 1)
             if sub_hit is not None:
                 return sub_hit
+        for dec in _extract_decoded_base64_payloads(cmd):
+            dec_hit = _check_security_block(dec, _split_raw_segments(dec), _depth=_depth + 1)
+            if dec_hit is not None:
+                return dec_hit
 
     check_segs = segments if segments else [(cmd, "")]
     # Multi-hop pipeline exfil guard: `env | cat | cat | curl ...`

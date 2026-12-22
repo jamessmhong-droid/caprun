@@ -3483,6 +3483,25 @@ def _redact_security_text(text: str, max_len: int = 240) -> str:
     return s[:max_len]
 
 
+_TERM_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)")
+_TERM_DCS_RE = re.compile(r"\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07|$)")
+_TERM_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_TERM_ESC2_RE = re.compile(r"\x1b[@-Z\\-_]")
+_TERM_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _strip_terminal_controls(text: str) -> str:
+    """Strip ANSI/OSC/CSI/C0/C1 terminal control sequences (blocks OSC 52 clipboard & screen spoofing)."""
+    if not text:
+        return ""
+    s = _TERM_OSC_RE.sub("", text)
+    s = _TERM_DCS_RE.sub("", s)
+    s = _TERM_CSI_RE.sub("", s)
+    s = _TERM_ESC2_RE.sub("", s)
+    s = _TERM_CTRL_RE.sub("", s)
+    return s
+
+
 def log_security_event(
     conn: sqlite3.Connection,
     *,
@@ -4206,31 +4225,6 @@ def scan_agent_usage_and_loops(
             threshold=int(guard_cfg.get("max_error_repeat") or 5),
         )
 
-        loop_risk = "ok"
-        loop_detail = ""
-        if guard_cfg.get("enabled", True):
-            if max_repeat > 1 and top_hits >= max_repeat:
-                loop_risk = "loop"
-                loop_detail = f"Same command repeated {top_hits}x in {int(win_sec)}s: {top_cmd[:60]}"
-            elif cyc_hit is not None:
-                loop_risk = "cycle"
-                loop_detail = f"Alternating cycle ({cyc_hit[2]}) repeated {cyc_hit[1]}x in {int(win_sec)}s"
-            elif thrash_hit is not None:
-                loop_risk = "edit_thrash"
-                loop_detail = f"Edit thrash on {thrash_hit[0]} (reverted to previous state {thrash_hit[1]}x in 10m)"
-            elif err_hit is not None:
-                loop_risk = "error_loop"
-                loop_detail = f"Same error repeated {err_hit[0]}x in 5m: {err_hit[1][:65]}"
-            elif sess_cap > 0.0 and sess_cost >= sess_cap:
-                loop_risk = "cost_cap"
-                loop_detail = f"Session Est. API cost ${sess_cost:.2f} reached cap ${sess_cap:.2f}"
-            elif max_repeat > 2 and top_hits >= max_repeat - 1:
-                loop_risk = "warn"
-                loop_detail = f"Command repeated {top_hits}x in {int(win_sec)}s"
-            elif sess_cap > 0.0 and sess_cost >= sess_cap * 0.80:
-                loop_risk = "warn"
-                loop_detail = f"Session Est. API cost ${sess_cost:.2f} nearing cap ${sess_cap:.2f}"
-
         raw_cwd = str(parsed.get("cwd") or "")
         matched_ag: Optional[Dict[str, Any]] = None
         if raw_cwd:
@@ -4247,6 +4241,34 @@ def scan_agent_usage_and_loops(
                 matched_ag = cands[0]
 
         matched_pid = int(matched_ag["pid"]) if matched_ag else 0
+        # Only live/recently-active sessions should trigger cost-cap warnings; ended historical transcripts stay quiet!
+        is_session_active = bool(matched_pid > 0 or sess_10m_cost > 0.0 or turns_5m > 0)
+
+        loop_risk = "ok"
+        loop_detail = ""
+        if guard_cfg.get("enabled", True):
+            if max_repeat > 1 and top_hits >= max_repeat:
+                loop_risk = "loop"
+                loop_detail = f"Same command repeated {top_hits}x in {int(win_sec)}s: {top_cmd[:60]}"
+            elif cyc_hit is not None:
+                loop_risk = "cycle"
+                loop_detail = f"Alternating cycle ({cyc_hit[2]}) repeated {cyc_hit[1]}x in {int(win_sec)}s"
+            elif thrash_hit is not None:
+                loop_risk = "edit_thrash"
+                loop_detail = f"Edit thrash on {thrash_hit[0]} (reverted to previous state {thrash_hit[1]}x in 10m)"
+            elif err_hit is not None:
+                loop_risk = "error_loop"
+                loop_detail = f"Same error repeated {err_hit[0]}x in 5m: {err_hit[1][:65]}"
+            elif is_session_active and sess_cap > 0.0 and sess_cost >= sess_cap:
+                loop_risk = "cost_cap"
+                loop_detail = f"Session Est. API cost ${sess_cost:.2f} reached cap ${sess_cap:.2f}"
+            elif max_repeat > 2 and top_hits >= max_repeat - 1:
+                loop_risk = "warn"
+                loop_detail = f"Command repeated {top_hits}x in {int(win_sec)}s"
+            elif is_session_active and sess_cap > 0.0 and sess_cost >= sess_cap * 0.80:
+                loop_risk = "warn"
+                loop_detail = f"Session Est. API cost ${sess_cost:.2f} nearing cap ${sess_cap:.2f}"
+
         auto_paused = False
         if matched_ag is not None:
             matched_ag["est_cost_usd"] = round(sess_cost, 2)
@@ -4262,25 +4284,52 @@ def scan_agent_usage_and_loops(
                 "edit_thrash": "edit_thrash",
                 "error_loop": "error_loop",
             }.get(loop_risk, "loop_detected")
+            # Cross-process DB-backed deduplication in SQLite `meta` (prevents duplicate logs across multiple UI instances)
             alert_key = f"{parsed['session_id']}:{loop_risk}"
-            if now - _LOOP_ALERT_LOGGED.get(alert_key, 0.0) >= 300.0:
+            cooldown_s = 86400.0 if loop_risk == "cost_cap" else 300.0
+            meta_key = f"loop_alert:{str(parsed['session_id'])[:32]}:{loop_risk}"
+            if now - _LOOP_ALERT_LOGGED.get(alert_key, 0.0) >= cooldown_s:
                 _LOOP_ALERT_LOGGED[alert_key] = now
+                started_tx = False
                 try:
-                    log_security_event(
-                        conn,
-                        severity="alert",
-                        category=risk_cat,
-                        action="detected",
-                        source="loop_guard",
-                        agent_name=str(parsed.get("agent_name") or "agent"),
-                        pid=matched_pid or None,
-                        process_name=str(parsed.get("agent_name") or "agent"),
-                        cmdline=top_cmd or str(parsed.get("model") or ""),
-                        target=str(parsed.get("project_name") or parsed.get("session_id")),
-                        detail=loop_detail,
-                    )
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                        started_tx = True
+                    m_row = conn.execute("SELECT value FROM meta WHERE key = ?", (meta_key,)).fetchone()
+                    prev_ts = float(m_row["value"]) if m_row and m_row["value"] else 0.0
+                    if now - prev_ts >= cooldown_s:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                            (meta_key, f"{now:.3f}"),
+                        )
+                        log_security_event(
+                            conn,
+                            severity="alert",
+                            category=risk_cat,
+                            action="detected",
+                            source="loop_guard",
+                            agent_name=str(parsed.get("agent_name") or "agent"),
+                            pid=matched_pid or None,
+                            process_name=str(parsed.get("agent_name") or "agent"),
+                            cmdline=top_cmd or str(parsed.get("model") or ""),
+                            target=str(parsed.get("project_name") or parsed.get("session_id")),
+                            detail=loop_detail,
+                        )
+                        # Opportunistically prune stale loop_alert keys older than 7 days
+                        conn.execute(
+                            "DELETE FROM meta WHERE key LIKE 'loop_alert:%' AND CAST(value AS REAL) < ?",
+                            (now - 604800.0,),
+                        )
+                    else:
+                        _LOOP_ALERT_LOGGED[alert_key] = prev_ts
+                    if started_tx:
+                        conn.execute("COMMIT")
                 except Exception:
-                    pass
+                    if started_tx:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
 
             # Opt-in Auto-Pause: freeze runaway agent (preserving full context!) with 10-min cooldown per session
             if guard_cfg.get("auto_pause") and matched_ag is not None and not matched_ag.get("paused"):
@@ -4329,6 +4378,7 @@ def scan_agent_usage_and_loops(
                 "repeat_cmd": top_cmd,
                 "loop_risk": loop_risk,
                 "loop_detail": loop_detail,
+                "session_active": is_session_active,
                 "matched_pid": matched_pid,
                 "matched_start_time": str(matched_ag.get("proc_start_time") or "") if matched_ag else "",
                 "paused": bool(matched_ag.get("paused")) if matched_ag else auto_paused,
@@ -4337,14 +4387,14 @@ def scan_agent_usage_and_loops(
         )
 
     risk_order = {"loop": 0, "cycle": 0, "edit_thrash": 0, "error_loop": 0, "cost_cap": 1, "warn": 2, "ok": 3}
-    active_sessions.sort(key=lambda x: (risk_order.get(x["loop_risk"], 9), -float(x["cost_usd"])))
+    active_sessions.sort(key=lambda x: (0 if x.get("session_active") else 1, risk_order.get(x["loop_risk"], 9), -float(x["cost_usd"])))
     hourly_exceeded = bool(guard_cfg.get("enabled", True) and hour_cap > 0.0 and hourly_cost >= hour_cap)
     loop_blocked_cnt = int(
         conn.execute(
             """
             SELECT COUNT(*) FROM security_events
-            WHERE source = 'loop_guard'
-               OR category IN ('loop_detected', 'loop_cycle', 'edit_thrash', 'error_loop', 'api_rate_loop', 'output_loop', 'cost_cap')
+            WHERE category IN ('loop_detected', 'loop_cycle', 'edit_thrash', 'error_loop', 'api_rate_loop', 'output_loop')
+               OR (source = 'loop_guard' AND action = 'blocked')
             """
         ).fetchone()[0]
     )
@@ -7950,7 +8000,7 @@ def _resolve_job_row(conn: sqlite3.Connection, raw_id: str) -> Tuple[Optional[sq
     return (rows[0], "")
 
 
-def read_tail_lines(path_str: str, max_lines: int = 30) -> List[str]:
+def read_tail_lines(path_str: str, max_lines: int = 30, *, raw: bool = False) -> List[str]:
     if not path_str:
         return []
     p = Path(path_str)
@@ -7963,6 +8013,8 @@ def read_tail_lines(path_str: str, max_lines: int = 30) -> List[str]:
             if size > read_sz:
                 f.seek(size - read_sz)
             data = f.read().decode("utf-8", errors="replace")
+        if not raw:
+            data = _strip_terminal_controls(data)
         return data.splitlines()[-max_lines:]
     except OSError:
         return []
@@ -8462,9 +8514,10 @@ def action_logs(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
     next_offset = offset
     truncated = False
     if log_path and log_path.exists():
+        raw_mode = bool(req.get("raw", False))
         size = log_path.stat().st_size
         if tail_lines is not None and offset == 0:
-            lines = read_tail_lines(str(log_path), max_lines=int(tail_lines))
+            lines = read_tail_lines(str(log_path), max_lines=int(tail_lines), raw=raw_mode)
             chunk = "\n".join(lines) + ("\n" if lines else "")
             if len(chunk.encode("utf-8")) > max_bytes:
                 chunk = chunk.encode("utf-8")[-max_bytes:].decode("utf-8", errors="ignore")
@@ -8482,6 +8535,8 @@ def action_logs(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 if last_nl > 0:
                     data = data[: last_nl + 1]
             chunk = data.decode("utf-8", errors="replace")
+            if not raw_mode:
+                chunk = _strip_terminal_controls(chunk)
             next_offset = start + len(data)
     return {
         "ok": True,
@@ -8701,7 +8756,10 @@ def build_status_snapshot(
     shield_cfg = get_shield_config(conn)
     guard_cfg = get_guard_config(conn, root=root)
     guard_snap = scan_agent_usage_and_loops(root, conn, guard_cfg, detected_agents, pre_snap)
-    sec_rows = conn.execute("SELECT * FROM security_events ORDER BY id DESC LIMIT 40").fetchall()
+    # Exclude passive API-cost-cap notices from the Security Shield feed/counters so credential/exfil logs stay clean!
+    sec_rows = conn.execute(
+        "SELECT * FROM security_events WHERE category != 'cost_cap' ORDER BY id DESC LIMIT 40"
+    ).fetchall()
     sec_events = [
         {
             "id": int(sr["id"]),
@@ -8720,8 +8778,16 @@ def build_status_snapshot(
         }
         for sr in sec_rows
     ]
-    blocked_cnt = int(conn.execute("SELECT COUNT(*) FROM security_events WHERE action = 'blocked'").fetchone()[0])
-    alert_cnt = int(conn.execute("SELECT COUNT(*) FROM security_events WHERE action = 'detected'").fetchone()[0])
+    blocked_cnt = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM security_events WHERE action = 'blocked' AND category != 'cost_cap'"
+        ).fetchone()[0]
+    )
+    alert_cnt = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM security_events WHERE action = 'detected' AND category != 'cost_cap'"
+        ).fetchone()[0]
+    )
     conn.close()
 
     return {
