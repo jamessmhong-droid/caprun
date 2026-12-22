@@ -64,6 +64,12 @@ _SHIELD_DECODE_SH_RE = re.compile(
 )
 _SHIELD_B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=])([A-Za-z0-9+/]{16,}={0,2})(?![A-Za-z0-9+/=])")
 _SHIELD_B64_CUE_RE = re.compile(r"\b(?:base64|b64decode|eval|bash|sh|zsh|dash|openssl)\b", re.IGNORECASE)
+_SHIELD_MODEL_DROP_RE = re.compile(
+    r"(?:\.gguf\b[^\n]{0,220}(?:WriteAllBytes|FileStream|Seek\s*\(|ReadAllBytes|Start-Process|tail\s+-c|dd\s+if=|%TEMP%|\$env:TEMP|\.(?:exe|dll|bat|ps1)\b)|"
+    r"\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\b[^\n]{0,240}(?:(?:%TEMP%|\$env:TEMP)[^\n]{0,80}\.(?:exe|bat|cmd|ps1|dll)|"
+    r"(?:WriteAllBytes|DownloadFile|DownloadString|Invoke-WebRequest|\biwr\b|\birm\b)[^\n]{0,160}(?:Start-Process|Invoke-Expression|\biex\b|&\s*['\"]?(?:%TEMP%|\$env:TEMP))))",
+    re.IGNORECASE,
+)
 _SHIELD_ENV_EXFIL_RE = re.compile(
     r"\b(?:printenv|env|cat\s+[^\n|]*\.env(?:\.\w+)?)\b[^\n|]*\|\s*(?:[^\n|]*\|\s*)?"
     r"(?:\b(?:curl|wget|nc|ncat)\b|\bpython3?\s+-c\b|\bnode\s+-e\b)",
@@ -467,6 +473,12 @@ def _check_security_block(cmd: str, segments, _depth: int = 0):
                 if dec_hit is not None:
                     return dec_hit
         return ("suspicious_cmd", "base64/encoded | shell", "Blocked executing base64/encoded payload directly in shell or eval.")
+    if _SHIELD_MODEL_DROP_RE.search(cmd):
+        return (
+            "suspicious_cmd",
+            "model/temp binary drop",
+            "Blocked suspicious binary extraction from a model file (.gguf) or PowerShell %TEMP% executable drop.",
+        )
     if _SHIELD_REVSHELL_RE.search(cmd):
         return ("suspicious_cmd", "reverse-shell", "Blocked interactive reverse shell attempt.")
     if _SHIELD_CD_SSH_RE.search(cmd):

@@ -44,6 +44,7 @@ from .inventory import (
     open_inventory_folder,
     save_workspace_note,
     scan_ai_inventory,
+    scan_inventory_models,
 )
 from .native_jump import (
     focus_agent_window,
@@ -999,6 +1000,7 @@ def make_handler(
                 "/api/action/guard_demo",
                 "/api/action/save_note",
                 "/api/action/open_inventory_folder",
+                "/api/action/scan_inventory_models",
                 "/api/action/cleanup_idle",
                 "/api/action/flow_save",
                 "/api/action/flow_delete",
@@ -1306,6 +1308,12 @@ def make_handler(
             if parsed.path == "/api/action/open_inventory_folder":
                 key = str(payload.get("key") or "").strip()
                 res = open_inventory_folder(key)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/scan_inventory_models":
+                key = str(payload.get("key") or "all").strip() or "all"
+                res = scan_inventory_models(key)
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 

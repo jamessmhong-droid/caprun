@@ -1362,6 +1362,46 @@ UI_HTML = r"""<!DOCTYPE html>
     color: #93c5fd;
   }
   .inv-size.big { color: #fbbf24; }
+  .inv-sub-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+    margin-bottom: 6px;
+  }
+  .inv-sub-head .sub-group-label {
+    margin: 0;
+  }
+  .inv-model-scan-box {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(129, 140, 248, 0.28);
+    background: rgba(15, 23, 42, 0.55);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .inv-model-scan-box.danger {
+    border-color: rgba(248, 113, 113, 0.48);
+    background: rgba(127, 29, 29, 0.22);
+  }
+  .inv-model-scan-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .inv-model-tip {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.45;
+  }
   .inv-nudge {
     margin-top: 10px;
     padding: 9px 11px;
@@ -2723,6 +2763,8 @@ UI_HTML = r"""<!DOCTYPE html>
   let editingNoteKey = null;
   let inventoryData = null;
   let inventoryLoading = false;
+  let modelScanResult = null;
+  let modelScanLoading = false;
   let confirmCleanupIdle = false;
   let confirmCleanupSnapshot = null;
   let cleanupIdleInFlight = "";
@@ -3140,6 +3182,35 @@ UI_HTML = r"""<!DOCTYPE html>
         else showToast((lang === "ko" ? "📂 폴더 열림: " : "📂 Opened: ") + (res.display_path || storageKey), false);
       } catch (e) {
         showToast(String(e), true);
+      }
+    });
+  }
+
+  async function scanInventoryModelsUi(storageKey, btn) {
+    if (READ_ONLY || !SESSION_TOKEN || modelScanLoading) return;
+    modelScanLoading = true;
+    await withInstantFeedback(btn, lang === "ko" ? "⏳ 검사 중..." : "⏳ Scanning...", async () => {
+      try {
+        const res = await postAction("/api/action/scan_inventory_models", { key: storageKey || "all" });
+        modelScanResult = res;
+        if (!res.ok) {
+          showToast(res.error || "Model scan failed", true);
+        } else {
+          const hc = Number((res.counts && res.counts.high) || 0);
+          const mc = Number((res.counts && res.counts.medium) || 0);
+          if (hc > 0 || mc > 0) {
+            showToast(lang === "ko" ? ("🚨 위험한 모델 패턴 " + (hc + mc) + "건 발견! 아래 결과를 확인하세요") : ("🚨 Found " + (hc + mc) + " suspicious model pattern(s)!"), true);
+          } else {
+            showToast(lang === "ko" ? "🛡️ 로컬 AI 모델 보안 검사 완료 — 감지된 위험 패턴 없음" : "🛡️ Local AI model scan complete — no threat patterns detected", false);
+          }
+        }
+      } catch (e) {
+        modelScanResult = { ok: false, error: String(e) };
+        showToast(String(e), true);
+      } finally {
+        modelScanLoading = false;
+        if (latestPayload) renderAll(latestPayload);
+        else renderInventory([], []);
       }
     });
   }
@@ -6116,7 +6187,18 @@ UI_HTML = r"""<!DOCTYPE html>
     }
 
     const storage = d.storage || [];
-    body.appendChild(el("div", "sub-group-label", isKo ? "AI 모델 · 캐시 디스크 용량" : "AI Model & Cache Disk Space"));
+    const stHead = el("div", "inv-sub-head");
+    stHead.appendChild(el("div", "sub-group-label", isKo ? "AI 모델 · 캐시 디스크 용량" : "AI Model & Cache Disk Space"));
+    const hasModelDirs = storage.some(st => st.kind === "models" || st.key === "torch_cache");
+    if (!hideMut && hasModelDirs) {
+      const scanAllB = el("button", "btn btn-xs btn-ok", isKo ? "🛡️ 내 모델 안전 검사 (GGUF·Ollama·HF)" : "🛡️ Scan My Models (GGUF·Ollama·HF)");
+      scanAllB.type = "button";
+      scanAllB.disabled = modelScanLoading;
+      scanAllB.title = isKo ? "GGUF 챗 템플릿 오염 · 텐서 후미 바이트 스틸러 · Pickle · auto_map 정적 검사" : "Static scan for GGUF chat_template poisoning, trailing-byte malware, Pickle, and auto_map";
+      scanAllB.addEventListener("click", () => scanInventoryModelsUi("all", scanAllB));
+      stHead.appendChild(scanAllB);
+    }
+    body.appendChild(stHead);
     if (!storage.length) {
       body.appendChild(el("div", "empty", isKo ? "큰 AI 모델·캐시 폴더가 발견되지 않았어요." : "No large AI model or cache folders found."));
     } else {
@@ -6131,6 +6213,14 @@ UI_HTML = r"""<!DOCTYPE html>
         const right = el("div", "inv-row-right");
         const isBig = Number(st.bytes || 0) >= 5 * 1024 * 1024 * 1024;
         right.appendChild(el("span", "inv-size" + (isBig ? " big" : ""), (st.approximate ? "~" : "") + fmtBytes(st.bytes)));
+        if (!hideMut && (st.kind === "models" || st.key === "torch_cache")) {
+          const scB = el("button", "btn btn-xs btn-ghost", "🛡️");
+          scB.type = "button";
+          scB.disabled = modelScanLoading;
+          scB.title = isKo ? "이 폴더의 GGUF·템플릿·Pickle 안전 검사" : "Scan models in this folder for GGUF/template/Pickle malware";
+          scB.addEventListener("click", () => scanInventoryModelsUi(st.key, scB));
+          right.appendChild(scB);
+        }
         if (!hideMut && st.can_open) {
           const opB = el("button", "btn btn-xs btn-ghost", "📁");
           opB.type = "button";
@@ -6142,6 +6232,49 @@ UI_HTML = r"""<!DOCTYPE html>
         list.appendChild(row);
       }
       body.appendChild(list);
+    }
+
+    if (modelScanResult) {
+      const mr = modelScanResult;
+      const mc = mr.counts || {};
+      const mRisk = Boolean(mr.ok && ((mc.high || 0) > 0 || (mc.medium || 0) > 0));
+      const mBox = el("div", "inv-model-scan-box" + (mRisk ? " danger" : ""));
+      const mHead = el("div", "inv-model-scan-head");
+      const mStats = mr.model_stats || {};
+      const statBits = [];
+      if (mStats.gguf) statBits.push("GGUF " + mStats.gguf);
+      if (mStats.ollama_models) statBits.push("Ollama " + mStats.ollama_models);
+      if (mStats.hf_configs) statBits.push("HF " + mStats.hf_configs);
+      if (mStats.pickles) statBits.push("Pickle " + mStats.pickles);
+      const statStr = statBits.length ? (" (" + statBits.join(" · ") + ")") : (" (" + Number(mr.scanned_files || 0) + (isKo ? "개 파일)" : " files)"));
+      const headLbl = !mr.ok
+        ? ("⚠️ " + (mr.error || "Scan failed"))
+        : (mRisk
+          ? (isKo ? ("🚨 의심 모델 패턴 발견" + statStr + " — HIGH " + (mc.high || 0) + " · MED " + (mc.medium || 0)) : ("🚨 Suspicious Model Patterns" + statStr + " — HIGH " + (mc.high || 0) + " · MED " + (mc.medium || 0)))
+          : (isKo ? ("✓ 모델 보안 검사 완료" + statStr + " — 감지된 악성 패턴 없음") : ("✓ Model Scan Complete" + statStr + " — no threat patterns detected")));
+      mHead.appendChild(el("span", "", headLbl));
+      const clM = el("button", "btn btn-xs btn-ghost", t("closeBtn"));
+      clM.type = "button";
+      clM.addEventListener("click", () => { modelScanResult = null; renderInventory(detectedEntries, llmEntries); });
+      mHead.appendChild(clM);
+      mBox.appendChild(mHead);
+      if (mr.ok && (mr.findings || []).length) {
+        for (const f of mr.findings.slice(0, 10)) {
+          const fc = el("div", "scan-finding " + (f.severity || "low"));
+          fc.appendChild(el("strong", "", "[" + String(f.severity || "").toUpperCase() + "] " + f.file + " · " + f.rule));
+          fc.appendChild(el("div", "", f.detail));
+          if (f.excerpt) fc.appendChild(el("div", "sec-cmd", f.excerpt));
+          mBox.appendChild(fc);
+        }
+        mBox.appendChild(el("div", "inv-model-tip", isKo
+          ? "💡 대응 방법: GGUF 챗 템플릿 오염은 `llama.cpp --chat-template-file` 또는 `ollama show --modelfile`로 원본 템플릿을 확인·교체하고, 마지막 텐서 뒤 실행파일이 붙은 GGUF나 위험 Pickle 모델은 즉시 삭제하세요."
+          : "💡 Mitigation: For poisoned GGUF templates, inspect via `ollama show --modelfile` or override with `llama.cpp --chat-template-file`; delete GGUF files with hidden trailing payloads or dangerous Pickle opcodes immediately."));
+      } else if (mr.ok) {
+        mBox.appendChild(el("div", "inv-model-tip", isKo
+          ? "GGUF 챗 템플릿 오염 · 마지막 텐서 뒤 잉여 바이트/실행파일 · HF auto_map · Pickle 코드 실행 정적 검사 결과입니다. 정적 검사이므로 낯선 비공식 모델이 제안한 셸 명령은 직접 실행하지 마세요."
+          : "Checked GGUF chat_template, trailing-byte executables past last tensor, HF auto_map, and Pickle opcodes statically. Never run shell commands suggested by untrusted models."));
+      }
+      body.appendChild(mBox);
     }
 
     // Friendly 1-click desktop app icon nudge if not yet installed

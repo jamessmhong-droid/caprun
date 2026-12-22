@@ -978,10 +978,15 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
+    from .inventory import scan_inventory_models
     from .scanner import scan_directory
 
-    target_dir = args.path or str(Path.cwd())
-    res = scan_directory(target_dir)
+    if getattr(args, "models", False):
+        res = scan_inventory_models("all")
+        res.setdefault("path", "local AI model folders (" + (", ".join(res.get("roots") or []) or "none found") + ")")
+    else:
+        target_dir = args.path or str(Path.cwd())
+        res = scan_directory(target_dir)
     if args.json:
         _print_json(res)
         return 0 if res.get("ok") else 1
@@ -989,10 +994,21 @@ def cmd_scan(args: argparse.Namespace) -> int:
         sys.stderr.write(f"[caprun scan] error: {res.get('error')}\n")
         return 1
     counts = res.get("counts") or {}
+    mstats = res.get("model_stats") or {}
+    model_bits = []
+    if mstats.get("gguf"):
+        model_bits.append(f"gguf={mstats['gguf']}")
+    if mstats.get("ollama_models"):
+        model_bits.append(f"ollama={mstats['ollama_models']}")
+    if mstats.get("hf_configs"):
+        model_bits.append(f"hf_cfg={mstats['hf_configs']}")
+    if mstats.get("pickles"):
+        model_bits.append(f"pickle={mstats['pickles']}")
+    model_suffix = (", " + ", ".join(model_bits)) if model_bits else ""
     print(
         f"[caprun scan] {res['path']} — risk={res['risk_level'].upper()} "
         f"(high={counts.get('high', 0)}, medium={counts.get('medium', 0)}, low={counts.get('low', 0)}, "
-        f"files={res.get('scanned_files', 0)})"
+        f"files={res.get('scanned_files', 0)}{model_suffix})"
     )
     findings = res.get("findings") or []
     if res.get("truncated"):
@@ -1429,9 +1445,10 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument("--force", action="store_true")
     pi.set_defaults(func=cmd_init)
 
-    # scan (pre-flight repo supply-chain & prompt-injection scanner)
-    psc = sub.add_parser("scan", parents=[common], help="Scan a folder/repo for secret theft, install hooks, & prompt injection")
-    psc.add_argument("path", nargs="?", default=None, help="Directory to scan (default: current directory)")
+    # scan (pre-flight repo & local AI model supply-chain / GGUF / prompt-injection scanner)
+    psc = sub.add_parser("scan", parents=[common], help="Scan a folder, repo, or local AI model (.gguf/.pt/.pkl) for malware & prompt injection")
+    psc.add_argument("path", nargs="?", default=None, help="Directory or model file to scan (default: current directory)")
+    psc.add_argument("--models", action="store_true", help="Scan all installed local AI model folders (Ollama, LM Studio, HuggingFace, ComfyUI)")
     psc.add_argument("--json", action="store_true")
     psc.set_defaults(func=cmd_scan)
 

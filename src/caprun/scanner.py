@@ -21,6 +21,13 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+from .model_scanner import (
+    MODEL_FILE_EXTS,
+    MODEL_JSON_NAMES,
+    inspect_ollama_models_dir,
+    scan_model_file,
+)
+
 _SKIP_DIRS = frozenset(
     {
         ".git",
@@ -205,19 +212,20 @@ _STANDARD_PY_BUILD_BACKENDS = frozenset(
 
 
 def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
-    """Scan a directory for supply-chain, credential-theft, and hidden prompt-injection risks."""
+    """Scan a directory, repo, or single AI model file (.gguf/.pt/.pkl) for supply-chain & prompt-injection risks."""
     try:
         root = Path(path_str).expanduser().resolve()
     except (OSError, RuntimeError, ValueError) as exc:
         return {"ok": False, "error": f"Invalid path: {exc}"}
-    if not root.is_dir():
-        return {"ok": False, "error": f"Folder does not exist: {root}"}
+    if not root.exists():
+        return {"ok": False, "error": f"Path does not exist: {root}"}
 
     findings: List[Dict[str, Any]] = []
     total_counts: Dict[str, int] = {"high": 0, "medium": 0, "low": 0}
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     scanned_files = 0
     truncated = False
+    model_stats: Dict[str, int] = {"gguf": 0, "ollama_models": 0, "hf_configs": 0, "pickles": 0, "templates": 0}
 
     def _add(sev: str, rule: str, rel: str, line: int, detail: str, excerpt: str = "") -> None:
         nonlocal truncated
@@ -238,6 +246,33 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
         worst_idx = max(range(len(findings)), key=lambda i: sev_rank.get(findings[i]["severity"], 9))
         if sev_rank.get(sev, 9) < sev_rank.get(findings[worst_idx]["severity"], 9):
             findings[worst_idx] = rec
+
+    # Single-file scan support (e.g. `caprun scan model.gguf` or `caprun scan checkpoint.pt`)
+    if root.is_file():
+        scanned_files = 1
+        mst = scan_model_file(root, root.name, _add)
+        model_stats["gguf"] += mst["gguf"]
+        model_stats["hf_configs"] += mst["hf_config"]
+        model_stats["pickles"] += mst["pickle"]
+        model_stats["templates"] += mst["templates"]
+        findings.sort(key=lambda f: (sev_rank.get(f["severity"], 9), f["file"], f["line"]))
+        high_cnt = int(total_counts.get("high", 0))
+        med_cnt = int(total_counts.get("medium", 0))
+        low_cnt = int(total_counts.get("low", 0))
+        risk_level = "high" if high_cnt > 0 else ("medium" if med_cnt > 0 else ("low" if low_cnt > 0 else "clean"))
+        return {
+            "ok": True,
+            "path": str(root),
+            "scanned_files": scanned_files,
+            "model_stats": model_stats,
+            "truncated": truncated,
+            "risk_level": risk_level,
+            "counts": {"high": high_cnt, "medium": med_cnt, "low": low_cnt},
+            "findings": findings,
+        }
+
+    if not root.is_dir():
+        return {"ok": False, "error": f"Folder does not exist: {root}"}
 
     # 1. Check active .git/hooks/* (non-.sample files!) and dangerous .git/config keys (+ relative include.path)
     hooks_dir = root / ".git" / "hooks"
@@ -343,7 +378,17 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
         except OSError:
             pass
 
-    # 3. Walk workspace files (bounded, fast, symlink-safe)
+    # 2b. Ollama local model storage (`manifests/` + `blobs/`)
+    if (root / "manifests").is_dir() and (root / "blobs").is_dir():
+        ost = inspect_ollama_models_dir(root, _add)
+        model_stats["ollama_models"] += ost["manifests"]
+        model_stats["gguf"] += ost["gguf_blobs"]
+        model_stats["templates"] += ost["template_blobs"]
+        scanned_files += ost["manifests"] + ost["gguf_blobs"] + ost["template_blobs"]
+
+    # 3. Walk workspace files (bounded, fast, symlink-safe; allows intra-root HF snapshot symlinks for model files)
+    root_real = os.path.realpath(str(root))
+    seen_model_real = set()
     for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and not (Path(dirpath) / d).is_symlink())
         for fname in sorted(filenames):
@@ -351,11 +396,41 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
                 truncated = True
                 break
             fpath = Path(dirpath) / fname
+            low_name = fname.lower()
+            ext = fpath.suffix.lower()
+
+            is_model_file = (
+                ext in MODEL_FILE_EXTS
+                or low_name in MODEL_JSON_NAMES
+                or low_name == "modelfile"
+                or low_name.startswith("modelfile.")
+            )
+            if is_model_file:
+                if fpath.is_symlink():
+                    try:
+                        m_resolved = os.path.realpath(str(fpath))
+                    except OSError:
+                        continue
+                    if not (m_resolved == root_real or m_resolved.startswith(root_real + os.sep)):
+                        continue
+                    m_target = Path(m_resolved)
+                else:
+                    m_target = fpath
+                    m_resolved = os.path.realpath(str(fpath))
+                if m_resolved not in seen_model_real and m_target.is_file():
+                    seen_model_real.add(m_resolved)
+                    scanned_files += 1
+                    rel = fpath.relative_to(root).as_posix()
+                    mst = scan_model_file(m_target, rel, _add, orig_name=fname)
+                    model_stats["gguf"] += mst["gguf"]
+                    model_stats["hf_configs"] += mst["hf_config"]
+                    model_stats["pickles"] += mst["pickle"]
+                    model_stats["templates"] += mst["templates"]
+                continue
+
             if fpath.is_symlink():
                 continue
             rel = fpath.relative_to(root).as_posix()
-            low_name = fname.lower()
-            ext = fpath.suffix.lower()
 
             is_pkg_json = low_name == "package.json"
             is_caprun_toml = low_name == "caprun.toml"
@@ -637,6 +712,7 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
         "ok": True,
         "path": str(root),
         "scanned_files": scanned_files,
+        "model_stats": model_stats,
         "truncated": truncated,
         "risk_level": risk_level,
         "counts": {"high": high_cnt, "medium": med_cnt, "low": low_cnt},

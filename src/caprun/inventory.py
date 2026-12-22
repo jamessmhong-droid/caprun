@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .model_scanner import scan_model_directories
 from .worker import _chmod_safe, _replace_retry, flock_exclusive, funlock, state_root
 
 IS_MAC = sys.platform == "darwin"
@@ -506,6 +507,34 @@ def open_inventory_folder(key: str) -> Dict[str, Any]:
         return {"ok": True, "key": clean_key, "display_path": _tilde_path(target_dir, home)}
     except Exception as exc:
         return {"ok": False, "error": f"Could not open folder: {exc}"}
+
+
+def scan_inventory_models(key: str = "all") -> Dict[str, Any]:
+    """Statically scan allowlisted local AI model storage folders (GGUF, Ollama, HF, Pickle)."""
+    clean_key = str(key or "all").strip() or "all"
+    home = Path.home()
+    specs = _storage_specs(home)
+    targets: List[Tuple[str, Path]] = []
+    if clean_key == "all":
+        for k, _ko, en, kind, cands in specs:
+            if kind != "models" and k != "torch_cache":
+                continue
+            d = _resolve_first_dir(cands)
+            if d is not None and _is_safe_local_dir(d):
+                targets.append((en, d))
+    else:
+        matched = next((s for s in specs if s[0] == clean_key), None)
+        if matched is None:
+            return {"ok": False, "error": f"Unknown storage key: {clean_key!r}"}
+        k, _ko, en, _kind, cands = matched
+        d = _resolve_first_dir(cands)
+        if d is None or not _is_safe_local_dir(d):
+            return {"ok": False, "error": f"Folder for {clean_key!r} does not exist or is unsafe to scan."}
+        targets.append((en, d))
+
+    res = scan_model_directories(targets)
+    res["key"] = clean_key
+    return res
 
 
 # ---------------------------------------------------------------------------
