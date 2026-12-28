@@ -397,6 +397,69 @@ class TestMCPAndUI(unittest.TestCase):
             worker._classify_agent_proc("/usr/bin/python3", "/usr/bin/python3 -m hermes_cli.main gateway run"),
             ("hermes", "Hermes", "cli"),
         )
+        # Space-in-path scripts must NEVER be misclassified by an ancestor directory name
+        self.assertIsNone(
+            worker._classify_agent_proc(
+                "/usr/bin/python3",
+                "/usr/bin/python3 /Users/dev/claude projects/my-app/server.py",
+            )
+        )
+        self.assertIsNone(
+            worker._classify_agent_proc(
+                "/Users/dev/claude projects/.venv/bin/python",
+                "/Users/dev/claude projects/.venv/bin/python app/worker.py",
+            )
+        )
+        self.assertIsNone(
+            worker._classify_agent_proc(
+                "python3",
+                "/home/dev/claude projects/.venv/bin/python3 /home/dev/claude projects/bot/app.py serve",
+            )
+        )
+        self.assertIsNone(
+            worker._classify_agent_proc(
+                "/usr/bin/node",
+                "/usr/bin/node /Users/dev/gemini projects/web/server.mjs",
+            )
+        )
+        self.assertIsNone(
+            worker._classify_agent_proc(
+                "/usr/bin/node",
+                '/usr/bin/node "/Users/dev/claude projects/web/index.js"',
+            )
+        )
+        self.assertIsNone(
+            worker._classify_agent_proc(
+                "/usr/bin/node",
+                '/usr/bin/node -e "console.log(\'claude\')"',
+            )
+        )
+        # Real agents remain accurately detected (including flags & spaced paths on disk)
+        self.assertEqual(
+            worker._classify_agent_proc("/usr/bin/python3", "/usr/bin/python3 /usr/local/bin/aider src/app.py"),
+            ("aider", "Aider", "cli"),
+        )
+        self.assertEqual(
+            worker._classify_agent_proc(
+                "/usr/bin/node",
+                "/usr/bin/node --max-old-space-size=4096 /opt/lib/@anthropic-ai/claude-code/cli.js",
+            ),
+            ("claude", "Claude Code", "cli"),
+        )
+        with tempfile.TemporaryDirectory(prefix="caprun-spacepath-", ignore_cleanup_errors=True) as stmp:
+            spaced_app = Path(stmp) / "claude projects" / "app" / "server.py"
+            spaced_app.parent.mkdir(parents=True)
+            spaced_app.write_text("print('ok')\n", encoding="utf-8")
+            self.assertIsNone(
+                worker._classify_agent_proc("/usr/bin/python3", f"/usr/bin/python3 {spaced_app} serve")
+            )
+            spaced_aider = Path(stmp) / "my space dir" / "aider"
+            spaced_aider.parent.mkdir(parents=True)
+            spaced_aider.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            self.assertEqual(
+                worker._classify_agent_proc("/usr/bin/python3", f"/usr/bin/python3 {spaced_aider} --model foo"),
+                ("aider", "Aider", "cli"),
+            )
         # macOS lsof NFD Korean escape decoding -> NFC
         self.assertEqual(worker._decode_lsof_name(r"\xe1\x84\x86\xe1\x85\xa9\xe1\x84\x83\xe1\x85\xa6\xe1\x86\xaf"), "모델")
 

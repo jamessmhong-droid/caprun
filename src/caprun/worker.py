@@ -1303,6 +1303,9 @@ _JS_AGENT_KEYS = (
 )
 _EXACT_ONLY_AGENT_KEYS = frozenset({"pi", "amp", "roo", "qwen", "goose", "grok", "droid", "kiro"})
 _SHELL_EXES = frozenset({"sh", "bash", "zsh", "fish", "dash", "csh", "tcsh", "cmd", "powershell", "pwsh", "login"})
+_STD_BIN_DIRS = frozenset({"bin", "sbin", "scripts"})
+_PY_SCRIPT_EXTS = (".py", ".pyw")
+_JS_SCRIPT_EXTS = (".js", ".mjs", ".cjs", ".ts", ".tsx")
 _HEAVY_TASK_EXES = frozenset(
     {
         "pytest",
@@ -1368,6 +1371,85 @@ def _matches_agent_token(tok: str, key: str) -> bool:
     return tok.startswith(f"{key}-") or tok.startswith(f"{key}.")
 
 
+def _is_path_like_token(tok: str) -> bool:
+    return tok.startswith(("/", "~", "./", "../")) or (
+        len(tok) >= 3 and tok[1] == ":" and tok[2] in ("/", "\\")
+    )
+
+
+def _strip_leading_exe(comm: str, args: str, base: str) -> str:
+    """Strip the leading executable from ps args, even when the executable path contains spaces."""
+    args_s = args.strip()
+    comm_s = comm.strip()
+    if not args_s:
+        return ""
+    if args_s[0] in ('"', "'"):
+        idx = args_s.find(args_s[0], 1)
+        if idx > 0:
+            return args_s[idx + 1 :].strip()
+    if comm_s:
+        if args_s == comm_s:
+            return ""
+        if args_s.startswith(comm_s) and len(args_s) > len(comm_s) and args_s[len(comm_s)].isspace():
+            return args_s[len(comm_s) :].strip()
+    if _is_path_like_token(args_s):
+        for seen_ws, m in enumerate(re.finditer(r"\s+", args_s)):
+            if seen_ws >= 8:
+                break
+            if _strip_exe_name(args_s[: m.start()]) == base:
+                return args_s[m.end() :].strip()
+    sp = args_s.split(None, 1)
+    return sp[1].strip() if len(sp) > 1 else ""
+
+
+def _pop_first_arg(text: str) -> Tuple[str, str]:
+    s = text.strip()
+    if not s:
+        return ("", "")
+    if s[0] in ('"', "'"):
+        idx = s.find(s[0], 1)
+        if idx > 0:
+            return (s[1:idx], s[idx + 1 :].strip())
+    sp = s.split(None, 1)
+    return (sp[0], sp[1].strip() if len(sp) > 1 else "")
+
+
+def _extract_script_path(rest: str, *, exts: Tuple[str, ...]) -> str:
+    """Extract the target script path from unquoted ps args without splitting spaced directory names."""
+    s = rest.strip()
+    if not s:
+        return ""
+    if s[0] in ('"', "'"):
+        idx = s.find(s[0], 1)
+        if idx > 0:
+            return s[1:idx]
+    toks = s.split()
+    t0 = toks[0]
+    if not _is_path_like_token(t0):
+        return t0
+    for k in range(min(len(toks), 8), 0, -1):
+        cand = " ".join(toks[:k])
+        check_p = os.path.expanduser(cand) if cand.startswith("~") else cand
+        try:
+            if os.path.isfile(check_p):
+                return cand
+        except OSError:
+            pass
+    t0_norm = t0.replace("\\", "/")
+    if t0_norm.lower().endswith(exts):
+        return t0
+    parent_dir = t0_norm.rsplit("/", 1)[0].rsplit("/", 1)[-1].lower() if "/" in t0_norm else ""
+    if parent_dir not in _STD_BIN_DIRS:
+        for k in range(2, min(len(toks), 6) + 1):
+            tk = toks[k - 1]
+            if tk.startswith(("-", "/", "~", "./", "../", "http://", "https://")):
+                break
+            cand = " ".join(toks[:k])
+            if cand.replace("\\", "/").lower().endswith(exts):
+                return cand
+    return t0
+
+
 def _classify_agent_proc(
     comm: str,
     args: str,
@@ -1428,16 +1510,28 @@ def _classify_agent_proc(
 
     # JS/TS CLI launchers (`node /path/to/gemini ...`, `node .../openclaw ...`, `node .../@mariozechner/pi-coding-agent`)
     if base in ("node", "nodejs", "bun", "deno"):
-        rest = args.strip()
-        if rest.startswith(comm.strip()):
-            rest = rest[len(comm.strip()) :].strip()
-        else:
-            sp = rest.split(None, 1)
-            rest = sp[1] if len(sp) > 1 else ""
-        for tok in rest.split()[:3]:
-            if tok.startswith("-"):
+        rest = _strip_leading_exe(comm, args, base)
+        hops = 0
+        while rest and hops < 12:
+            hops += 1
+            tok, after = _pop_first_arg(rest)
+            if not tok:
+                break
+            if tok == "--":
+                rest = after
+                break
+            if tok in ("-e", "--eval", "-p", "--print"):
+                return None
+            if tok in ("-r", "--require", "--import", "--loader", "-C", "--conditions", "--env-file"):
+                _, rest = _pop_first_arg(after)
                 continue
-            tok_clean = tok.strip("\"'").replace("\\", "/")
+            if tok.startswith("-"):
+                rest = after
+                continue
+            break
+        script_tok = _extract_script_path(rest, exts=_JS_SCRIPT_EXTS)
+        if script_tok:
+            tok_clean = script_tok.strip("\"'").replace("\\", "/")
             tb = _strip_exe_name(tok_clean)
             for key in _JS_AGENT_KEYS:
                 if _matches_agent_token(tb, key):
@@ -1458,38 +1552,46 @@ def _classify_agent_proc(
                 if needle in tlow:
                     _, label = _DETECT_AGENT_META[key]
                     return (key, label, "cli")
-            break
 
     # Python script or module launchers (`python3 /path/to/aider`, `python3 -m hermes_cli.main ...`)
     if base in ("python", "python3") or re.fullmatch(r"python3\.\d+", base):
-        toks = args.split()
-        i = 1
-        while i < min(len(toks), 8):
-            tok = toks[i]
-            if tok == "-m" and i + 1 < len(toks):
-                mod = toks[i + 1].lower()
+        rest = _strip_leading_exe(comm, args, base)
+        hops = 0
+        while rest and hops < 12:
+            hops += 1
+            tok, after = _pop_first_arg(rest)
+            if not tok:
+                break
+            if tok == "--":
+                rest = after
+                break
+            if tok == "-m":
+                mod_tok, _ = _pop_first_arg(after)
+                mod = mod_tok.lower()
                 if mod.startswith("hermes_cli"):
                     return ("hermes", "Hermes", "cli")
                 if mod == "aider" or mod.startswith("aider."):
                     return ("aider", "Aider", "cli")
                 if mod.startswith("openclaw"):
                     return ("openclaw", "OpenClaw", "cli")
-                break
-            if tok in ("-c", "-W", "-X") and i + 1 < len(toks):
-                if tok == "-c":
-                    break
-                i += 2
+                return None
+            if tok == "-c":
+                return None
+            if tok in ("-W", "-X", "--check-hash-based-pycs"):
+                _, rest = _pop_first_arg(after)
                 continue
             if tok.startswith("-"):
-                i += 1
+                rest = after
                 continue
+            break
+        script_tok = _extract_script_path(rest, exts=_PY_SCRIPT_EXTS)
+        if script_tok:
             # Direct script path: match ONLY the script filename basename (never directory names!)
-            sb = _strip_exe_name(tok.strip("\"'"))
+            sb = _strip_exe_name(script_tok.strip("\"'").replace("\\", "/"))
             for key in _CLI_AGENT_KEYS:
                 if _matches_agent_token(sb, key):
                     _, label = _DETECT_AGENT_META[key]
                     return (key, label, "cli")
-            break
     return None
 
 
@@ -2712,7 +2814,10 @@ _LIVE_EXFIL_CMD_RULES: Tuple[Tuple[str, str, Any], ...] = (
     (
         "secret_exfil",
         "Piping environment variables or .env to network tool",
-        re.compile(r"\b(?:printenv|env|cat\s+[^\n]*\.env(?:\.\w+)?)\b[^|\n]*\|[^|\n]*\b(?:curl|wget|nc|ncat|python3?|node)\b", re.I),
+        re.compile(
+            r"(?:^|[;&|(\s'\"])(?:printenv(?:\s+[A-Za-z0-9_]+)?|env(?:\s+-[0u])?|cat\s+(?:(?!\\012)[^;&|\n]){0,120}\.env(?:\.\w+)?)\s*\|(?!\|)(?:(?!\\012)[^;&\n]){0,160}\b(?:curl|wget|nc|ncat|python3?|node)\b",
+            re.I,
+        ),
     ),
     (
         "suspicious_cmd",
@@ -2722,7 +2827,7 @@ _LIVE_EXFIL_CMD_RULES: Tuple[Tuple[str, str, Any], ...] = (
     (
         "suspicious_cmd",
         "Interactive reverse shell (/dev/tcp or nc -e)",
-        re.compile(r"(?:/dev/tcp/\d|nc(?:at)?\s+[^\n]*\s-e\s)", re.I),
+        re.compile(r"(?:/dev/tcp/\d|\bnc(?:at)?\s+(?:(?:(?!\\012)[^;&|\n]){0,160}\s)?-e\s)", re.I),
     ),
     (
         "egress_blocked",
@@ -5506,6 +5611,40 @@ def _ingest_hook_security_events(root: Path, conn: sqlite3.Connection) -> None:
         _unlink_quiet(tmp_take)
 
 
+def _is_benign_own_keychain_lookup(
+    ag: Dict[str, Any],
+    pinfo: Dict[str, Any],
+    procs: Dict[int, Dict[str, Any]],
+) -> bool:
+    """Return True ONLY for narrow, direct native Keychain self-auth calls (Claude Code or gh CLI)."""
+    args_s = str(pinfo.get("args") or "").strip()
+    if not re.match(r"^(?:/usr/bin/)?security\s+find-generic-password\b", args_s):
+        return False
+    if any(ch in args_s for ch in (";", "|", "&", "`", "$", "<", ">", "\n", "\r")):
+        return False
+    if len(re.findall(r"(?:^|\s)-s(?:\s|$)", args_s)) != 1:
+        return False
+    base = _strip_exe_name(str(pinfo.get("comm") or ""))
+    ppid = int(pinfo.get("ppid") or 0)
+    parent_base = _strip_exe_name(str((procs.get(ppid) or {}).get("comm") or ""))
+    if (
+        str(ag.get("agent_name") or "") == "claude"
+        and base == "security"
+        and ppid == int(ag.get("pid") or 0)
+        and re.search(
+            r'(?:^|\s)-s\s+["\']?Claude Code(?:-credentials(?:-[0-9a-f]{4,16})?)?["\']?(?:\s+-[A-Za-z]|\s*$)',
+            args_s,
+        )
+    ):
+        return True
+    if ((base == "security" and parent_base == "gh") or base == "gh") and re.search(
+        r'(?:^|\s)-s\s+["\']?gh:[A-Za-z0-9._-]+["\']?(?:\s+-[A-Za-z]|\s*$)',
+        args_s,
+    ):
+        return True
+    return False
+
+
 def detect_live_security_alerts(
     root: Path,
     conn: sqlite3.Connection,
@@ -5613,6 +5752,8 @@ def detect_live_security_alerts(
         for cat, desc, pat in _LIVE_EXFIL_CMD_RULES:
             m = pat.search(args_s)
             if m:
+                if cat == "secret_read" and _is_benign_own_keychain_lookup(ag, pinfo, procs):
+                    continue
                 _emit_live(
                     ag=ag,
                     pid_i=cpid,
