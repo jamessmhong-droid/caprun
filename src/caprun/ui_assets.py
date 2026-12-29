@@ -2765,6 +2765,9 @@ UI_HTML = r"""<!DOCTYPE html>
   let inventoryLoading = false;
   let modelScanResult = null;
   let modelScanLoading = false;
+  let extScanResult = null;
+  let extScanLoading = false;
+  let scanAuditCode = false;
   let confirmCleanupIdle = false;
   let confirmCleanupSnapshot = null;
   let cleanupIdleInFlight = "";
@@ -3209,6 +3212,35 @@ UI_HTML = r"""<!DOCTYPE html>
         showToast(String(e), true);
       } finally {
         modelScanLoading = false;
+        if (latestPayload) renderAll(latestPayload);
+        else renderInventory([], []);
+      }
+    });
+  }
+
+  async function scanExtensionsUi(btn) {
+    if (READ_ONLY || !SESSION_TOKEN || extScanLoading) return;
+    extScanLoading = true;
+    await withInstantFeedback(btn, lang === "ko" ? "⏳ 확장팩 검사 중..." : "⏳ Scanning extensions...", async () => {
+      try {
+        const res = await postAction("/api/action/scan_extensions", {});
+        extScanResult = res;
+        if (!res.ok) {
+          showToast(res.error || "Extension scan failed", true);
+        } else {
+          const hc = Number((res.counts && res.counts.high) || 0);
+          const mc = Number((res.counts && res.counts.medium) || 0);
+          if (hc > 0 || mc > 0) {
+            showToast(lang === "ko" ? ("🚨 위험한 IDE 확장팩 패턴 " + (hc + mc) + "건 발견! 아래 결과를 확인하세요") : ("🚨 Found " + (hc + mc) + " suspicious IDE extension pattern(s)!"), true);
+          } else {
+            showToast(lang === "ko" ? "🧩 IDE 확장팩 보안 검사 완료 — 감지된 위험 패턴 없음" : "🧩 IDE extension scan complete — no threat patterns detected", false);
+          }
+        }
+      } catch (e) {
+        extScanResult = { ok: false, error: String(e) };
+        showToast(String(e), true);
+      } finally {
+        extScanLoading = false;
         if (latestPayload) renderAll(latestPayload);
         else renderInventory([], []);
       }
@@ -4798,6 +4830,26 @@ UI_HTML = r"""<!DOCTYPE html>
     });
     left.appendChild(netSel);
 
+    const strictB = el("button", "btn btn-xs btn-ghost hidden", "");
+    strictB.type = "button";
+    strictB.addEventListener("click", async () => {
+      if (READ_ONLY || !SESSION_TOKEN) return;
+      const tgt = activeShieldTarget((latestPayload && latestPayload.targets) || {});
+      const curSec = (latestPayload && latestPayload.targets && latestPayload.targets[tgt] && latestPayload.targets[tgt].security) || {};
+      const nextStrict = !Boolean(curSec.strict_allowlist);
+      strictB.disabled = true;
+      try {
+        const res = await postAction("/api/action/shield_policy", { target: tgt, strict_allowlist: nextStrict });
+        if (!res.ok) showToast(res.error || "Strict allowlist update failed", true);
+        else showToast(tgt + (nextStrict ? (lang === "ko" ? " 기본 도메인 차단 ON" : " Strict Allowlist ON") : (lang === "ko" ? " 기본 도메인 허용" : " Default Allowlist ON")), false);
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        strictB.disabled = false;
+      }
+    });
+    left.appendChild(strictB);
+
     const sDemoB = el("button", "btn btn-xs btn-ok", "");
     sDemoB.type = "button";
     sDemoB.addEventListener("click", async () => {
@@ -4843,7 +4895,7 @@ UI_HTML = r"""<!DOCTYPE html>
     right.appendChild(scanB);
     right.appendChild(clrB);
     bar.replaceChildren(left, right);
-    shieldToolbarEls = { bar, enfPill, netSel, netOpts, sDemoB, scanB, clrB };
+    shieldToolbarEls = { bar, enfPill, netSel, netOpts, strictB, sDemoB, scanB, clrB };
     return shieldToolbarEls;
   }
 
@@ -4854,7 +4906,7 @@ UI_HTML = r"""<!DOCTYPE html>
     scanLoading = true;
     renderRepoScanPanel();
     try {
-      scanResult = await postAction("/api/action/scan_repo", { path: clean });
+      scanResult = await postAction("/api/action/scan_repo", { path: clean, audit: scanAuditCode });
     } catch (e) {
       scanResult = { ok: false, error: String(e) };
     } finally {
@@ -4914,6 +4966,21 @@ UI_HTML = r"""<!DOCTYPE html>
     goB.disabled = scanLoading;
     goB.addEventListener("click", () => runRepoScan(pIn.value));
     row.appendChild(goB);
+
+    const auditB = el("button", "btn btn-xs " + (scanAuditCode ? "btn-ok" : "btn-ghost"),
+      lang === "ko"
+        ? ("🛡️ 코드 취약점 감사: " + (scanAuditCode ? "ON" : "OFF"))
+        : ("🛡️ Code Audit: " + (scanAuditCode ? "ON" : "OFF"))
+    );
+    auditB.type = "button";
+    auditB.title = lang === "ko"
+      ? "인증 우회·하드코딩 시크릿·TLS 비활성화·SQLi/명령어 인젝션 정적 감사(--audit)"
+      : "Static security audit for hardcoded secrets, auth bypass, disabled TLS, and SQL/command injection (--audit)";
+    auditB.addEventListener("click", () => {
+      scanAuditCode = !scanAuditCode;
+      renderRepoScanPanel();
+    });
+    row.appendChild(auditB);
 
     const clB = el("button", "btn btn-xs btn-ghost", t("closeBtn"));
     clB.type = "button";
@@ -4993,6 +5060,15 @@ UI_HTML = r"""<!DOCTYPE html>
 
     const hideMut = READ_ONLY || !SESSION_TOKEN;
     tb.netSel.classList.toggle("hidden", hideMut);
+    const isStrict = Boolean(activeSec.strict_allowlist);
+    tb.strictB.className = "btn btn-xs " + (isStrict ? "btn-ok" : "btn-ghost");
+    tb.strictB.textContent = lang === "ko"
+      ? (isStrict ? "🔒 기본 도메인 차단 ON" : "🔓 기본 도메인 차단 OFF")
+      : (isStrict ? "🔒 No Default Hosts ON" : "🔓 No Default Hosts OFF");
+    tb.strictB.title = lang === "ko"
+      ? "켜면 github.com·pypi.org 등 기본 허용 도메인도 모두 차단하고 명시한 호스트만 허용합니다"
+      : "When ON, blocks built-in defaults (github.com, pypi.org, etc.) and allows ONLY explicitly configured hosts";
+    tb.strictB.classList.toggle("hidden", hideMut || curPol !== "allowlist");
     tb.sDemoB.classList.toggle("hidden", hideMut);
     tb.scanB.classList.toggle("hidden", hideMut);
     tb.clrB.classList.toggle("hidden", hideMut);
@@ -6190,13 +6266,23 @@ UI_HTML = r"""<!DOCTYPE html>
     const stHead = el("div", "inv-sub-head");
     stHead.appendChild(el("div", "sub-group-label", isKo ? "AI 모델 · 캐시 디스크 용량" : "AI Model & Cache Disk Space"));
     const hasModelDirs = storage.some(st => st.kind === "models" || st.key === "torch_cache");
-    if (!hideMut && hasModelDirs) {
-      const scanAllB = el("button", "btn btn-xs btn-ok", isKo ? "🛡️ 내 모델 안전 검사 (GGUF·Ollama·HF)" : "🛡️ Scan My Models (GGUF·Ollama·HF)");
-      scanAllB.type = "button";
-      scanAllB.disabled = modelScanLoading;
-      scanAllB.title = isKo ? "GGUF 챗 템플릿 오염 · 텐서 후미 바이트 스틸러 · Pickle · auto_map 정적 검사" : "Static scan for GGUF chat_template poisoning, trailing-byte malware, Pickle, and auto_map";
-      scanAllB.addEventListener("click", () => scanInventoryModelsUi("all", scanAllB));
-      stHead.appendChild(scanAllB);
+    if (!hideMut) {
+      const scanBtns = el("div", "toolbar-group");
+      if (hasModelDirs) {
+        const scanAllB = el("button", "btn btn-xs btn-ok", isKo ? "🛡️ 내 모델 안전 검사 (GGUF·Ollama·HF)" : "🛡️ Scan My Models (GGUF·Ollama·HF)");
+        scanAllB.type = "button";
+        scanAllB.disabled = modelScanLoading;
+        scanAllB.title = isKo ? "GGUF 챗 템플릿 오염 · 텐서 후미 바이트 스틸러 · Pickle · auto_map 정적 검사" : "Static scan for GGUF chat_template poisoning, trailing-byte malware, Pickle, and auto_map";
+        scanAllB.addEventListener("click", () => scanInventoryModelsUi("all", scanAllB));
+        scanBtns.appendChild(scanAllB);
+      }
+      const extScanB = el("button", "btn btn-xs btn-ghost", isKo ? "🧩 IDE 확장팩 검사" : "🧩 Scan IDE Extensions");
+      extScanB.type = "button";
+      extScanB.disabled = extScanLoading;
+      extScanB.title = isKo ? "VS Code·Cursor·Windsurf·Trae 확장팩의 파일 열람 탈취·지갑 스틸러·0px 트래커 정적 검사" : "Static scan of VS Code/Cursor/Windsurf/Trae extensions for file exfil, wallet stealers, and hidden trackers";
+      extScanB.addEventListener("click", () => scanExtensionsUi(extScanB));
+      scanBtns.appendChild(extScanB);
+      stHead.appendChild(scanBtns);
     }
     body.appendChild(stHead);
     if (!storage.length) {
@@ -6275,6 +6361,44 @@ UI_HTML = r"""<!DOCTYPE html>
           : "Checked GGUF chat_template, trailing-byte executables past last tensor, HF auto_map, and Pickle opcodes statically. Never run shell commands suggested by untrusted models."));
       }
       body.appendChild(mBox);
+    }
+
+    if (extScanResult) {
+      const er = extScanResult;
+      const ec = er.counts || {};
+      const eRisk = Boolean(er.ok && ((ec.high || 0) > 0 || (ec.medium || 0) > 0));
+      const eBox = el("div", "inv-model-scan-box" + (eRisk ? " danger" : ""));
+      const eHead = el("div", "inv-model-scan-head");
+      const extCnt = Number(er.scanned_extensions || 0);
+      const eStat = " (" + extCnt + (isKo ? "개 확장팩 · " : " ext · ") + Number(er.scanned_files || 0) + (isKo ? "개 파일)" : " files)");
+      const eHeadLbl = !er.ok
+        ? ("⚠️ " + (er.error || "Extension scan failed"))
+        : (eRisk
+          ? (isKo ? ("🚨 의심 IDE 확장팩 패턴 발견" + eStat + " — HIGH " + (ec.high || 0) + " · MED " + (ec.medium || 0)) : ("🚨 Suspicious IDE Extension Patterns" + eStat + " — HIGH " + (ec.high || 0) + " · MED " + (ec.medium || 0)))
+          : (isKo ? ("✓ IDE 확장팩 보안 검사 완료" + eStat + " — 감지된 위험 패턴 없음") : ("✓ IDE Extension Scan Complete" + eStat + " — no threat patterns detected")));
+      eHead.appendChild(el("span", "", eHeadLbl));
+      const clE = el("button", "btn btn-xs btn-ghost", t("closeBtn"));
+      clE.type = "button";
+      clE.addEventListener("click", () => { extScanResult = null; renderInventory(detectedEntries, llmEntries); });
+      eHead.appendChild(clE);
+      eBox.appendChild(eHead);
+      if (er.ok && (er.findings || []).length) {
+        for (const f of er.findings.slice(0, 10)) {
+          const fc = el("div", "scan-finding " + (f.severity || "low"));
+          fc.appendChild(el("strong", "", "[" + String(f.severity || "").toUpperCase() + "] " + f.file + " · " + f.rule));
+          fc.appendChild(el("div", "", f.detail));
+          if (f.excerpt) fc.appendChild(el("div", "sec-cmd", f.excerpt));
+          eBox.appendChild(fc);
+        }
+        eBox.appendChild(el("div", "inv-model-tip", isKo
+          ? "💡 대응 방법: 의심 확장팩은 즉시 삭제하고, 해당 IDE에서 열었던 `.env`·AWS·DB·API 키 및 지갑 시드를 즉시 교체(Rotation)하세요."
+          : "💡 Mitigation: Uninstall flagged extensions immediately and rotate any `.env`, cloud/API keys, or wallet credentials opened in that IDE."));
+      } else if (er.ok) {
+        eBox.appendChild(el("div", "inv-model-tip", isKo
+          ? "VS Code · Cursor · Windsurf · Trae · Antigravity 확장팩의 파일 열람 탈취·지갑 스틸러·0px 트래커·C2 도메인 정적 검사 결과입니다."
+          : "Statically scanned VS Code, Cursor, Windsurf, Trae, and Antigravity extensions for file-open exfil, wallet stealers, hidden trackers, and C2 hosts."));
+      }
+      body.appendChild(eBox);
     }
 
     // Friendly 1-click desktop app icon nudge if not yet installed

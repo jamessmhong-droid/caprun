@@ -213,8 +213,20 @@ def get_shield_policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "docker_image": "",
             "allow_hosts": [],
             "extra_deny_paths": [],
+            "strict_allowlist": None,
+            "isolate_no_gpu": None,
         }
     enabled = bool(raw["enabled"]) if "enabled" in raw and raw["enabled"] is not None else None
+    strict_allowlist = (
+        bool(raw["strict_allowlist"])
+        if "strict_allowlist" in raw and raw["strict_allowlist"] is not None
+        else None
+    )
+    isolate_no_gpu = (
+        bool(raw["isolate_no_gpu"])
+        if "isolate_no_gpu" in raw and raw["isolate_no_gpu"] is not None
+        else None
+    )
     net_raw = str(raw.get("net") or "").strip().lower()
     net = net_raw if net_raw in ("monitor", "allowlist", "off", "open") else None
     iso_raw = str(raw.get("isolate") or "").strip().lower()
@@ -237,6 +249,8 @@ def get_shield_policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "docker_image": docker_img,
         "allow_hosts": allow_hosts,
         "extra_deny_paths": extra_deny,
+        "strict_allowlist": strict_allowlist,
+        "isolate_no_gpu": isolate_no_gpu,
     }
 
 

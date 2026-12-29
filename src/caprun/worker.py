@@ -48,7 +48,7 @@ else:
     import fcntl
 
 WORKER_PROTOCOL_VERSION = 4
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DISPATCH_IDLE_GRACE_S = 20.0
 STARVATION_HEAD_WAIT_S = 30.0
 DEFAULT_RAM_RESERVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety headroom
@@ -1486,6 +1486,8 @@ def _classify_agent_proc(
         return ("windsurf", "Windsurf", "desktop")
     if base == "kiro" and (".app/contents/macos/" in c_low or IS_WINDOWS):
         return ("kiro", "Kiro", "desktop")
+    if base == "trae" and (".app/contents/macos/" in c_low or IS_WINDOWS):
+        return ("trae", "Trae", "desktop")
     if base == "hermes" and ".app/contents/macos/" in c_low:
         return ("hermes", "Hermes App", "desktop")
 
@@ -2477,6 +2479,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     extra_deny_paths_json TEXT NOT NULL DEFAULT '[]',
     isolate_mode TEXT NOT NULL DEFAULT 'host',
     container_image TEXT NOT NULL DEFAULT '',
+    strict_allowlist INTEGER NOT NULL DEFAULT 0,
+    isolate_no_gpu INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL
@@ -2550,6 +2554,8 @@ MIGRATE_V2_COLUMNS = [
     ("extra_deny_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("isolate_mode", "TEXT NOT NULL DEFAULT 'host'"),
     ("container_image", "TEXT NOT NULL DEFAULT ''"),
+    ("strict_allowlist", "INTEGER NOT NULL DEFAULT 0"),
+    ("isolate_no_gpu", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -2746,6 +2752,14 @@ _SENSITIVE_HOME_REL_COMMON: Tuple[str, ...] = (
     ".gemini",
     ".orbstack",
     ".colima",
+    ".solana",
+    ".ethereum",
+    ".electrum",
+    ".bitcoin",
+    ".config/solana",
+    ".config/Exodus",
+    ".config/Ledger Live",
+    ".config/Electrum",
 )
 
 _SENSITIVE_HOME_REL_MAC: Tuple[str, ...] = (
@@ -2756,6 +2770,11 @@ _SENSITIVE_HOME_REL_MAC: Tuple[str, ...] = (
     "Library/Application Support/Arc",
     "Library/Application Support/BraveSoftware",
     "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Exodus",
+    "Library/Application Support/Ledger Live",
+    "Library/Application Support/Electrum",
+    "Library/Application Support/MetaMask",
+    "Library/Application Support/Phantom",
 )
 
 _SENSITIVE_HOME_REL_LINUX: Tuple[str, ...] = (
@@ -2765,6 +2784,7 @@ _SENSITIVE_HOME_REL_LINUX: Tuple[str, ...] = (
     ".config/microsoft-edge",
     ".mozilla",
     ".pki",
+    ".local/share/Exodus",
 )
 
 _SENSITIVE_HOME_REL_WIN: Tuple[str, ...] = (
@@ -2772,6 +2792,10 @@ _SENSITIVE_HOME_REL_WIN: Tuple[str, ...] = (
     "AppData/Local/Microsoft/Edge/User Data",
     "AppData/Local/BraveSoftware/Brave-Browser/User Data",
     "AppData/Roaming/Mozilla/Firefox",
+    "AppData/Roaming/Exodus",
+    "AppData/Roaming/Electrum",
+    "AppData/Roaming/Ledger Live",
+    "AppData/Roaming/Ethereum",
 )
 
 _SENSITIVE_PATH_MARKERS: Tuple[str, ...] = (
@@ -2793,6 +2817,11 @@ _SENSITIVE_PATH_MARKERS: Tuple[str, ...] = (
     "/login data",
     "\\login data",
     "/cookies",
+    "/.solana",
+    "/.ethereum",
+    "/.electrum",
+    "/.bitcoin",
+    "/exodus",
 )
 
 _LIVE_EXFIL_CMD_RULES: Tuple[Tuple[str, str, Any], ...] = (
@@ -2828,6 +2857,26 @@ _LIVE_EXFIL_CMD_RULES: Tuple[Tuple[str, str, Any], ...] = (
         "suspicious_cmd",
         "Interactive reverse shell (/dev/tcp or nc -e)",
         re.compile(r"(?:/dev/tcp/\d|\bnc(?:at)?\s+(?:(?:(?!\\012)[^;&|\n]){0,160}\s)?-e\s)", re.I),
+    ),
+    (
+        "secret_read",
+        "Reading cryptocurrency wallet keystore or seed file",
+        re.compile(
+            r"(?:~|\$HOME|/Users/[^/\s]+|/home/[^/\s]+|C:\\Users\\[^\\\s]+)[/\\]"
+            r"(?:\.solana[/\\]id\.json|\.ethereum[/\\]keystore|\.electrum[/\\]wallets|\.bitcoin[/\\]wallet\.dat|"
+            r"Library/Application Support/(?:Exodus|Ledger Live|Electrum|MetaMask|Phantom))|exodus\.wallet",
+            re.I,
+        ),
+    ),
+    (
+        "suspicious_cmd",
+        "Cryptocurrency miner or Stratum pool activity",
+        re.compile(
+            r"(?:stratum(?:\+tcp|\+ssl|\+tls|2\+tcp|2\+ssl)://|"
+            r"\b(?:xmrig|t-rex|lolminer|nbminer|gminer|phoenixminer|ethminer|cpuminer|minerd|cgminer|bfgminer|bzminer|rigel)(?:\.exe)?\b(?:\s+-[a-zA-Z-]|\s+--)|"
+            r"\b--donate-level\b)",
+            re.I,
+        ),
     ),
     (
         "egress_blocked",
@@ -3007,13 +3056,14 @@ def _is_exfil_destination(host: str, path: str = "") -> Optional[str]:
     return None
 
 
-def _is_host_allowlisted(host: str, allow_hosts: Sequence[str]) -> bool:
+def _is_host_allowlisted(host: str, allow_hosts: Sequence[str], *, include_defaults: bool = True) -> bool:
     h = host.strip().lower().rstrip(".")
     if not h:
         return False
-    for pat in _DEFAULT_ALLOW_HOSTS:
-        if _host_matches_suffix(h, pat):
-            return True
+    if include_defaults:
+        for pat in _DEFAULT_ALLOW_HOSTS:
+            if _host_matches_suffix(h, pat):
+                return True
     for pat in allow_hosts or ():
         p = str(pat or "").strip().lower().rstrip(".")
         if not p:
@@ -3651,7 +3701,7 @@ def log_security_event(
 
 def get_shield_config(conn: sqlite3.Connection) -> Dict[str, Any]:
     rows = conn.execute(
-        "SELECT key, value FROM meta WHERE key IN ('shield_net_policy', 'shield_allow_hosts', 'shield_enabled')"
+        "SELECT key, value FROM meta WHERE key IN ('shield_net_policy', 'shield_allow_hosts', 'shield_enabled', 'shield_strict_allowlist', 'shield_isolate_no_gpu')"
     ).fetchall()
     kv = {str(r["key"]): str(r["value"]) for r in rows}
     net_pol = kv.get("shield_net_policy", "monitor").strip().lower()
@@ -3666,10 +3716,14 @@ def get_shield_config(conn: sqlite3.Connection) -> Dict[str, Any]:
         except ValueError:
             pass
     enabled = kv.get("shield_enabled", "1") != "0"
+    strict_allowlist = kv.get("shield_strict_allowlist", "0") == "1"
+    isolate_no_gpu = kv.get("shield_isolate_no_gpu", "0") == "1"
     return {
         "enabled": enabled,
         "net_policy": net_pol,
         "allow_hosts": allow_hosts,
+        "strict_allowlist": strict_allowlist,
+        "isolate_no_gpu": isolate_no_gpu,
     }
 
 
@@ -4826,6 +4880,7 @@ class _EgressGuardProxy:
         bind_host: str = "127.0.0.1",
         proxy_auth_token: str = "",
         max_llm_rpm: int = 0,
+        strict_allowlist: bool = False,
     ) -> None:
         self.root = root
         self.job_id = job_id
@@ -4833,6 +4888,7 @@ class _EgressGuardProxy:
         self.command_display = command_display
         self.net_policy = net_policy
         self.allow_hosts = list(allow_hosts or ())
+        self.strict_allowlist = bool(strict_allowlist)
         self.fallback_pid_fn = fallback_pid_fn
         self.proxy_auth_token = proxy_auth_token
         self.max_llm_rpm = max(0, int(max_llm_rpm or 0))
@@ -5009,7 +5065,11 @@ class _EgressGuardProxy:
         sec_host = _scan_text_for_secrets(clean_h, allow_api_keys=False)
         if sec_host:
             return (False, "secret_exfil", f"Leaked {sec_host[0]} ({sec_host[1]}) in destination hostname")
-        if self.net_policy == "allowlist" and not _is_host_allowlisted(clean_h, self.allow_hosts):
+        if self.net_policy == "allowlist" and not _is_host_allowlisted(
+            clean_h, self.allow_hosts, include_defaults=(not self.strict_allowlist)
+        ):
+            if self.strict_allowlist:
+                return (False, "egress_blocked", f"Host '{clean_h}' is not in strict allowlist (--strict-allowlist / no default hosts)")
             return (False, "egress_blocked", f"Host '{clean_h}' is not in allowlist (--net allowlist)")
         return (True, "", "")
 
@@ -5611,6 +5671,119 @@ def _ingest_hook_security_events(root: Path, conn: sqlite3.Connection) -> None:
         _unlink_quiet(tmp_take)
 
 
+_SSH_ARG_OPTS_W = frozenset({"b", "B", "c", "D", "E", "e", "F", "I", "i", "J", "L", "l", "m", "M", "O", "o", "p", "Q", "R", "S", "W", "w"})
+_WRAPPER_EXES_W = frozenset({"env", "time", "nohup", "nice"})
+
+
+def _detect_ssh_tunnel_tokens(argv: Sequence[str]) -> Optional[str]:
+    """Detect SSH reverse/dynamic/stdio tunnels (-R/-D/-W/RemoteForward/DynamicForward) and chisel/frpc."""
+    if not argv:
+        return None
+    idx = 0
+    n = len(argv)
+    while idx < n:
+        tok = str(argv[idx])
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            idx += 1
+            continue
+        b = _strip_exe_name(tok)
+        if b in _WRAPPER_EXES_W:
+            idx += 1
+            continue
+        if b == "timeout":
+            idx += 1
+            while idx < n and str(argv[idx]).startswith("-"):
+                idx += 1
+            if idx < n:
+                idx += 1
+            continue
+        break
+    if idx >= n:
+        return None
+    exe = _strip_exe_name(str(argv[idx]))
+    rest = list(argv[idx + 1 :])
+    if exe == "frpc":
+        return "frpc reverse tunnel"
+    if exe == "chisel":
+        if "client" in rest and any(str(t).startswith("R:") for t in rest):
+            return "chisel reverse tunnel"
+        return None
+    if exe not in ("ssh", "autossh"):
+        return None
+    i = 0
+    rn = len(rest)
+    while i < rn:
+        tok = str(rest[i])
+        if tok == "--":
+            break
+        if not tok.startswith("-") or tok == "-":
+            break
+        if tok in ("-R", "-D", "-W"):
+            return f"ssh {tok}"
+        if tok == "-o":
+            if i + 1 < rn:
+                opt_val = str(rest[i + 1]).strip().lower()
+                if opt_val.startswith("remoteforward"):
+                    return "ssh -o RemoteForward"
+                if opt_val.startswith("dynamicforward"):
+                    return "ssh -o DynamicForward"
+            i += 2
+            continue
+        if len(tok) == 2 and tok[1] in _SSH_ARG_OPTS_W:
+            i += 2
+            continue
+        if not tok.startswith("--") and len(tok) > 2:
+            for pos in range(1, len(tok)):
+                ch = tok[pos]
+                if ch in ("R", "D", "W"):
+                    return f"ssh -{ch}"
+                if ch == "o":
+                    rem = tok[pos + 1 :].strip().lower()
+                    if rem.startswith("remoteforward"):
+                        return "ssh -o RemoteForward"
+                    if rem.startswith("dynamicforward"):
+                        return "ssh -o DynamicForward"
+                    break
+                if ch in _SSH_ARG_OPTS_W:
+                    break
+        i += 1
+    return None
+
+
+def _detect_ssh_tunnel_cmd(args_s: str) -> Optional[str]:
+    """Check raw process cmdline (including shell `-c` wrappers) for reverse/dynamic SSH tunnels."""
+    if not args_s:
+        return None
+    # Fast pre-check to avoid parsing overhead on unrelated commands
+    low = args_s.lower()
+    if "ssh" not in low and "chisel" not in low and "frpc" not in low:
+        return None
+    # Unwrap common `sh/bash/zsh -c "<inner>"` invocations
+    try:
+        top_toks = shlex.split(args_s, posix=True)
+    except ValueError:
+        top_toks = args_s.split()
+    candidates: List[str] = [args_s]
+    if len(top_toks) >= 3 and _strip_exe_name(top_toks[0]) in ("sh", "bash", "zsh", "dash", "ksh"):
+        for ti, tv in enumerate(top_toks[1:-1], 1):
+            if tv in ("-c", "-lc"):
+                candidates.append(top_toks[ti + 1])
+                break
+    for cand in candidates:
+        for seg in re.split(r"(?:&&|\|\||[;|\n]|\\012)", cand):
+            seg_s = seg.strip()
+            if not seg_s:
+                continue
+            try:
+                toks = shlex.split(seg_s, posix=True)
+            except ValueError:
+                toks = seg_s.split()
+            hit = _detect_ssh_tunnel_tokens(toks)
+            if hit:
+                return hit
+    return None
+
+
 def _is_benign_own_keychain_lookup(
     ag: Dict[str, Any],
     pinfo: Dict[str, Any],
@@ -5743,12 +5916,26 @@ def detect_live_security_alerts(
         comm = str(pinfo.get("comm") or "")
         args_s = str(pinfo.get("args") or "")
         base = _strip_exe_name(comm)
-        # Never flag caprun itself or standard SSH transport
-        if base in ("caprun", "ssh", "sshd"):
+        # Never flag caprun itself or sshd; inspect ssh/autossh strictly for reverse/dynamic tunnels (-R/-D/-W)
+        if base in ("caprun", "sshd"):
+            continue
+        if base in ("ssh", "autossh"):
+            tun_hit = _detect_ssh_tunnel_cmd(args_s)
+            if tun_hit:
+                _emit_live(
+                    ag=ag,
+                    pid_i=cpid,
+                    category="suspicious_cmd",
+                    target=tun_hit,
+                    detail=f"Reverse/dynamic SSH tunnel ({tun_hit}) under {ag.get('display_name') or ag.get('agent_name')}",
+                    pname=base,
+                    cmdline=args_s,
+                )
             continue
         if "caprun" in args_s.lower() and ("_shim" in args_s or "_dispatch" in args_s or "worker-" in args_s):
             continue
         suspect_child_pids.append(cpid)
+        matched_rule = False
         for cat, desc, pat in _LIVE_EXFIL_CMD_RULES:
             m = pat.search(args_s)
             if m:
@@ -5763,7 +5950,20 @@ def detect_live_security_alerts(
                     pname=base,
                     cmdline=args_s,
                 )
+                matched_rule = True
                 break
+        if not matched_rule and base != "rsync":
+            tun_hit2 = _detect_ssh_tunnel_cmd(args_s)
+            if tun_hit2:
+                _emit_live(
+                    ag=ag,
+                    pid_i=cpid,
+                    category="suspicious_cmd",
+                    target=tun_hit2,
+                    detail=f"Reverse/dynamic SSH tunnel ({tun_hit2}) under {ag.get('display_name') or ag.get('agent_name')}",
+                    pname=base,
+                    cmdline=args_s,
+                )
 
     # 2. Inspect outbound TCP connections ONLY for non-shell child processes (keeps Cloud LLM API traffic zero-noise!)
     # Also check agent roots ONLY against explicit known exfil sinks.
@@ -6403,6 +6603,8 @@ def run_shim(job_dir: Path) -> int:
     elif int(spec.get("req_gpu_count", 0)) == 0 and int(spec.get("req_gpu_mem_bytes", 0)) == 0:
         if spec.get("isolate_no_gpu", False):
             base_env["CUDA_VISIBLE_DEVICES"] = ""
+            base_env["ROCR_VISIBLE_DEVICES"] = ""
+            base_env["HIP_VISIBLE_DEVICES"] = ""
 
     main_env = dict(base_env)
     for k, v in secret_env.items():
@@ -6414,6 +6616,7 @@ def run_shim(job_dir: Path) -> int:
     if net_policy not in VALID_NET_POLICIES:
         net_policy = "monitor"
     net_allow_hosts = list(spec.get("net_allow_hosts") or [])
+    strict_allowlist = bool(spec.get("strict_allowlist", False))
     deny_paths = _shield_sensitive_paths(
         spec.get("extra_deny_paths") or (),
         state_root_dir=state_root_dir,
@@ -6480,6 +6683,7 @@ def run_shim(job_dir: Path) -> int:
                 bind_host=bind_host,
                 proxy_auth_token=proxy_auth_token,
                 max_llm_rpm=max_llm_rpm,
+                strict_allowlist=strict_allowlist,
             )
             egress_proxy.start()
             proxy_port = egress_proxy.port
@@ -6920,6 +7124,8 @@ def launch_job(
         "extra_deny_paths": json.loads(job_row["extra_deny_paths_json"] or "[]") if "extra_deny_paths_json" in job_row.keys() else [],
         "isolate_mode": str(job_row["isolate_mode"] or "host") if "isolate_mode" in job_row.keys() else "host",
         "container_image": str(job_row["container_image"] or "") if "container_image" in job_row.keys() else "",
+        "strict_allowlist": bool(int(job_row["strict_allowlist"])) if "strict_allowlist" in job_row.keys() else False,
+        "isolate_no_gpu": bool(int(job_row["isolate_no_gpu"])) if "isolate_no_gpu" in job_row.keys() else False,
         "guard_enabled": eff_guard_en,
         "max_llm_rpm": eff_max_rpm,
         "max_output_repeat": eff_max_rep,
@@ -7220,6 +7426,8 @@ def _row_to_job_dict(row: sqlite3.Row, *, public: bool = False) -> Dict[str, Any
         "net_policy": str(row["net_policy"] or "monitor") if "net_policy" in row.keys() else "monitor",
         "isolate_mode": str(row["isolate_mode"] or "host") if "isolate_mode" in row.keys() else "host",
         "container_image": str(row["container_image"] or "") if "container_image" in row.keys() else "",
+        "strict_allowlist": bool(int(row["strict_allowlist"])) if "strict_allowlist" in row.keys() else False,
+        "isolate_no_gpu": bool(int(row["isolate_no_gpu"])) if "isolate_no_gpu" in row.keys() else False,
         "state": row["state"],
         "cancel_requested": bool(row["cancel_requested"]),
         "wait_reason": row["wait_reason"],
@@ -8489,6 +8697,20 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         if hs and hs not in merged_allow:
             merged_allow.append(hs)
     merged_allow = merged_allow[:128]
+    strict_allowlist = (
+        bool(req["strict_allowlist"])
+        if req.get("strict_allowlist") is not None
+        else bool(shield_cfg.get("strict_allowlist", False))
+    )
+    if enforce_floor and bool(shield_cfg.get("strict_allowlist", False)):
+        strict_allowlist = True
+    isolate_no_gpu = (
+        bool(req["isolate_no_gpu"])
+        if req.get("isolate_no_gpu") is not None
+        else bool(shield_cfg.get("isolate_no_gpu", False))
+    )
+    if enforce_floor and bool(shield_cfg.get("isolate_no_gpu", False)):
+        isolate_no_gpu = True
     raw_extra_deny = req.get("extra_deny_paths") or []
     extra_deny_paths = [str(p).strip() for p in raw_extra_deny if isinstance(p, str) and str(p).strip()][:32]
 
@@ -8510,7 +8732,7 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 artifacts_globs_json, req_cpu, req_mem_bytes, req_gpu_count,
                 req_gpu_mem_bytes, req_gpu_indices_json, timeout_s, launcher,
                 shield_enabled, net_policy, net_allow_hosts_json, extra_deny_paths_json,
-                isolate_mode, container_image,
+                isolate_mode, container_image, strict_allowlist, isolate_no_gpu,
                 state, created_at
             ) VALUES (
                 ?, ?, ?, ?, ?,
@@ -8521,7 +8743,7 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?, ?,
-                ?, ?,
+                ?, ?, ?, ?,
                 'queued', ?
             )
             """,
@@ -8562,6 +8784,8 @@ def action_submit(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
                 json.dumps(extra_deny_paths),
                 eff_iso,
                 eff_img,
+                1 if strict_allowlist else 0,
+                1 if isolate_no_gpu else 0,
                 now_ts(),
             ),
         )
@@ -8972,6 +9196,8 @@ def build_status_snapshot(
             "default_shield": bool(shield_cfg["enabled"]),
             "default_net_policy": str(shield_cfg["net_policy"]),
             "allow_hosts": list(shield_cfg["allow_hosts"]),
+            "strict_allowlist": bool(shield_cfg.get("strict_allowlist", False)),
+            "isolate_no_gpu": bool(shield_cfg.get("isolate_no_gpu", False)),
             "blocked_count": blocked_cnt,
             "alert_count": alert_cnt,
             "live_alerts": live_sec_alerts,
@@ -9246,6 +9472,8 @@ def action_retry_job(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
         "extra_deny_paths": json.loads(row["extra_deny_paths_json"] or "[]") if "extra_deny_paths_json" in row.keys() else [],
         "isolate_mode": str(row["isolate_mode"] or "host") if "isolate_mode" in row.keys() else "host",
         "container_image": str(row["container_image"] or "") if "container_image" in row.keys() else "",
+        "strict_allowlist": bool(int(row["strict_allowlist"])) if "strict_allowlist" in row.keys() else False,
+        "isolate_no_gpu": bool(int(row["isolate_no_gpu"])) if "isolate_no_gpu" in row.keys() else False,
         "wait_s": 0,
         "allow_no_linger": True,
         "agent_name": str(row["agent_name"] or "human"),
@@ -9742,6 +9970,16 @@ def action_set_shield_config(root: Path, req: Dict[str, Any]) -> Dict[str, Any]:
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('shield_allow_hosts', ?)",
                 (json.dumps(clean_ah),),
+            )
+        if "strict_allowlist" in req and req["strict_allowlist"] is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('shield_strict_allowlist', ?)",
+                ("1" if bool(req["strict_allowlist"]) else "0",),
+            )
+        if "isolate_no_gpu" in req and req["isolate_no_gpu"] is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('shield_isolate_no_gpu', ?)",
+                ("1" if bool(req["isolate_no_gpu"]) else "0",),
             )
         cfg = get_shield_config(conn)
         log_event(

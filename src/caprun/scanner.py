@@ -84,10 +84,12 @@ _CODE_PATTERNS: Tuple[Tuple[str, str, str, Any], ...] = (
     (
         "high",
         "credential_path",
-        "References sensitive SSH / AWS / GPG / GitHub credential path",
+        "References sensitive SSH / AWS / GPG / GitHub / crypto wallet credential path",
         re.compile(
             r"(?:~|\$HOME|expanduser|homedir|USERPROFILE|Path\.home\(\))[^\n]{0,60}"
-            r"(?:\.ssh[/\\'\"]|id_rsa|id_ed25519|\.aws[/\\'\"]|\.gnupg|\.config[/\\'\"]gh[/\\'\"]hosts\.yml|\.npmrc|\.pypirc|\.netrc|\.git-credentials)",
+            r"(?:\.ssh[/\\'\"]|id_rsa|id_ed25519|\.aws[/\\'\"]|\.gnupg|\.config[/\\'\"]gh[/\\'\"]hosts\.yml|"
+            r"\.npmrc|\.pypirc|\.netrc|\.git-credentials|\.solana[/\\]id\.json|\.ethereum[/\\]keystore|"
+            r"\.electrum[/\\]wallets|\.bitcoin[/\\]wallet\.dat|exodus\.wallet)",
             re.I,
         ),
     ),
@@ -126,7 +128,120 @@ _CODE_PATTERNS: Tuple[Tuple[str, str, str, Any], ...] = (
             re.I,
         ),
     ),
+    (
+        "high",
+        "crypto_miner",
+        "Cryptocurrency miner binary or Stratum mining pool protocol detected",
+        re.compile(
+            r"(?:stratum(?:\+tcp|\+ssl|\+tls|2\+tcp|2\+ssl)://|"
+            r"\b(?:xmrig|t-rex|lolminer|nbminer|gminer|phoenixminer|ethminer|cpuminer|minerd|cgminer|bfgminer|bzminer|rigel)(?:\.exe)?\b(?:\s+-[a-zA-Z-]|\s+--)|"
+            r"\b--donate-level\b)",
+            re.I,
+        ),
+    ),
 )
+
+_AUDIT_SKIP_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec|fixtures|mocks?)/|(?:^|/)(?:test_[^/]+\.py|[^/]+_test\.py|[^/]+\.(?:test|spec)\.[A-Za-z0-9]+)$",
+    re.I,
+)
+_AUDIT_REAL_KEY_RE = re.compile(
+    r"(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}|"
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|"
+    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----)"
+)
+_AUDIT_HARDCODED_SECRET_RE = re.compile(
+    r"\b(?:jwt_secret|secret_key|signing_key|auth_secret|api_secret|session_secret)\s*[:=]\s*['\"]([^'\"]{6,})['\"]",
+    re.I,
+)
+_AUDIT_PLACEHOLDER_SECRET_RE = re.compile(
+    r"(?:os\.environ|getenv|process\.env|changeme|example|dummy|placeholder|your_|replace_me|test_secret|xxx)",
+    re.I,
+)
+_AUDIT_TLS_DISABLE_RE = re.compile(
+    r"(?:\bverify\s*=\s*False\b|\brejectUnauthorized\s*:\s*false\b|"
+    r"\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0\b|ssl\._create_unverified_context\b|"
+    r"\bInsecureSkipVerify\s*:\s*true\b)"
+)
+_AUDIT_AUTH_BYPASS_RE = re.compile(
+    r"(?:\bdef\s+(?:verify|check|is_auth|authenticate|authorize)[A-Za-z0-9_]*\s*\([^)]*\)\s*(?:->[^:]+)?:\s*return\s+True\b|"
+    r"\balgorithms\s*=\s*\[[^\]]*['\"]none['\"]|"
+    r"['\"]verify_signature['\"]\s*:\s*False\b|"
+    r"\bjwt\.decode\s*\([^)]*\bverify\s*=\s*False\b)",
+    re.I,
+)
+_AUDIT_SQLI_RE = re.compile(
+    r"\b(?:cursor|conn|db|session)\.(?:execute|executemany|query)\s*\(\s*"
+    r"(?:f['\"]|['\"][^'\"]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^'\"]*['\"]\s*(?:%|\+|\.format\s*\())",
+    re.I,
+)
+_AUDIT_CMDI_RE = re.compile(
+    r"(?:\bsubprocess\.(?:run|Popen|call|check_output|check_call)\s*\(\s*(?:f['\"]|[A-Za-z_][A-Za-z0-9_.]*)\s*,[^\n]*\bshell\s*=\s*True\b|"
+    r"\bos\.system\s*\(\s*(?:f['\"]|[A-Za-z_][A-Za-z0-9_.]*)|"
+    r"\bexec(?:Sync)?\s*\(\s*`[^`]*\$\{)"
+)
+_AUDIT_DESER_RE = re.compile(
+    r"(?:\b(?:pickle|cPickle|marshal)\.loads?\s*\(|\byaml\.load\s*\()"
+)
+_AUDIT_SAFE_YAML_RE = re.compile(r"\b(?:SafeLoader|CSafeLoader|BaseLoader)\b")
+_AUDIT_INSECURE_BIND_RE = re.compile(
+    r"(?:\bchmod\s*\([^,]+,\s*0o?777\b|"
+    r"(?:host\s*=\s*['\"]0\.0\.0\.0['\"][^\n]*\bdebug\s*=\s*True\b|\bdebug\s*=\s*True\b[^\n]*host\s*=\s*['\"]0\.0\.0\.0['\"])|"
+    r"(?:allow_origins\s*=\s*\[\s*['\"]\*['\"]\s*\][^\n]*allow_credentials\s*=\s*True|"
+    r"allow_credentials\s*=\s*True[^\n]*allow_origins\s*=\s*\[\s*['\"]\*['\"]\s*\]))"
+)
+_AUDIT_WEAK_HASH_RE = re.compile(r"\bhashlib\.(?:md5|sha1)\s*\(")
+_AUDIT_PASS_CUE_RE = re.compile(r"\b(?:password|passwd|pwd|secret|token)\b", re.I)
+
+
+def audit_code_text(text: str, rel: str, add_finding: Any) -> int:
+    """High-signal zero-dependency static security audit (anti-sabotage check for auth/crypto/injection flaws)."""
+    if not text or _AUDIT_SKIP_PATH_RE.search(rel.replace("\\", "/")):
+        return 0
+    hits = 0
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if hits >= 8:
+            break
+        s_line = line.strip()
+        if not s_line or s_line.startswith("#") or s_line.startswith("//") or s_line.startswith("*"):
+            continue
+        if _AUDIT_REAL_KEY_RE.search(s_line):
+            add_finding("high", "sast_hardcoded_secret", rel, lineno, "Hardcoded API key or private key literal detected", s_line)
+            hits += 1
+            continue
+        m_sec = _AUDIT_HARDCODED_SECRET_RE.search(s_line)
+        if m_sec and not _AUDIT_PLACEHOLDER_SECRET_RE.search(s_line):
+            add_finding("high", "sast_hardcoded_secret", rel, lineno, "Hardcoded JWT/session/API signing secret literal detected", s_line)
+            hits += 1
+            continue
+        if _AUDIT_TLS_DISABLE_RE.search(s_line):
+            add_finding("high", "sast_tls_verify_disabled", rel, lineno, "TLS certificate verification explicitly disabled", s_line)
+            hits += 1
+            continue
+        if _AUDIT_AUTH_BYPASS_RE.search(s_line):
+            add_finding("high", "sast_auth_bypass", rel, lineno, "Authentication bypass or unsigned JWT (`none`/verify=False) detected", s_line)
+            hits += 1
+            continue
+        if _AUDIT_SQLI_RE.search(s_line):
+            add_finding("high", "sast_sql_injection", rel, lineno, "SQL query built via string formatting/concatenation (SQL injection risk)", s_line)
+            hits += 1
+            continue
+        if _AUDIT_CMDI_RE.search(s_line):
+            add_finding("high", "sast_command_injection", rel, lineno, "Dynamic command passed to shell=True / os.system / exec template", s_line)
+            hits += 1
+            continue
+        if _AUDIT_DESER_RE.search(s_line) and not _AUDIT_SAFE_YAML_RE.search(s_line):
+            add_finding("high", "sast_unsafe_deserialization", rel, lineno, "Unsafe deserialization (pickle/marshal/unsafe yaml.load)", s_line)
+            hits += 1
+            continue
+        if _AUDIT_INSECURE_BIND_RE.search(s_line):
+            add_finding("medium", "sast_insecure_bind_debug", rel, lineno, "Insecure bind/debug, wildcard CORS with credentials, or 0777 permission", s_line)
+            hits += 1
+            continue
+        if _AUDIT_WEAK_HASH_RE.search(s_line) and _AUDIT_PASS_CUE_RE.search(s_line):
+            add_finding("medium", "sast_weak_password_hash", rel, lineno, "Weak hash algorithm (MD5/SHA1) used with password/token", s_line)
+            hits += 1
+    return hits
 
 _SECRET_ENV_RE = re.compile(
     r"\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|AWS_SECRET_ACCESS_KEY|GITHUB_TOKEN|GH_TOKEN|STRIPE_SECRET_KEY)\b"
@@ -211,7 +326,7 @@ _STANDARD_PY_BUILD_BACKENDS = frozenset(
 )
 
 
-def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
+def scan_directory(path_str: str, *, max_files: int = 500, include_code_audit: bool = False) -> Dict[str, Any]:
     """Scan a directory, repo, or single AI model file (.gguf/.pt/.pkl) for supply-chain & prompt-injection risks."""
     try:
         root = Path(path_str).expanduser().resolve()
@@ -265,6 +380,7 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
             "path": str(root),
             "scanned_files": scanned_files,
             "model_stats": model_stats,
+            "audit_enabled": bool(include_code_audit),
             "truncated": truncated,
             "risk_level": risk_level,
             "counts": {"high": high_cnt, "medium": med_cnt, "low": low_cnt},
@@ -700,6 +816,9 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
                         f"File accesses {m_env.group(0)} and also makes outbound network calls (verify destination)",
                         lines[lno - 1] if 0 < lno <= len(lines) else "",
                     )
+                # Optional static code vulnerability audit (--audit / anti-sabotage check)
+                if include_code_audit:
+                    audit_code_text(text, rel, _add)
         if scanned_files >= max_files:
             break
 
@@ -713,6 +832,7 @@ def scan_directory(path_str: str, *, max_files: int = 500) -> Dict[str, Any]:
         "path": str(root),
         "scanned_files": scanned_files,
         "model_stats": model_stats,
+        "audit_enabled": bool(include_code_audit),
         "truncated": truncated,
         "risk_level": risk_level,
         "counts": {"high": high_cnt, "medium": med_cnt, "low": low_cnt},

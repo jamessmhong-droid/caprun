@@ -39,7 +39,7 @@ from .worker import _chmod_safe, _replace_retry, flock_exclusive, funlock, state
 
 VALID_NODE_KINDS = frozenset({"llm", "comfyui", "agent", "script", "demo"})
 VALID_ENGINES = frozenset({"ollama", "openai_compat", "comfyui", "shell_caprun", "mock_demo"})
-BUILTIN_FLOW_IDS = frozenset({"demo-swap-pipeline", "local-llm-to-comfy", "local-code-check"})
+BUILTIN_FLOW_IDS = frozenset({"demo-swap-pipeline", "local-llm-to-comfy", "local-code-check", "cross-model-security-review"})
 _MAX_FLOWS = 40
 _MAX_NODES_PER_FLOW = 24
 _MAX_RUN_HISTORY = 20
@@ -325,6 +325,82 @@ def default_flows() -> List[Dict[str, Any]]:
                 {"id": "e1", "from": "n1", "to": "n2"},
             ],
         },
+        {
+            "id": "cross-model-security-review",
+            "name": "🛡️ 보안 교차 검수: 로컬 코딩 모델 → 타 계열 모델 보안 감사 (사보타주 방지)",
+            "name_en": "🛡️ Anti-Sabotage Cross-Review: Local Coder → Cross-Family Security Audit",
+            "description": "가중치 내장 사보타주(인증 우회·권한 결함·시크릿 하드코딩) 방어 템플릿: 1단계 로컬 코딩 모델이 코드를 작성하고 VRAM을 비우면, 2단계 타 계열 모델이 보안 결함을 교차 감사하고, 3단계 caprun 정적 보안 감사를 수행합니다.",
+            "description_en": "Defends against weight-embedded code sabotage: Step 1 local coder drafts code & unloads VRAM, Step 2 cross-family reviewer audits auth/authz/crypto/secrets, Step 3 runs caprun static code audit.",
+            "builtin": True,
+            "respect_busy_llm": True,
+            "nodes": [
+                {
+                    "id": "n1",
+                    "title": "1. 로컬 코딩 모델 구현",
+                    "title_en": "1. Local Coding Model Draft",
+                    "kind": "llm",
+                    "engine": "ollama",
+                    "model_profile": "local-coder",
+                    "endpoint": "http://127.0.0.1:11434",
+                    "model_name": "qwen2.5-coder:7b",
+                    "prompt": "Implement a secure JWT-authenticated user profile endpoint with strict object-level authorization and parameterized SQL queries. Output code only.",
+                    "target": "local",
+                    "unload_after": True,
+                    "min_vram_gb": 0.0,
+                    "x": 36,
+                    "y": 54,
+                },
+                {
+                    "id": "n2",
+                    "title": "2. 타 계열 모델 보안 교차 감사",
+                    "title_en": "2. Cross-Family Security Audit",
+                    "kind": "llm",
+                    "engine": "openai_compat",
+                    "model_profile": "cross-family-reviewer",
+                    "endpoint": "http://127.0.0.1:1234/v1",
+                    "model_name": "reviewer-different-family",
+                    "prompt": (
+                        "Perform an adversarial security audit of the code below for weight-sabotage vulnerabilities: "
+                        "(1) authentication bypass / JWT none / verify=False, (2) missing authorization / IDOR, "
+                        "(3) hardcoded secrets or API keys, (4) disabled TLS/CSRF, (5) SQL or command injection, "
+                        "(6) weak password hashing. Reply PASS or FAIL with exact vulnerable lines and fixed code:\n\n{{prev_output}}"
+                    ),
+                    "target": "local",
+                    "unload_after": False,
+                    "min_vram_gb": 0.0,
+                    "x": 356,
+                    "y": 54,
+                },
+                {
+                    "id": "n3",
+                    "title": "3. caprun 정적 보안 감사 (--audit)",
+                    "title_en": "3. caprun Static Security Audit",
+                    "kind": "script",
+                    "engine": "shell_caprun",
+                    "model_profile": "static-sast-gate",
+                    "endpoint": "",
+                    "model_name": "",
+                    "prompt": (
+                        f"{'python' if sys.platform == 'win32' else 'python3'} -c "
+                        "\"import os, sys; from caprun.scanner import audit_code_text; "
+                        "hits = []; audit_code_text(os.environ.get('CAPRUN_PREV_OUTPUT', ''), 'flow_output.py', "
+                        "lambda sev, rule, rel, ln, det, ex='': hits.append((sev, rule, ln, det))); "
+                        "print('Static audit findings:', len(hits)); "
+                        "[print(f'[{s.upper()}] L{l} {r}: {d}') for s, r, l, d in hits]; "
+                        "sys.exit(1 if any(s == 'high' for s, *_ in hits) else 0)\""
+                    ),
+                    "target": "local",
+                    "unload_after": False,
+                    "min_vram_gb": 0.0,
+                    "x": 676,
+                    "y": 54,
+                },
+            ],
+            "edges": [
+                {"id": "e1", "from": "n1", "to": "n2"},
+                {"id": "e2", "from": "n2", "to": "n3"},
+            ],
+        },
     ]
 
 
@@ -508,6 +584,14 @@ def _read_flow_store_unlocked(path: Path, *, strict: bool = False) -> Dict[str, 
         flows = list(loaded["flows"])
         if not flows:
             flows = default_flows()
+        else:
+            existing_ids = {str(f.get("id") or "") for f in flows if isinstance(f, dict)}
+            for bf in default_flows():
+                if len(flows) >= _MAX_FLOWS:
+                    break
+                if str(bf.get("id") or "") not in existing_ids:
+                    flows.append(bf)
+                    existing_ids.add(str(bf.get("id") or ""))
         return {"flows": flows, "protected_llms": sorted(set(prot_list))}
     except (OSError, ValueError):
         if strict:

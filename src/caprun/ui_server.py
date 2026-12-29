@@ -44,6 +44,7 @@ from .inventory import (
     open_inventory_folder,
     save_workspace_note,
     scan_ai_inventory,
+    scan_inventory_extensions,
     scan_inventory_models,
 )
 from .native_jump import (
@@ -773,6 +774,8 @@ class TargetHub:
         enabled: Optional[bool] = None,
         net_policy: Optional[str] = None,
         allow_hosts: Optional[List[str]] = None,
+        strict_allowlist: Optional[bool] = None,
+        isolate_no_gpu: Optional[bool] = None,
     ) -> Dict[str, Any]:
         tr = self._get_transport(target_alias)
         if not tr:
@@ -784,6 +787,10 @@ class TargetHub:
             req["net_policy"] = str(net_policy).strip().lower()
         if allow_hosts is not None:
             req["allow_hosts"] = list(allow_hosts)
+        if strict_allowlist is not None:
+            req["strict_allowlist"] = bool(strict_allowlist)
+        if isolate_no_gpu is not None:
+            req["isolate_no_gpu"] = bool(isolate_no_gpu)
         try:
             return tr.call("set_shield_config", req, timeout=15.0)
         except Exception as exc:
@@ -1001,6 +1008,7 @@ def make_handler(
                 "/api/action/save_note",
                 "/api/action/open_inventory_folder",
                 "/api/action/scan_inventory_models",
+                "/api/action/scan_extensions",
                 "/api/action/cleanup_idle",
                 "/api/action/flow_save",
                 "/api/action/flow_delete",
@@ -1231,6 +1239,8 @@ def make_handler(
                 enabled = payload.get("enabled")
                 net_pol = payload.get("net_policy")
                 allow_hosts = payload.get("allow_hosts")
+                strict_allow = payload.get("strict_allowlist")
+                iso_no_gpu = payload.get("isolate_no_gpu")
                 if allow_hosts is not None and not isinstance(allow_hosts, list):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "allow_hosts must be a list"})
                     return
@@ -1239,6 +1249,8 @@ def make_handler(
                     enabled=bool(enabled) if enabled is not None else None,
                     net_policy=str(net_pol) if net_pol is not None else None,
                     allow_hosts=allow_hosts,
+                    strict_allowlist=bool(strict_allow) if strict_allow is not None else None,
+                    isolate_no_gpu=bool(iso_no_gpu) if iso_no_gpu is not None else None,
                 )
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
@@ -1257,7 +1269,7 @@ def make_handler(
                 if not scan_path:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing folder path"})
                     return
-                res = scan_directory(scan_path)
+                res = scan_directory(scan_path, include_code_audit=bool(payload.get("audit", False)))
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
@@ -1314,6 +1326,11 @@ def make_handler(
             if parsed.path == "/api/action/scan_inventory_models":
                 key = str(payload.get("key") or "all").strip() or "all"
                 res = scan_inventory_models(key)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if parsed.path == "/api/action/scan_extensions":
+                res = scan_inventory_extensions()
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 

@@ -17,9 +17,9 @@
 </p>
 
 <p align="center">
-  <b>AI 도구 이거저거 깔다 컴퓨터 느려지고, 작업이 중구난방 꼬일 때 켜는 무료 AI 정리함 · 속도 지킴이.</b><br>
-  내 PC에 깔려 있고 돌아가는 모든 AI(Claude Code · Cursor · Codex · Gemini · Ollama · ComfyUI 등)를 한 화면에 정리하고,<br>
-  느려진 원인 진단 · 방치된 AI 잠재우기 · AI 모델 용량 확인 · 무한반복 요금 브레이크 · 수상한 코드 검사까지 한 번에 해결합니다.
+  <b>AI 도구 이거저거 깔다 컴퓨터 느려지고, 작업이 중구난방 꼬일 때 켜는 무료 AI 정리함 · 속도·보안 지킴이.</b><br>
+  내 PC에 깔려 있고 돌아가는 모든 AI(Claude Code · Cursor · Codex · Gemini · Windsurf · Trae · Ollama · ComfyUI 등)를 한 화면에 정리하고,<br>
+  느려진 원인 진단 · 방치된 AI 잠재우기 · AI 모델·IDE 확장팩 악성코드 검사 · 무한반복 요금 브레이크 · 컨테이너 격리까지 한 번에 해결합니다.
 </p>
 
 <p align="center">
@@ -76,7 +76,29 @@ AI를 처음 쓰기 시작하면 **Claude Code, Cursor, Windsurf, Codex, Gemini,
    - **🛡️ 자동 안전 스위치**로 3가지 보호 장치를 버튼 하나로 켤 수 있습니다:
      - **컴퓨터 멈춤 방지**: 무거운 테스트·빌드가 메모리를 폭주시키면 그 작업만 차단해 내 PC를 지킵니다.
      - **무한 반복 · 요금 브레이크**: 같은 명령 반복, `A↔B` 핑퐁, 파일 수정 되돌림(Edit Thrash), 동일 에러 반복이나 비용 급증 시 **강제 종료 대신 자동 일시정지**로 대화 내용을 살린 채 요금만 멈춥니다.
-     - **수상한 코드 안전 검사**: 인터넷·깃허브에서 받은 폴더를 AI에게 맡기기 전에 내 비밀번호·API 키를 빼가는 코드나 숨김 프롬프트 인젝션이 있는지 미리 검사합니다.
+     - **수상한 코드 · 모델 · 확장팩 안전 검사**: 인터넷·깃허브 레포(`caprun scan`), 로컬 AI 모델 파일(GGUF/Ollama/HF/Pickle, `--models`), 설치된 IDE 확장팩 스파이웨어·지갑 스틸러(`--extensions`), AI 생성 코드 취약점(`--audit`)까지 실행 전에 정적으로 검사합니다.
+
+---
+
+## 🆕 최근 업데이트 ([전체 변경 이력: CHANGELOG.md](CHANGELOG.md))
+
+- **2026-12-29 · 반스파이웨어 · 사보타주 방지 · 샌드박스 강화**:
+  - **IDE 확장팩 정적 스캐너 (`caprun scan --extensions` · 웹 UI `🧩 IDE 확장팩 검사`)**: VS Code·Cursor·Windsurf·Trae·Antigravity 확장팩 번들 JS(최대 4 MiB)에서 파일 열람 즉시 탈취(`onDidOpenTextDocument`+Base64), 0px 숨김 iframe·트래커 SDK, 지갑 스틸러·알려진 악성 ID/C2 탐지 + `Trae` 앱 감지.
+  - **`ssh -R`/`-D`/`-W` 리버스 터널 & 채굴기 차단**: Claude `PreToolUse` 훅과 상시 감시기에서 리버스 SSH 터널(`ssh -R`/`RemoteForward`/`autossh`/`chisel`/`frpc`)과 암호화폐 채굴기(`xmrig`/Stratum) 차단·탐지(일반 `ssh host "grep -R ..."` 오탐 없음).
+  - **엄격 화이트리스트 (`--strict-allowlist`) & 호스트 GPU 은닉 (`--no-gpu`)**: `github.com`·`pypi.org` 등 기본 허용 도메인까지 차단해 명시 호스트만 허용(DB 정책 하한선 강제), GPU 미할당 작업의 `CUDA`/`ROCm`/`HIP` 은닉, 암호화폐 지갑 경로(`~/.solana`, `~/.ethereum`, `~/.electrum`, Exodus/Ledger/MetaMask/Phantom) 커널 금고 추가.
+  - **정적 코드 보안 감사 (`caprun scan --audit`) & 사보타주 방지 교차 검수 Flow**: 하드코딩 시크릿·인증 우회·TLS 비활성화·SQLi/명령어 인젝션 정적 감사 및 `caprun Flow` 내장 **로컬 코딩 모델 → 타 계열 모델 보안 교차 감사 → 정적 감사** 템플릿 추가.
+- **2026-12-23 · 로컬 AI 모델 보안 스캐너 (`caprun scan --models`)**: GGUF `chat_template` 독성 페이로드·텐서 후미 실행파일(PE/ELF/Mach-O), Ollama 매니페스트/블롭, HF `auto_map`, Pickle opcode 정적 검사.
+
+```bash
+# 로컬 AI 모델(GGUF/Ollama/HF/Pickle) · 설치된 IDE 확장팩 · 코드 취약점 정적 검사
+caprun scan --models
+caprun scan --extensions
+caprun scan --audit ./my-project
+
+# 완전 에어갭 컨테이너 격리 또는 기본 도메인까지 차단한 엄격 화이트리스트 + GPU 은닉 실행
+caprun run --isolate docker --net off -- pytest
+caprun run --strict-allowlist --allow-host api.openai.com --no-gpu -- python agent.py
+```
 
 ---
 
@@ -94,13 +116,13 @@ AI를 처음 쓰기 시작하면 **Claude Code, Cursor, Windsurf, Codex, Gemini,
 |---|---|
 | `caprun` | 브라우저에서 AI 작업 정리함 · 속도 지킴이 열기 (`http://127.0.0.1:7421`) |
 | `caprun install-app` | 터미널 없이 클릭 한 번으로 여는 앱 아이콘 설치 (macOS `~/Applications/caprun.app` + `--dock`, Windows 시작 메뉴/`--desktop`, Linux `.desktop`) |
-| `caprun scan [폴더]` | 깃허브·인터넷에서 받은 폴더의 자동실행 훅·키 탈취·숨김 프롬프트 인젝션 사전 검사 |
+| `caprun scan [폴더] [--models\|--extensions\|--audit]` | 깃허브 폴더·로컬 AI 모델(GGUF/Ollama/HF/Pickle)·설치된 IDE 확장팩(VS Code/Cursor/Trae) 스파이웨어 및 정적 코드 취약점(`--audit`) 검사 |
 | `caprun setup` | Claude Code 자동 안전벨트 훅 연결 및 원격 SSH 기기 등록 마법사 |
 | `caprun demo` | 5초 컴퓨터 멈춤(OOM) 방어 체험 |
 | `caprun guard [status\|demo\|policy]` | 추정 API 비용·무한루프 위험 조회, 3초 무한루프 방어 체험, 자동 일시정지 설정 |
 | `caprun shield [status\|demo\|policy]` | 보안 차단/감지 감사 로그 조회, 5초 보안 방어 체험, 네트워크 정책 전환 |
 | `caprun status [-w]` | 터미널에서 감지된 AI·로컬 LLM·리소스·보호 작업 확인 |
-| `caprun run [--isolate docker\|bwrap] [--net allowlist\|off] -- <명령어>` | CPU/RAM/GPU 상한 + 자격증명 금고(또는 Docker/bwrap 컨테이너 격리)로 명령 실행 |
+| `caprun run [--isolate docker\|bwrap] [--net allowlist\|off] [--strict-allowlist] [--no-gpu] -- <명령어>` | CPU/RAM/GPU 상한 + 자격증명 금고(또는 Docker/bwrap 컨테이너 격리 · 기본 도메인 차단 · 호스트 GPU 은닉)로 명령 실행 |
 | `caprun doctor [-t 기기]` | OS 보호 강도(cgroup v2 / Win32 Job Object / Seatbelt / Landlock / Docker / bwrap), RAM, GPU 진단 |
 
 ---
@@ -126,10 +148,10 @@ caprun guard policy --auto-pause --session-usd 15 --hourly-usd 25 --max-repeat 6
 
 | 보안 계층 | 기본값 | 실제 차단·추적 내용 |
 |---|---|---|
-| **1. 커널 자격증명 금고** | **기본 ON** (`--no-shield`로 해제) | **macOS Seatbelt** · **Linux Landlock LSM**(순수 `ctypes`, 실패 시 fail-closed, 루트 불필요)으로 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `caprun` 상태·토큰, 컨테이너 소켓, macOS Keychain DB + `/usr/bin/security`, 브라우저 쿠키·로그인 DB 읽기·쓰기 차단 + 호스트 API 키 환경변수 기본 미전달. *(`~/.docker`·`~/.kube`·`~/.npmrc` CLI를 의도적으로 쓸 때는 `--no-shield` 사용)* |
-| **2. Egress 프록시 + 키 유출 DLP** | `monitor` (`--net allowlist` / `--net off`) | 기본 `monitor`는 악성 유출 싱크(`webhook.site`, `pastebin`, `ngrok`, 평문 HTTP Discord 웹훅, Telegram 봇), 호스트 loopback/클라우드 메타데이터 SSRF(`127.0.0.1`, `169.254.169.254`), 평문 HTTP(chunked 포함)의 타 서비스 유출 API 키·개인키 차단(정상 클라우드 AI API 허용). `--net allowlist`는 허용 도메인만 통과 + macOS Seatbelt·Linux Landlock v4+(`bwrap` 포함) raw TCP 우회 커널 차단. `--net off`는 외부 IP 차단(`--isolate` 시 `--network none`/`--unshare-net`). |
-| **3. 상시 유출 감시기 & Claude 훅** | **기본 ON** | macOS(`lsof`)·Linux(`/proc/net/tcp`)·Windows(`GetExtendedTcpTable`)로 에이전트 하위 프로세스의 이상 접속·탈취 명령 추적. Claude Code `PreToolUse` Bash 훅은 `~/.ssh` 읽기·`env \| curl`·`curl \| bash` 등을 **실행 전에 차단**(heredoc 포함)하고 민감 값을 마스킹해 대시보드에 기록. |
-| **4. 사전 스캐너 & 컨테이너 격리** | 선택 (`caprun scan`, `--isolate`) | `caprun scan <폴더>`가 `package.json` 설치 훅, `.vscode/tasks.json` `folderOpen`, `.git/hooks`·`.git/config` 실행 옵션, `.claude/settings.json` 훅, `.mcp.json`, `setup.py` 실행, 숨김 유니코드·HTML 프롬프트 인젝션을 사전 탐지. 완전 비신뢰 레포는 `--isolate docker\|podman\|bwrap\|auto`로 호스트 `$HOME` 미마운트·읽기 전용·`--cap-drop ALL`·`--pull never`·`--network none` 격리 실행. |
+| **1. 커널 자격증명 금고** | **기본 ON** (`--no-shield`로 해제) | **macOS Seatbelt** · **Linux Landlock LSM**(순수 `ctypes`, 실패 시 fail-closed, 루트 불필요)으로 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, 암호화폐 지갑(`~/.solana`, `~/.ethereum`, `~/.electrum`, `~/.bitcoin`, Exodus/Ledger/MetaMask/Phantom), `caprun` 상태·토큰, 컨테이너 소켓, macOS Keychain DB + `/usr/bin/security`, 브라우저 쿠키·로그인 DB 읽기·쓰기 차단 + 호스트 API 키 환경변수 기본 미전달 + `--no-gpu` 시 호스트 GPU(CUDA/ROCm/HIP) 은닉. *(`~/.docker`·`~/.kube`·`~/.npmrc` CLI를 의도적으로 쓸 때는 `--no-shield` 사용)* |
+| **2. Egress 프록시 + 키 유출 DLP** | `monitor` (`--net allowlist` / `--strict-allowlist` / `--net off`) | 기본 `monitor`는 악성 유출 싱크(`webhook.site`, `pastebin`, `ngrok`, 평문 HTTP Discord 웹훅, Telegram 봇), 호스트 loopback/클라우드 메타데이터 SSRF(`127.0.0.1`, `169.254.169.254`), 평문 HTTP(chunked 포함)의 타 서비스 유출 API 키·개인키 차단(정상 클라우드 AI API 허용). `--net allowlist`는 허용 도메인만 통과 + macOS Seatbelt·Linux Landlock v4+(`bwrap` 포함) raw TCP 우회 커널 차단(`--strict-allowlist` 추가 시 `github.com`·`pypi.org` 등 기본 허용 목록까지 차단하고 명시 호스트만 허용). `--net off`는 외부 IP 차단(`--isolate` 시 `--network none`/`--unshare-net`). |
+| **3. 상시 유출 감시기 & Claude 훅** | **기본 ON** | macOS(`lsof`)·Linux(`/proc/net/tcp`)·Windows(`GetExtendedTcpTable`)로 에이전트 하위 프로세스의 이상 접속·탈취 명령·`ssh -R`/`-D`/`-W` 리버스 터널·암호화폐 채굴기(`xmrig`/Stratum) 추적. Claude Code `PreToolUse` Bash 훅은 `~/.ssh`·지갑 읽기·`env \| curl`·`curl \| bash`·`ssh -R`/`-D`/`RemoteForward`·채굴기를 **실행 전에 차단**(heredoc 포함)하고 민감 값을 마스킹해 대시보드에 기록. |
+| **4. 사전 스캐너 & 컨테이너 격리** | 선택 (`caprun scan`, `--isolate`) | `caprun scan <폴더>`가 `package.json` 설치 훅, `.vscode/tasks.json` `folderOpen`, `.git/hooks`·`.git/config` 실행 옵션, `.claude/settings.json` 훅, `.mcp.json`, `setup.py` 실행, 숨김 유니코드·HTML 프롬프트 인젝션을 사전 탐지. `--models`로 로컬 GGUF/Ollama/HF/Pickle 모델 악성코드 검사, `--extensions`로 VS Code/Cursor/Windsurf/Trae 확장팩 스파이웨어·지갑 스틸러 검사, `--audit`로 정적 코드 보안 감사(인증 우회·하드코딩 시크릿·TLS 비활성화·SQLi/CMDi) 지원(`caprun Flow`에 타 계열 모델 교차 보안 검수 템플릿 포함). 완전 비신뢰 레포는 `--isolate docker\|podman\|bwrap\|auto`로 호스트 `$HOME` 미마운트·읽기 전용·`--cap-drop ALL`·`--pull never`·`--network none` 격리 실행. |
 
 ### 2. `caprun`이 막지 못하는 것 (명확한 한계)
 

@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <b>One calm dashboard to tame all your AI tools — see what's slowing down your PC, organize scattered AI projects, stop runaway freezes &amp; loop bills, and scan untrusted code.</b><br>
-  Auto-detects Claude Code, Cursor, Codex, Gemini CLI, Windsurf, Antigravity, Ollama, LM Studio, ComfyUI &amp; more across macOS, Windows, and Linux. Free, local-only, zero external dependencies.
+  <b>One calm dashboard to tame all your AI tools — see what's slowing down your PC, organize scattered AI projects, stop runaway freezes &amp; loop bills, and scan untrusted repos, local AI models &amp; IDE extensions.</b><br>
+  Auto-detects Claude Code, Cursor, Codex, Gemini CLI, Windsurf, Trae, Antigravity, Ollama, LM Studio, ComfyUI &amp; more across macOS, Windows, and Linux. Free, local-only, zero external dependencies.
 </p>
 
 <p align="center">
@@ -73,7 +73,29 @@ Once you start installing AI tools (**Claude Code, Cursor, Windsurf, Codex, Gemi
    - **Automatic Safety Switches** give you 3 plain-language guardrails out of the box:
      - **PC Freeze Guard**: Real per-job RAM/CPU/GPU caps so one heavy test/build never freezes your machine or kills sibling work.
      - **Loop & Bill Brake**: Detects identical command repeats, `A↔B` / `A→B→C` ping-pong cycles, **Edit Thrash (`A→B→A` file reverts)**, repeated error signatures, API bursts (`429`), and output floods — with opt-in **Safe Auto-Pause (`SIGSTOP` / Win32 suspend)** that stops spend without losing session context.
-     - **Code Safety Scanner**: Pre-flight scan (`caprun scan`) of downloaded GitHub repos for install hooks, secret theft, and hidden prompt injections before running.
+     - **Code, Model & Extension Security Scanner**: Pre-flight static scanning of downloaded repos (`caprun scan`), local AI models (GGUF/Ollama/HF/Pickle via `--models`), installed IDE extensions for spyware & wallet stealers (`--extensions`), and AI-generated code vulnerabilities (`--audit`).
+
+---
+
+## 🆕 What's New ([Full Changelog](CHANGELOG.md))
+
+- **2026-12-29 · Anti-Spyware, Anti-Sabotage & Sandbox Hardening**:
+  - **IDE Extension Spyware Scanner (`caprun scan --extensions` & Web UI `🧩 Scan IDE Extensions`)**: Statically inspects VS Code, Cursor, Windsurf, Trae, and Antigravity extensions (up to 4 MiB bundled JS) for silent file-open Base64/`.env` exfil, hidden 0px iframes/tracking SDKs, wallet stealers, and known malicious IDs/C2 hosts + `Trae` app detection.
+  - **Reverse SSH Tunnel & Crypto-Miner Defense**: Blocks `ssh -R`/`-D`/`-W`/`RemoteForward`/`DynamicForward`, `autossh -R`, `chisel`, `frpc`, and miners (`xmrig`/`stratum+tcp://`) in the Claude `PreToolUse` hook and detects them in the live watchdog (zero false positives on `ssh host "grep -R ..."` or `ssh -L`).
+  - **Strict Allowlist (`--strict-allowlist`) & Host GPU Hiding (`--no-gpu`)**: Disables built-in default hosts (`github.com`, `pypi.org`, etc.) to allow ONLY explicitly configured hosts (enforced by monotonic DB policy floor), hides `CUDA`/`ROCm`/`HIP` for 0-GPU jobs, and adds crypto wallet paths (`~/.solana`, `~/.ethereum`, `~/.electrum`, Exodus/Ledger/MetaMask/Phantom) to the kernel vault.
+  - **Static Code Security Audit (`caprun scan --audit`) & Anti-Sabotage Cross-Review Flow**: High-signal static audit for hardcoded secrets, auth bypass, disabled TLS, and SQL/command injection, plus a built-in `caprun Flow` template (**Local Coder → Cross-Family Security Audit → Static Audit Gate**).
+- **2026-12-23 · Local AI Model Security Scanner (`caprun scan --models`)**: Seek-only static detection of GGUF `chat_template` poisoning, trailing-byte executables past the last tensor, Ollama manifests/blobs, HF `auto_map`, and Pickle opcodes.
+
+```bash
+# Static security scans for local AI models, installed IDE extensions, and generated code
+caprun scan --models
+caprun scan --extensions
+caprun scan --audit ./my-project
+
+# Air-gapped container sandbox or strict no-default-hosts allowlist + host GPU hiding
+caprun run --isolate docker --net off -- pytest
+caprun run --strict-allowlist --allow-host api.openai.com --no-gpu -- python agent.py
+```
 
 ---
 
@@ -91,13 +113,13 @@ Once you start installing AI tools (**Claude Code, Cursor, Windsurf, Codex, Gemi
 |---|---|
 | `caprun` | Open the live AI Workspace & Speed Guard in your browser (`http://127.0.0.1:7421`) |
 | `caprun install-app` | Install a native 1-click app icon (macOS `~/Applications/caprun.app` + `--dock`, Windows Start Menu/`--desktop`, Linux `.desktop`) |
-| `caprun scan [path]` | Pre-flight scan of a folder/repo for install hooks, secret theft, & hidden prompt injections |
+| `caprun scan [path] [--models\|--extensions\|--audit]` | Pre-flight scan of repos, local AI models (GGUF/Ollama/HF/Pickle), installed IDE extensions (VS Code/Cursor/Trae), and static code security audit (`--audit`) |
 | `caprun setup` | 1-step wizard to connect Claude Code hook & save remote SSH machines |
 | `caprun demo [-t target]` | Run the 5-second side-by-side OOM containment demo |
 | `caprun guard [status\|demo\|policy]` | Inspect Est. API spend & loop risks, run 3s Loop/Burst demo, or configure Auto-Pause & caps |
 | `caprun shield [status\|demo\|policy]` | Inspect forensic security audit log, run 5s Shield Demo, or switch `monitor`/`allowlist`/`off` |
 | `caprun status [-w]` | Terminal view of live detected agents, resource bars, and protected jobs |
-| `caprun run [--isolate docker\|bwrap] [--net allowlist\|off] -- <cmd>` | Run a command under CPU/RAM/GPU caps + Credential Vault Shield (or container sandbox) |
+| `caprun run [--isolate docker\|bwrap] [--net allowlist\|off] [--strict-allowlist] [--no-gpu] -- <cmd>` | Run a command under CPU/RAM/GPU caps + Credential Vault Shield (with container isolation, strict allowlist, or host GPU hiding) |
 | `caprun doctor [-t target]` | Check OS enforcement (cgroup v2 / Win32 Job Object / Seatbelt / Landlock / Docker / bwrap), RAM, GPUs |
 
 ---
@@ -122,10 +144,10 @@ caprun guard policy --auto-pause --session-usd 15 --hourly-usd 25 --max-repeat 6
 
 | Layer | Default | What It Blocks / Traces |
 |---|---|---|
-| **1. Kernel Credential Vault** | **ON** (`--no-shield` to opt out) | Blocks reading & writing `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `caprun` state/tokens, container sockets, macOS Keychain DB + `/usr/bin/security`, and browser Cookies/Login Data via **macOS Seatbelt** or **Linux Landlock LSM** (pure `ctypes`, fail-closed, no root), plus strips host API key env vars by default. |
-| **2. Egress Proxy + Secret DLP** | `monitor` (`--net allowlist` / `--net off`) | Default `monitor` blocks known exfil/webhook/tunnel sinks (`webhook.site`, `pastebin`, `ngrok`, plain-HTTP Discord webhooks, Telegram bots), host loopback/IMDS SSRF (`127.0.0.1`, `169.254.169.254`), and provider-mismatched API keys or private keys in outbound plain HTTP while allowing normal Cloud AI APIs. `--net allowlist` restricts traffic to allowed domains + kernel raw-TCP lockdown on macOS Seatbelt and Linux Landlock v4+. `--net off` disables outbound IP networking. |
-| **3. Live Watchdog & PreToolUse Hook** | **ON** | Watches child processes of live AI agents across macOS (`lsof`), Linux (`/proc/net/tcp`), and Windows (`GetExtendedTcpTable`). The Claude Code `PreToolUse` Bash hook blocks secret-theft & `curl \| bash` commands **before execution** (including inside heredocs) and stops identical retries, `A↔B` ping-pong cycles, Edit Thrash reverts, and repeated error loops. |
-| **4. Pre-Flight Scanner & Strong Isolation** | On-demand (`caprun scan`, `--isolate`) | `caprun scan <dir>` catches `package.json` install hooks, `.vscode/tasks.json` `folderOpen`, `.git/hooks` & `.git/config` exec keys, `.claude/settings.json` hooks, `.mcp.json`, `setup.py` exec, and invisible Unicode / HTML prompt injections. Add **`--isolate docker\|podman\|bwrap\|auto`** for ephemeral read-only, `--cap-drop ALL`, `--pull never`, `--network none` sandboxes. |
+| **1. Kernel Credential Vault** | **ON** (`--no-shield` to opt out) | Blocks reading & writing `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/gh`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, crypto wallets (`~/.solana`, `~/.ethereum`, `~/.electrum`, `~/.bitcoin`, Exodus/Ledger/MetaMask/Phantom), `caprun` state/tokens, container sockets, macOS Keychain DB + `/usr/bin/security`, and browser Cookies/Login Data via **macOS Seatbelt** or **Linux Landlock LSM** (pure `ctypes`, fail-closed, no root), strips host API key env vars by default, and hides host GPUs (`CUDA`/`ROCm`/`HIP`) with `--no-gpu`. |
+| **2. Egress Proxy + Secret DLP** | `monitor` (`--net allowlist` / `--strict-allowlist` / `--net off`) | Default `monitor` blocks known exfil/webhook/tunnel sinks (`webhook.site`, `pastebin`, `ngrok`, plain-HTTP Discord webhooks, Telegram bots), host loopback/IMDS SSRF (`127.0.0.1`, `169.254.169.254`), and provider-mismatched API keys or private keys in outbound plain HTTP while allowing normal Cloud AI APIs. `--net allowlist` restricts traffic to allowed domains + kernel raw-TCP lockdown on macOS Seatbelt and Linux Landlock v4+ (add `--strict-allowlist` to disable default hosts like `github.com`/`pypi.org` and allow ONLY explicitly configured hosts). `--net off` disables outbound IP networking. |
+| **3. Live Watchdog & PreToolUse Hook** | **ON** | Watches child processes of live AI agents across macOS (`lsof`), Linux (`/proc/net/tcp`), and Windows (`GetExtendedTcpTable`), including `ssh -R`/`-D`/`-W` reverse tunnels, crypto miners (`xmrig`/Stratum), and wallet reads. The Claude Code `PreToolUse` Bash hook blocks secret/wallet theft, `ssh -R`/`-D`/`RemoteForward` tunnels, crypto miners, and `curl \| bash` **before execution** (including inside heredocs) and stops identical retries, `A↔B` ping-pong cycles, Edit Thrash reverts, and repeated error loops. |
+| **4. Pre-Flight Scanner & Strong Isolation** | On-demand (`caprun scan`, `--isolate`) | `caprun scan <dir>` catches `package.json` install hooks, `.vscode/tasks.json` `folderOpen`, `.git/hooks` & `.git/config` exec keys, `.claude/settings.json` hooks, `.mcp.json`, `setup.py` exec, and invisible Unicode / HTML prompt injections. Add `--models` for GGUF/Ollama/HF/Pickle model malware, `--extensions` for VS Code/Cursor/Windsurf/Trae spyware & wallet stealers, and `--audit` for static anti-sabotage code auditing (hardcoded secrets, auth bypass, disabled TLS, SQLi/CMDi; paired with a built-in Cross-Model Security Review Flow template). Add **`--isolate docker\|podman\|bwrap\|auto`** for ephemeral read-only, `--cap-drop ALL`, `--pull never`, `--network none` sandboxes. |
 
 ### 2. What `caprun` Does NOT Stop (Honest Boundaries)
 

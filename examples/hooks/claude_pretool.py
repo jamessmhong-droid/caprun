@@ -41,8 +41,10 @@ _SHIELD_CRED_PATH_RE = re.compile(
     r"(?:\.ssh(?:[/\\](?:id_[a-z0-9_.-]+|config|authorized_keys|\*)|(?=\s|$))|"
     r"\.aws[/\\](?:credentials|config)|\.gnupg[/\\]|"
     r"\.config[/\\]gh[/\\]hosts\.yml|\.netrc|\.npmrc|\.pypirc|\.git-credentials|"
+    r"\.solana[/\\]id\.json|\.ethereum[/\\]keystore|\.electrum[/\\]wallets|\.bitcoin[/\\]wallet\.dat|"
     r"\.claude[/\\](?:\.credentials\.json|settings\.json|hooks)|\.codex[/\\]auth\.json|\.gemini[/\\]oauth_creds\.json|"
-    r"Library/Keychains|Library/Application Support/(?:Google/Chrome|Arc|BraveSoftware|Microsoft Edge)/[^\s]*(?:Login Data|Cookies))",
+    r"Library/Keychains|Library/Application Support/(?:Google/Chrome|Arc|BraveSoftware|Microsoft Edge)/[^\s]*(?:Login Data|Cookies)|"
+    r"Library/Application Support/(?:Exodus|Ledger Live|Electrum|MetaMask|Phantom))",
     re.IGNORECASE,
 )
 _SHIELD_CD_SSH_RE = re.compile(
@@ -76,6 +78,13 @@ _SHIELD_ENV_EXFIL_RE = re.compile(
     re.IGNORECASE,
 )
 _SHIELD_REVSHELL_RE = re.compile(r"(?:/dev/tcp/[^\s]+|\bnc(?:at)?\s+[^\n]*\s-e\s)", re.IGNORECASE)
+_SHIELD_MINER_RE = re.compile(
+    r"(?:stratum(?:\+tcp|\+ssl|\+tls|2\+tcp|2\+ssl)://|"
+    r"\b(?:xmrig|t-rex|lolminer|nbminer|gminer|phoenixminer|ethminer|cpuminer|minerd|cgminer|bfgminer|bzminer|rigel)(?:\.exe)?\b(?:\s+-[a-zA-Z-]|\s+--)|"
+    r"\b--donate-level\b)",
+    re.IGNORECASE,
+)
+_SSH_ARG_OPTS = frozenset({"b", "B", "c", "D", "E", "e", "F", "I", "i", "J", "L", "l", "m", "M", "O", "o", "p", "Q", "R", "S", "W", "w"})
 _SHIELD_REDACT_SECRET_RE = re.compile(
     r"(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{28,}|"
     r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
@@ -457,6 +466,60 @@ def _extract_decoded_base64_payloads(cmd: str) -> list:
     return out
 
 
+def _detect_ssh_tunnel_tokens(argv):
+    """Detect SSH reverse/dynamic/stdio tunnels (-R/-D/-W/RemoteForward/DynamicForward) and chisel/frpc."""
+    if not argv:
+        return None
+    exe = _base_exe(argv[0])
+    if exe == "frpc":
+        return "frpc reverse tunnel"
+    if exe == "chisel":
+        rest = argv[1:]
+        if "client" in rest and any(str(t).startswith("R:") for t in rest):
+            return "chisel reverse tunnel"
+        return None
+    if exe not in ("ssh", "autossh"):
+        return None
+    i = 1
+    n = len(argv)
+    while i < n:
+        tok = str(argv[i])
+        if tok == "--":
+            break
+        if not tok.startswith("-") or tok == "-":
+            break  # Reached destination hostname — stop so remote args like `grep -R` never false-positive!
+        if tok in ("-R", "-D", "-W"):
+            return f"ssh {tok}"
+        if tok == "-o":
+            if i + 1 < n:
+                opt_val = str(argv[i + 1]).strip().lower()
+                if opt_val.startswith("remoteforward"):
+                    return "ssh -o RemoteForward"
+                if opt_val.startswith("dynamicforward"):
+                    return "ssh -o DynamicForward"
+            i += 2
+            continue
+        if len(tok) == 2 and tok[1] in _SSH_ARG_OPTS:
+            i += 2
+            continue
+        if not tok.startswith("--") and len(tok) > 2:
+            for pos in range(1, len(tok)):
+                ch = tok[pos]
+                if ch in ("R", "D", "W"):
+                    return f"ssh -{ch}"
+                if ch == "o":
+                    rem = tok[pos + 1 :].strip().lower()
+                    if rem.startswith("remoteforward"):
+                        return "ssh -o RemoteForward"
+                    if rem.startswith("dynamicforward"):
+                        return "ssh -o DynamicForward"
+                    break
+                if ch in _SSH_ARG_OPTS:
+                    break  # Remaining chars belong to this option's value (e.g. -i/path/My-R-key)
+        i += 1
+    return None
+
+
 def _check_security_block(cmd: str, segments, _depth: int = 0):
     """Return (category, target, reason) if command attempts credential theft or exfiltration, else None."""
     if os.environ.get("CAPRUN_SHIELD_HOOK", "").lower() in ("0", "off", "false"):
@@ -520,7 +583,20 @@ def _check_security_block(cmd: str, segments, _depth: int = 0):
         )
         is_git_msg_only = exe == "git" and len(argv) >= 2 and argv[1] in ("commit", "tag")
         is_ssh_client = exe in _SSH_CLIENT_EXES
+        tun_hit = _detect_ssh_tunnel_tokens(argv)
+        if tun_hit:
+            return (
+                "suspicious_cmd",
+                tun_hit,
+                f"Blocked SSH/proxy reverse or dynamic tunnel ({tun_hit}) — potential backdoor or proxy exfiltration.",
+            )
         if not is_local_search:
+            if _SHIELD_MINER_RE.search(stripped):
+                return (
+                    "suspicious_cmd",
+                    "crypto-miner",
+                    "Blocked cryptocurrency miner or Stratum mining pool command.",
+                )
             m_sink = _SHIELD_EXFIL_SINK_RE.search(stripped)
             if m_sink:
                 return ("egress_blocked", m_sink.group(0), f"Blocked access to known exfiltration/webhook/paste sink ({m_sink.group(0)}).")

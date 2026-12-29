@@ -89,6 +89,14 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "enum": ["monitor", "allowlist", "off"],
                     "description": "Optional outbound network policy (monitor, strict allowlist, or offline air-gap)",
                 },
+                "strict_allowlist": {
+                    "type": "boolean",
+                    "description": "Disable built-in default allowlist hosts (github.com/pypi.org/etc.) when net='allowlist'",
+                },
+                "no_gpu": {
+                    "type": "boolean",
+                    "description": "Hide host GPUs (CUDA/ROCm/HIP) from this job when gpu=0",
+                },
                 "isolate": {
                     "type": "string",
                     "enum": ["host", "auto", "container", "docker", "podman", "bwrap"],
@@ -454,6 +462,8 @@ def handle_tool_call(
             eff_img = req_img
         else:
             eff_img = ""
+        eff_strict = bool(arguments.get("strict_allowlist", False)) or bool(shield_pol.get("strict_allowlist"))
+        eff_no_gpu = bool(arguments.get("no_gpu", False)) or bool(shield_pol.get("isolate_no_gpu"))
         payload = {
             "job_id": client_job_id,
             "command": cmd_val,
@@ -483,6 +493,8 @@ def handle_tool_call(
             "shield_enabled": shield_pol["enabled"],
             "net_policy": eff_net,
             "net_allow_hosts": list(shield_pol["allow_hosts"]),
+            "strict_allowlist": eff_strict,
+            "isolate_no_gpu": eff_no_gpu,
             "extra_deny_paths": list(shield_pol["extra_deny_paths"]),
             "isolate_mode": eff_iso,
             "container_image": eff_img,

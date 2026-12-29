@@ -71,6 +71,9 @@ CAPRUN_RUN_FLAGS = frozenset(
         "--no-shield",
         "--net",
         "--allow-host",
+        "--strict-allowlist",
+        "--no-default-allow",
+        "--no-gpu",
         "--isolate",
         "--image",
         "--json",
@@ -434,6 +437,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         shield_enabled = shield_pol["enabled"]
     net_policy = getattr(args, "net", None) or shield_pol["net"]
+    strict_allowlist_flag = bool(getattr(args, "strict_allowlist", False) or getattr(args, "no_default_allow", False))
+    strict_allowlist: Optional[bool] = True if strict_allowlist_flag else shield_pol["strict_allowlist"]
+    if strict_allowlist_flag and getattr(args, "net", None) in ("monitor", "open"):
+        sys.stderr.write("[caprun] usage error: --strict-allowlist requires --net allowlist (cannot combine with monitor/open)\n")
+        return EX_USAGE
+    if strict_allowlist and not getattr(args, "net", None) and net_policy in (None, "monitor", "open"):
+        net_policy = "allowlist"
+    isolate_no_gpu: Optional[bool] = True if getattr(args, "no_gpu", False) else shield_pol["isolate_no_gpu"]
     isolate_mode = getattr(args, "isolate", None) or shield_pol["isolate"] or "host"
     container_image = getattr(args, "image", None) or shield_pol["docker_image"] or ""
     allow_hosts = list(shield_pol["allow_hosts"]) + [str(h).strip().lower() for h in (getattr(args, "allow_host", None) or []) if str(h).strip()]
@@ -468,6 +479,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         "shield_enabled": shield_enabled,
         "net_policy": net_policy or "",
         "net_allow_hosts": allow_hosts,
+        "strict_allowlist": strict_allowlist,
+        "isolate_no_gpu": isolate_no_gpu,
         "extra_deny_paths": list(shield_pol["extra_deny_paths"]),
         "isolate_mode": isolate_mode,
         "container_image": container_image,
@@ -701,7 +714,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if sh_info:
         print(
             f"  shield:      {sh_info.get('label')} "
-            f"(vault={'on' if sh_cfg.get('enabled', True) else 'off'}, default_net={sh_cfg.get('net_policy', 'monitor')})"
+            f"(vault={'on' if sh_cfg.get('enabled', True) else 'off'}, "
+            f"default_net={sh_cfg.get('net_policy', 'monitor')}, "
+            f"strict_allowlist={'on' if sh_cfg.get('strict_allowlist') else 'off'}, "
+            f"no_gpu={'on' if sh_cfg.get('isolate_no_gpu') else 'off'})"
         )
     iso_rt = res.get("isolation_runtimes") or {}
     if iso_rt:
@@ -978,15 +994,18 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
-    from .inventory import scan_inventory_models
+    from .inventory import scan_inventory_extensions, scan_inventory_models
     from .scanner import scan_directory
 
-    if getattr(args, "models", False):
+    if getattr(args, "extensions", False):
+        res = scan_inventory_extensions()
+        res.setdefault("path", "installed IDE extensions (" + (", ".join(res.get("roots") or []) or "none found") + ")")
+    elif getattr(args, "models", False):
         res = scan_inventory_models("all")
         res.setdefault("path", "local AI model folders (" + (", ".join(res.get("roots") or []) or "none found") + ")")
     else:
         target_dir = args.path or str(Path.cwd())
-        res = scan_directory(target_dir)
+        res = scan_directory(target_dir, include_code_audit=bool(getattr(args, "audit", False)))
     if args.json:
         _print_json(res)
         return 0 if res.get("ok") else 1
@@ -1004,6 +1023,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
         model_bits.append(f"hf_cfg={mstats['hf_configs']}")
     if mstats.get("pickles"):
         model_bits.append(f"pickle={mstats['pickles']}")
+    if res.get("scanned_extensions") is not None:
+        model_bits.append(f"extensions={res['scanned_extensions']}")
+    if res.get("audit_enabled"):
+        model_bits.append("audit=on")
     model_suffix = (", " + ", ".join(model_bits)) if model_bits else ""
     print(
         f"[caprun scan] {res['path']} — risk={res['risk_level'].upper()} "
@@ -1044,6 +1067,14 @@ def cmd_shield(args: argparse.Namespace) -> int:
             req["enabled"] = False
         if args.allow_host is not None:
             req["allow_hosts"] = list(args.allow_host)
+        if getattr(args, "strict_allowlist", False):
+            req["strict_allowlist"] = True
+        elif getattr(args, "default_allowlist", False):
+            req["strict_allowlist"] = False
+        if getattr(args, "isolate_no_gpu", False):
+            req["isolate_no_gpu"] = True
+        elif getattr(args, "allow_host_gpu", False):
+            req["isolate_no_gpu"] = False
         res = tr.call("set_shield_config", req, timeout=15.0)
         if args.json:
             _print_json(res)
@@ -1052,6 +1083,8 @@ def cmd_shield(args: argparse.Namespace) -> int:
             print(
                 f"[caprun shield] target={target_alias} updated: "
                 f"vault={'on' if c.get('enabled') else 'off'}, net={c.get('net_policy')}, "
+                f"strict_allowlist={'on' if c.get('strict_allowlist') else 'off'}, "
+                f"isolate_no_gpu={'on' if c.get('isolate_no_gpu') else 'off'}, "
                 f"allow_hosts={c.get('allow_hosts')}"
             )
         else:
@@ -1114,7 +1147,10 @@ def cmd_shield(args: argparse.Namespace) -> int:
     print(f"caprun shield — target={target_alias} [{enf.get('label', '?')}]")
     print(
         f"  default_vault={'on' if sc.get('enabled', True) else 'off'}  "
-        f"default_net={sc.get('net_policy', 'monitor')}  allow_hosts={sc.get('allow_hosts') or []}"
+        f"default_net={sc.get('net_policy', 'monitor')}  "
+        f"strict_allowlist={'on' if sc.get('strict_allowlist') else 'off'}  "
+        f"isolate_no_gpu={'on' if sc.get('isolate_no_gpu') else 'off'}  "
+        f"allow_hosts={sc.get('allow_hosts') or []}"
     )
     evs = res.get("events") or []
     if not evs:
@@ -1346,6 +1382,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pr.add_argument("--allow-host", action="append", default=None, help="Extra allowed host for --net allowlist")
     pr.add_argument(
+        "--strict-allowlist",
+        "--no-default-allow",
+        dest="strict_allowlist",
+        action="store_true",
+        help="Disable built-in default allowlist hosts (github.com/pypi.org/etc.); allow ONLY --allow-host entries",
+    )
+    pr.add_argument(
+        "--no-gpu",
+        action="store_true",
+        help="Hide host GPUs (CUDA/ROCm/HIP) from this job when no GPU was requested",
+    )
+    pr.add_argument(
         "--isolate",
         choices=["host", "auto", "container", "docker", "podman", "bwrap"],
         default=None,
@@ -1449,6 +1497,8 @@ def build_parser() -> argparse.ArgumentParser:
     psc = sub.add_parser("scan", parents=[common], help="Scan a folder, repo, or local AI model (.gguf/.pt/.pkl) for malware & prompt injection")
     psc.add_argument("path", nargs="?", default=None, help="Directory or model file to scan (default: current directory)")
     psc.add_argument("--models", action="store_true", help="Scan all installed local AI model folders (Ollama, LM Studio, HuggingFace, ComfyUI)")
+    psc.add_argument("--extensions", action="store_true", help="Scan installed IDE extensions (VS Code, Cursor, Windsurf, Trae, Antigravity) for spyware & wallet stealers")
+    psc.add_argument("--audit", action="store_true", help="Also run static code vulnerability audit (hardcoded secrets, auth bypass, TLS disable, SQLi/CMDi)")
     psc.add_argument("--json", action="store_true")
     psc.set_defaults(func=cmd_scan)
 
@@ -1460,6 +1510,10 @@ def build_parser() -> argparse.ArgumentParser:
     psh.add_argument("--enable", action="store_true")
     psh.add_argument("--disable", action="store_true")
     psh.add_argument("--allow-host", action="append", default=None)
+    psh.add_argument("--strict-allowlist", action="store_true", help="Disable default allowlist hosts (github.com/pypi.org/etc.) in allowlist mode")
+    psh.add_argument("--default-allowlist", action="store_true", help="Re-enable default allowlist hosts in allowlist mode")
+    psh.add_argument("--isolate-no-gpu", action="store_true", help="Hide host GPUs from jobs that do not request a GPU")
+    psh.add_argument("--allow-host-gpu", action="store_true", help="Allow host GPU visibility for jobs without explicit --gpu")
     psh.add_argument("--limit", type=int, default=30)
     psh.add_argument("--json", action="store_true")
     psh.set_defaults(func=cmd_shield)

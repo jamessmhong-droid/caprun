@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .extension_scanner import scan_installed_extensions
 from .model_scanner import scan_model_directories
 from .worker import _chmod_safe, _replace_retry, flock_exclusive, funlock, state_root
 
@@ -328,6 +329,15 @@ def _discover_installed_tools(home: Path) -> List[Dict[str, Any]]:
             or _has_win_app(("Windsurf",), home),
         ),
         (
+            "trae",
+            "Trae",
+            "desktop_app",
+            lambda: _has_cli("trae", spath)
+            or (home / ".trae").is_dir()
+            or _has_mac_app(("Trae",), home)
+            or _has_win_app(("Trae",), home),
+        ),
+        (
             "claude_desktop",
             "Claude Desktop",
             "desktop_app",
@@ -535,6 +545,11 @@ def scan_inventory_models(key: str = "all") -> Dict[str, Any]:
     res = scan_model_directories(targets)
     res["key"] = clean_key
     return res
+
+
+def scan_inventory_extensions(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Statically scan installed IDE extension directories (VS Code, Cursor, Windsurf, Trae, Antigravity)."""
+    return scan_installed_extensions(home=home)
 
 
 # ---------------------------------------------------------------------------
