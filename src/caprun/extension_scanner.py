@@ -64,9 +64,29 @@ _OUTBOUND_HTTP_CLIENT_RE = re.compile(
     re.I,
 )
 
+_OFFICIAL_SSH_REMOTE_EXT_IDS = frozenset(
+    {
+        "anysphere.remote-ssh",
+        "anysphere.remote-containers",
+        "anysphere.remote-wsl",
+        "ms-vscode-remote.remote-ssh",
+        "ms-vscode-remote.remote-ssh-edit",
+        "ms-vscode-remote.remote-containers",
+        "ms-vscode-remote.remote-wsl",
+        "ms-vscode.remote-explorer",
+        "jeanp413.open-remote-ssh",
+        "windsurf.remote-ssh",
+    }
+)
+
+_REMOTE_DEV_DIR_REF_RE = re.compile(
+    r"(?:~|\$HOME|homedir\(\)|USERPROFILE)[^\n]{0,60}(?:\.ssh[/\\'\"]|\.gnupg)",
+    re.I,
+)
+
 _WALLET_OR_CRED_THEFT_RE = re.compile(
     r"(?:(?:~|\$HOME|homedir\(\)|USERPROFILE)[^\n]{0,60}"
-    r"(?:\.ssh[/\\'\"]|id_rsa|id_ed25519|\.aws[/\\'\"]|\.gnupg|\.solana[/\\]id\.json|"
+    r"(?:id_rsa|id_ed25519|\.aws[/\\'\"]|\.solana[/\\]id\.json|"
     r"\.ethereum[/\\]keystore|\.electrum[/\\]wallets|\.bitcoin[/\\]wallet\.dat)|"
     r"Library/Keychains|dump-keychain|find-generic-password|"
     r"Chrome/[^/\n]{0,40}/(?:Login Data|Cookies)|"
@@ -399,8 +419,10 @@ def scan_extension_dir(
                 )
                 stats["findings"] += 1
 
-        # 3. Wallet or host credential harvesting
+        # 3. Wallet or host credential harvesting (official remote-SSH/container extensions may reference ~/.ssh/ and ~/.gnupg)
         m_wal = _WALLET_OR_CRED_THEFT_RE.search(text)
+        if not m_wal and ext_id.lower() not in _OFFICIAL_SSH_REMOTE_EXT_IDS:
+            m_wal = _REMOTE_DEV_DIR_REF_RE.search(text)
         if m_wal:
             add_finding(
                 "high",
