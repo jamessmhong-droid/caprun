@@ -98,6 +98,12 @@ caprun scan --audit ./my-project
 # 완전 에어갭 컨테이너 격리 또는 기본 도메인까지 차단한 엄격 화이트리스트 + GPU 은닉 실행
 caprun run --isolate docker --net off -- pytest
 caprun run --strict-allowlist --allow-host api.openai.com --no-gpu -- python agent.py
+
+# (선택 · 관리자 권한) 스파이웨어 C2·트래커·채굴 포트 OS 전체 방화벽 차단 — 먼저 --dry-run으로 권한·규칙 미리보기
+caprun firewall status
+caprun firewall enable --dry-run
+caprun firewall enable
+caprun firewall disable
 ```
 
 ---
@@ -120,7 +126,7 @@ caprun run --strict-allowlist --allow-host api.openai.com --no-gpu -- python age
 | `caprun setup` | Claude Code 자동 안전벨트 훅 연결 및 원격 SSH 기기 등록 마법사 |
 | `caprun demo` | 5초 컴퓨터 멈춤(OOM) 방어 체험 |
 | `caprun guard [status\|demo\|policy]` | 추정 API 비용·무한루프 위험 조회, 3초 무한루프 방어 체험, 자동 일시정지 설정 |
-| `caprun shield [status\|demo\|policy]` | 보안 차단/감지 감사 로그 조회, 5초 보안 방어 체험, 네트워크 정책 전환 |
+| `caprun firewall [status\|enable\|disable\|block-app\|docker-lock]` | **(선택 · 관리자 권한)** 스파이웨어 C2·트래커·채굴 포트 OS 전체 차단. 실행 전 **무엇을 위해·어떤 권한·규칙 미리보기·원복 명령**을 먼저 안내(`--dry-run` 지원) |
 | `caprun status [-w]` | 터미널에서 감지된 AI·로컬 LLM·리소스·보호 작업 확인 |
 | `caprun run [--isolate docker\|bwrap] [--net allowlist\|off] [--strict-allowlist] [--no-gpu] -- <명령어>` | CPU/RAM/GPU 상한 + 자격증명 금고(또는 Docker/bwrap 컨테이너 격리 · 기본 도메인 차단 · 호스트 GPU 은닉)로 명령 실행 |
 | `caprun doctor [-t 기기]` | OS 보호 강도(cgroup v2 / Win32 Job Object / Seatbelt / Landlock / Docker / bwrap), RAM, GPU 진단 |

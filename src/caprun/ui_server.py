@@ -38,6 +38,7 @@ from .app_installer import (
     unregister_live_ui,
 )
 from .config import ConfigError, normalize_target_uri
+from .firewall import build_permission_plan, get_firewall_status
 from .flow import FlowManager
 from .inventory import (
     load_workspace_notes,
@@ -1009,6 +1010,7 @@ def make_handler(
                 "/api/action/open_inventory_folder",
                 "/api/action/scan_inventory_models",
                 "/api/action/scan_extensions",
+                "/api/action/firewall_preview",
                 "/api/action/cleanup_idle",
                 "/api/action/flow_save",
                 "/api/action/flow_delete",
@@ -1334,6 +1336,32 @@ def make_handler(
                 self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
+            if parsed.path == "/api/action/firewall_preview":
+                act = str(payload.get("action") or "enable").strip().lower()
+                raw_doms = payload.get("block_domains")
+                raw_ips = payload.get("block_ips")
+                if raw_doms is not None and not isinstance(raw_doms, list):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "block_domains must be a list"})
+                    return
+                if raw_ips is not None and not isinstance(raw_ips, list):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "block_ips must be a list"})
+                    return
+                try:
+                    plan = build_permission_plan(
+                        act,
+                        block_domains=[str(x) for x in (raw_doms or ())[:32]],
+                        block_ips=[str(x) for x in (raw_ips or ())[:32]],
+                        include_exfil_sinks=bool(payload.get("include_exfil_sinks", False)),
+                        block_mining_ports=bool(payload.get("block_mining_ports", True)),
+                        hosts_only=bool(payload.get("hosts_only", False)),
+                        app_path=str(payload.get("app_path") or ""),
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, plan)
+                return
+
             if parsed.path == "/api/action/cleanup_idle":
                 op = str(payload.get("op") or "pause").strip().lower()
                 if op not in ("pause", "terminate"):
@@ -1522,6 +1550,18 @@ def make_handler(
 
             if parsed.path == "/api/flows":
                 self._send_json(HTTPStatus.OK, hub.flow_manager.get_state_payload())
+                return
+
+            if parsed.path == "/api/firewall":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "status": get_firewall_status(state_dir=hub.state_dir),
+                        "enable_plan": build_permission_plan("enable"),
+                        "disable_plan": build_permission_plan("disable"),
+                    },
+                )
                 return
 
             if parsed.path == "/api/launch/options":

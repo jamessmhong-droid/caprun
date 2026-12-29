@@ -95,6 +95,12 @@ caprun scan --audit ./my-project
 # Air-gapped container sandbox or strict no-default-hosts allowlist + host GPU hiding
 caprun run --isolate docker --net off -- pytest
 caprun run --strict-allowlist --allow-host api.openai.com --no-gpu -- python agent.py
+
+# (Opt-in · Admin) Host-wide spyware C2 / tracker / mining-port defense — always preview with --dry-run first
+caprun firewall status
+caprun firewall enable --dry-run
+caprun firewall enable
+caprun firewall disable
 ```
 
 ---
@@ -117,7 +123,7 @@ caprun run --strict-allowlist --allow-host api.openai.com --no-gpu -- python age
 | `caprun setup` | 1-step wizard to connect Claude Code hook & save remote SSH machines |
 | `caprun demo [-t target]` | Run the 5-second side-by-side OOM containment demo |
 | `caprun guard [status\|demo\|policy]` | Inspect Est. API spend & loop risks, run 3s Loop/Burst demo, or configure Auto-Pause & caps |
-| `caprun shield [status\|demo\|policy]` | Inspect forensic security audit log, run 5s Shield Demo, or switch `monitor`/`allowlist`/`off` |
+| `caprun firewall [status\|enable\|disable\|block-app\|docker-lock]` | **(Opt-in · Admin)** Host-wide C2/tracker/mining-port firewall defense — prints **purpose, exact OS privilege, rule preview & rollback** before requesting `sudo`/UAC (`--dry-run` supported) |
 | `caprun status [-w]` | Terminal view of live detected agents, resource bars, and protected jobs |
 | `caprun run [--isolate docker\|bwrap] [--net allowlist\|off] [--strict-allowlist] [--no-gpu] -- <cmd>` | Run a command under CPU/RAM/GPU caps + Credential Vault Shield (with container isolation, strict allowlist, or host GPU hiding) |
 | `caprun doctor [-t target]` | Check OS enforcement (cgroup v2 / Win32 Job Object / Seatbelt / Landlock / Docker / bwrap), RAM, GPUs |

@@ -1292,6 +1292,100 @@ def cmd_guard(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_firewall(args: argparse.Namespace) -> int:
+    from .firewall import (
+        apply_firewall_plan,
+        build_permission_plan,
+        format_permission_plan_text,
+        get_firewall_status,
+    )
+
+    action = args.firewall_action or "status"
+    if action == "status":
+        st = get_firewall_status(state_dir=args.state_dir)
+        if args.json:
+            _print_json(st)
+            return 0
+        print(f"caprun firewall — os={st['os']}")
+        print(
+            f"  hosts sinkhole:  {'ON' if st['hosts_enabled'] else 'OFF'} "
+            f"({st['blocked_domain_count']} blocked domain(s), {st['hosts_path']})"
+        )
+        print(f"  host firewall:   {'ACTIVE' if st['firewall_active'] else 'OFF'}")
+        if st["os"] == "darwin":
+            tp = ", ".join(st["third_party_firewalls"]) if st["third_party_firewalls"] else "none detected"
+            print(
+                f"  macOS PF:        available={st['pf_available']} "
+                f"anchor={st['pf_anchor_present']} conf_linked={st['pf_conf_linked']}  |  per-app FW: {tp}"
+            )
+            if not st["third_party_firewalls"]:
+                print("  [note] Per-GUI-app blocking on macOS requires an Apple Network Extension (e.g. free LuLu / Little Snitch).")
+        elif st["os"] == "linux":
+            print(
+                f"  Linux stack:     nft={st['nft_available']} (rule_file={st['nft_file_present']})  "
+                f"iptables={st['iptables_available']}  docker={st['docker_available']}"
+            )
+        if not st["hosts_enabled"] and not st["firewall_active"]:
+            print("\n  Preview changes safely (no admin required): caprun firewall enable --dry-run")
+        return 0
+
+    app_path = getattr(args, "app_path", None) or getattr(args, "target_arg", None) or ""
+    plan = build_permission_plan(
+        action,
+        block_domains=list(args.block_domain or ()),
+        block_ips=list(args.block_ip or ()),
+        include_exfil_sinks=bool(args.include_exfil_sinks),
+        block_mining_ports=(not bool(args.no_mining_ports)),
+        hosts_only=bool(args.hosts_only),
+        app_path=app_path,
+        proxy_port=args.proxy_port,
+    )
+    if not plan["supported_on_os"]:
+        if args.json:
+            _print_json({"ok": False, "supported_on_os": False, "plan": plan})
+        else:
+            print(format_permission_plan_text(plan))
+        return 0
+
+    if args.dry_run:
+        res = apply_firewall_plan(plan, dry_run=True, state_dir=args.state_dir)
+        if args.json:
+            _print_json(res)
+        else:
+            print(format_permission_plan_text(plan))
+            if res.get("ok"):
+                print("\n[dry-run] Syntax valid — no files or firewall rules were modified.")
+            else:
+                sys.stderr.write(f"\n[caprun firewall] validation failed: {res.get('error')}\n")
+        return 0 if res.get("ok") else 1
+
+    if not args.json:
+        print(format_permission_plan_text(plan))
+        print("")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            sys.stderr.write(
+                "[caprun firewall] aborted: non-interactive stdin requires --yes after reviewing `--dry-run`.\n"
+            )
+            return EX_USAGE
+        try:
+            ans = input("Proceed with administrator approval and apply these changes? [y/N]: ").strip().lower()
+        except EOFError:
+            ans = ""
+        if ans not in ("y", "yes"):
+            print("[caprun firewall] canceled — no system changes made.")
+            return 0
+
+    res = apply_firewall_plan(plan, dry_run=False, state_dir=args.state_dir)
+    if args.json:
+        _print_json(res)
+    elif res.get("ok"):
+        print(f"[caprun firewall] {action} applied cleanly. Rollback: {plan['rollback_cmd']}")
+    else:
+        sys.stderr.write(f"[caprun firewall] error: {res.get('error')}\n")
+    return 0 if res.get("ok") else 1
+
+
 def cmd_hook(args: argparse.Namespace) -> int:
     from .hooks import AGENTS_SNIPPET, HOOK_SCRIPT
 
@@ -1535,6 +1629,31 @@ def build_parser() -> argparse.ArgumentParser:
     pgd.add_argument("--edit-thrash", type=int, default=None, help="Flag/pause session after N A->B->A file state reverts in 10m")
     pgd.add_argument("--json", action="store_true")
     pgd.set_defaults(func=cmd_guard)
+
+    # firewall (opt-in admin-privilege host defense with permission consent guide)
+    pfw = sub.add_parser(
+        "firewall",
+        parents=[common],
+        help="Opt-in host-wide C2/tracker/mining firewall defense (shows permission plan before sudo/UAC)",
+    )
+    pfw.add_argument(
+        "firewall_action",
+        nargs="?",
+        choices=["status", "enable", "disable", "block-app", "unblock-app", "docker-lock", "docker-unlock"],
+        default="status",
+    )
+    pfw.add_argument("target_arg", nargs="?", default=None, help="Executable path for block-app / unblock-app (Windows)")
+    pfw.add_argument("--dry-run", action="store_true", help="Validate & preview exact rules and permissions without elevation")
+    pfw.add_argument("-y", "--yes", action="store_true", help="Skip interactive confirmation prompt after reviewing plan")
+    pfw.add_argument("--block-domain", action="append", default=None, help="Additional domain to sinkhole in hosts file")
+    pfw.add_argument("--block-ip", action="append", default=None, help="Additional public IP/CIDR to drop in host firewall")
+    pfw.add_argument("--include-exfil-sinks", action="store_true", help="Also sinkhole webhook.site/pastebin/requestbin/etc.")
+    pfw.add_argument("--no-mining-ports", action="store_true", help="Do not add external crypto-mining port drop rules")
+    pfw.add_argument("--hosts-only", action="store_true", help="Only update hosts file sinkhole (skip PF/nft/Defender rules)")
+    pfw.add_argument("--app-path", default=None, help="Executable path for block-app / unblock-app")
+    pfw.add_argument("--proxy-port", type=int, default=None, help="Allowed caprun proxy port for Linux docker-lock")
+    pfw.add_argument("--json", action="store_true")
+    pfw.set_defaults(func=cmd_firewall)
 
     # hook
     ph = sub.add_parser("hook", parents=[common], help="Print PreToolUse hook script or AGENTS.md/CLAUDE.md snippet")

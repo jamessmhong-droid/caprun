@@ -2,6 +2,14 @@
 
 All notable changes to `caprun` are documented in this file.
 
+## 2026-12-29 — Opt-In Administrator Host Firewall (`caprun firewall`)
+
+- Added zero-dependency `src/caprun/firewall.py` and `caprun firewall [status|enable|disable|block-app|unblock-app|docker-lock|docker-unlock]` with **transparent Permission Consent Plans** (explaining purpose, exact OS privilege requested, modified files/anchors, rule preview, honest OS limits, and 1-command rollback before requesting `sudo`/UAC).
+- **macOS**: `/etc/hosts` sinkhole (with `.caprun.bak` backup + `dscacheutil -flushcache`, never `killall`) + isolated `com.caprun.shield` PF anchor pre-validated via `/sbin/pfctl -nf` + `pfctl -E`/`-X` token tracking + LuLu/Little Snitch detection.
+- **Linux**: `/etc/hosts` sinkhole + isolated `inet caprun_shield` `nftables` table + `docker-lock`/`docker-unlock` (`iptables` `DOCKER-USER` chain).
+- **Windows**: `hosts` sinkhole + `CaprunShield` outbound rules + per-binary `block-app`/`unblock-app` via single elevated PowerShell UAC prompt.
+- **Web UI**: Read-only `GET /api/firewall` + CSRF-guarded `POST /api/action/firewall_preview` + interactive Permission Consent Guide panel (never silently invokes `sudo`/UAC or asks for passwords over HTTP).
+
 ## 2026-12-29 — Anti-Spyware, Anti-Sabotage & Sandbox Hardening
 
 - **IDE Extension Static Security Scanner (`caprun scan --extensions` & Web UI)**:

@@ -2018,6 +2018,7 @@ UI_HTML = r"""<!DOCTYPE html>
         </div>
         <div id="simpleSafetyGrid" class="safety-grid"></div>
         <div id="simpleRepoScanPanel" class="simple-scan-wrap hidden"></div>
+        <div id="simpleFirewallPanel" class="simple-scan-wrap hidden"></div>
       </section>
 
       <section class="card" id="flowSection">
@@ -2063,6 +2064,7 @@ UI_HTML = r"""<!DOCTYPE html>
         </div>
         <div id="shieldToolbar" class="shield-toolbar"></div>
         <div id="repoScanPanel" class="hidden"></div>
+        <div id="firewallPanel" class="hidden"></div>
         <div id="shieldLiveAlerts"></div>
         <div id="shieldFeed"></div>
       </section>
@@ -2768,6 +2770,11 @@ UI_HTML = r"""<!DOCTYPE html>
   let extScanResult = null;
   let extScanLoading = false;
   let scanAuditCode = false;
+  let firewallData = null;
+  let firewallPanelOpen = false;
+  let firewallPreview = null;
+  let firewallLoading = false;
+  let fwOpts = { include_exfil_sinks: false, block_mining_ports: true, hosts_only: false };
   let confirmCleanupIdle = false;
   let confirmCleanupSnapshot = null;
   let cleanupIdleInFlight = "";
@@ -4874,6 +4881,10 @@ UI_HTML = r"""<!DOCTYPE html>
       renderRepoScanPanel();
     });
 
+    const fwB = el("button", "btn btn-xs btn-ghost", "");
+    fwB.type = "button";
+    fwB.addEventListener("click", () => toggleFirewallPanel());
+
     const clrB = el("button", "btn btn-xs btn-ghost", "");
     clrB.type = "button";
     clrB.addEventListener("click", async () => {
@@ -4893,9 +4904,10 @@ UI_HTML = r"""<!DOCTYPE html>
 
     right.appendChild(sDemoB);
     right.appendChild(scanB);
+    right.appendChild(fwB);
     right.appendChild(clrB);
     bar.replaceChildren(left, right);
-    shieldToolbarEls = { bar, enfPill, netSel, netOpts, strictB, sDemoB, scanB, clrB };
+    shieldToolbarEls = { bar, enfPill, netSel, netOpts, strictB, sDemoB, scanB, fwB, clrB };
     return shieldToolbarEls;
   }
 
@@ -5035,6 +5047,171 @@ UI_HTML = r"""<!DOCTYPE html>
     panel.appendChild(box);
   }
 
+  async function loadFirewallStatus() {
+    try {
+      const r = await fetch("/api/firewall");
+      if (r.ok) {
+        firewallData = await r.json();
+        if (!firewallPreview && firewallData.enable_plan) firewallPreview = firewallData.enable_plan;
+      }
+    } catch (_) {}
+    renderFirewallPanel();
+  }
+
+  async function loadFirewallPreview(action) {
+    if (READ_ONLY || !SESSION_TOKEN) return;
+    firewallLoading = true;
+    renderFirewallPanel();
+    try {
+      const res = await postAction("/api/action/firewall_preview", {
+        action: action || "enable",
+        include_exfil_sinks: Boolean(fwOpts.include_exfil_sinks),
+        block_mining_ports: Boolean(fwOpts.block_mining_ports),
+        hosts_only: Boolean(fwOpts.hosts_only),
+      });
+      firewallPreview = res;
+    } catch (e) {
+      firewallPreview = { ok: false, error: String(e) };
+    } finally {
+      firewallLoading = false;
+      renderFirewallPanel();
+    }
+  }
+
+  function toggleFirewallPanel() {
+    firewallPanelOpen = !firewallPanelOpen;
+    if (firewallPanelOpen && !firewallData) {
+      loadFirewallStatus();
+    } else if (firewallPanelOpen && !READ_ONLY && SESSION_TOKEN) {
+      loadFirewallPreview("enable");
+    }
+    renderFirewallPanel();
+  }
+
+  function renderFirewallPanel() {
+    const advPanel = document.getElementById("firewallPanel");
+    const simplePanel = document.getElementById("simpleFirewallPanel");
+    const panel = (uiMode === "simple" && simplePanel) ? simplePanel : advPanel;
+    const other = (panel === simplePanel) ? advPanel : simplePanel;
+    if (other) {
+      other.classList.add("hidden");
+      other.replaceChildren();
+    }
+    if (!panel || !firewallPanelOpen) {
+      if (panel) {
+        panel.classList.add("hidden");
+        panel.replaceChildren();
+      }
+      return;
+    }
+    const isKo = lang === "ko";
+    panel.classList.remove("hidden");
+    panel.replaceChildren();
+    const box = el("div", "scan-box");
+
+    const head = el("div", "inv-model-scan-head");
+    head.appendChild(el("span", "", isKo
+      ? "🧱 호스트 방화벽 · 관리자 권한 방어 안내 (웹 UI는 sudo/암호를 절대 실행하지 않음)"
+      : "🧱 Host Firewall · Admin Permission Guide (Web UI never invokes sudo/UAC)"));
+    const clB = el("button", "btn btn-xs btn-ghost", t("closeBtn"));
+    clB.type = "button";
+    clB.addEventListener("click", () => { firewallPanelOpen = false; renderFirewallPanel(); });
+    head.appendChild(clB);
+    box.appendChild(head);
+
+    const st = (firewallData && firewallData.status) || null;
+    if (st) {
+      const tp = (st.third_party_firewalls || []).join(", ");
+      const stLine = isKo
+        ? ("현재 상태: hosts 차단 " + (st.hosts_enabled ? ("ON (" + st.blocked_domain_count + "개 도메인)") : "OFF")
+          + " · 방화벽 규칙 " + (st.firewall_active ? "ACTIVE" : "OFF")
+          + (st.os === "darwin" ? (" · 개별 앱 방화벽: " + (tp || "미감지")) : ""))
+        : ("Status: hosts sinkhole " + (st.hosts_enabled ? ("ON (" + st.blocked_domain_count + " domains)") : "OFF")
+          + " · firewall " + (st.firewall_active ? "ACTIVE" : "OFF")
+          + (st.os === "darwin" ? (" · per-app FW: " + (tp || "none")) : ""));
+      box.appendChild(el("div", "section-sub", stLine));
+    }
+
+    if (!READ_ONLY && SESSION_TOKEN) {
+      const optRow = el("div", "toolbar-group");
+      const mkToggle = (key, lblKo, lblEn) => {
+        const b = el("button", "btn btn-xs " + (fwOpts[key] ? "btn-ok" : "btn-ghost"),
+          (fwOpts[key] ? "✓ " : "") + (isKo ? lblKo : lblEn));
+        b.type = "button";
+        b.addEventListener("click", () => {
+          fwOpts[key] = !fwOpts[key];
+          loadFirewallPreview("enable");
+        });
+        return b;
+      };
+      optRow.appendChild(mkToggle("include_exfil_sinks", "악성 웹훅 싱크 포함", "Include Exfil Sinks"));
+      optRow.appendChild(mkToggle("block_mining_ports", "외부 채굴 포트 차단", "Block Mining Ports"));
+      optRow.appendChild(mkToggle("hosts_only", "hosts 파일만 적용", "Hosts File Only"));
+      const disB = el("button", "btn btn-xs btn-ghost", isKo ? "원복 계획 미리보기" : "Preview Rollback");
+      disB.type = "button";
+      disB.addEventListener("click", () => loadFirewallPreview("disable"));
+      optRow.appendChild(disB);
+      box.appendChild(optRow);
+    }
+
+    if (firewallLoading) {
+      box.appendChild(el("div", "section-sub", t("loadingLogs")));
+    } else if (firewallPreview && firewallPreview.ok) {
+      const p = firewallPreview;
+      const card = el("div", "scan-finding medium");
+      card.appendChild(el("strong", "", isKo ? ("① 무엇을 위해? — " + p.title_ko) : ("① Purpose — " + p.title_en)));
+      for (const line of ((isKo ? p.purpose_ko : p.purpose_en) || [])) {
+        card.appendChild(el("div", "", "• " + line));
+      }
+      box.appendChild(card);
+
+      const privCard = el("div", "scan-finding low");
+      privCard.appendChild(el("strong", "", isKo ? "② 어떤 관리자 권한을 요청하나요?" : "② Administrator Privilege Requested"));
+      privCard.appendChild(el("div", "", isKo ? p.privilege_ko : p.privilege_en));
+      if ((p.targets || []).length) {
+        privCard.appendChild(el("div", "sec-cmd", (isKo ? "변경 대상: " : "Targets: ") + p.targets.join(" | ")));
+      }
+      box.appendChild(privCard);
+
+      const prev = p.preview_rules || {};
+      const ruleTxt = [prev.hosts_block || "", prev.firewall_rules || ""].filter(Boolean).join("\n").trim();
+      if (ruleTxt) {
+        const ruleBox = el("div", "sec-cmd");
+        ruleBox.textContent = ruleTxt.slice(0, 1200);
+        box.appendChild(ruleBox);
+      }
+
+      if (p.os_honest_note_ko || p.os_honest_note_en) {
+        box.appendChild(el("div", "inv-model-tip", "ℹ️ " + (isKo ? p.os_honest_note_ko : p.os_honest_note_en)));
+      }
+
+      const cmdRow = el("div", "toolbar-group");
+      const runCmd = p.cli_command || "caprun firewall enable";
+      const copyRun = el("button", "btn btn-xs btn-primary",
+        isKo ? ("📋 터미널 실행 명령 복사: " + runCmd) : ("📋 Copy Command: " + runCmd));
+      copyRun.type = "button";
+      copyRun.addEventListener("click", () => {
+        if (navigator.clipboard) navigator.clipboard.writeText(runCmd).catch(() => {});
+        showToast(isKo ? "터미널에 붙여 넣어 권한 승인 후 실행하세요: " + runCmd : "Copied command: " + runCmd, false);
+      });
+      cmdRow.appendChild(copyRun);
+      if (p.rollback_cmd) {
+        const copyRb = el("button", "btn btn-xs btn-ghost",
+          isKo ? ("↩ 원복 복사: " + p.rollback_cmd) : ("↩ Rollback: " + p.rollback_cmd));
+        copyRb.type = "button";
+        copyRb.addEventListener("click", () => {
+          if (navigator.clipboard) navigator.clipboard.writeText(p.rollback_cmd).catch(() => {});
+          showToast(isKo ? "원복 명령어 복사됨" : "Copied rollback command", false);
+        });
+        cmdRow.appendChild(copyRb);
+      }
+      box.appendChild(cmdRow);
+    } else if (firewallPreview && !firewallPreview.ok) {
+      box.appendChild(el("div", "err-box", firewallPreview.error || "Preview failed"));
+    }
+    panel.appendChild(box);
+  }
+
   function renderSecurityShield(targetMap) {
     const tb = ensureShieldToolbar();
     const tgt = activeShieldTarget(targetMap);
@@ -5056,6 +5233,7 @@ UI_HTML = r"""<!DOCTYPE html>
     }
     tb.sDemoB.textContent = t("shieldDemoBtn");
     tb.scanB.textContent = t("shieldScanBtn");
+    tb.fwB.textContent = lang === "ko" ? "🧱 호스트 방화벽 (관리자)" : "🧱 Host Firewall (Admin)";
     tb.clrB.textContent = t("shieldClearBtn");
 
     const hideMut = READ_ONLY || !SESSION_TOKEN;
@@ -5071,6 +5249,7 @@ UI_HTML = r"""<!DOCTYPE html>
     tb.strictB.classList.toggle("hidden", hideMut || curPol !== "allowlist");
     tb.sDemoB.classList.toggle("hidden", hideMut);
     tb.scanB.classList.toggle("hidden", hideMut);
+    tb.fwB.classList.toggle("hidden", !SESSION_TOKEN);
     tb.clrB.classList.toggle("hidden", hideMut);
 
     const allLive = [];
@@ -6214,6 +6393,25 @@ UI_HTML = r"""<!DOCTYPE html>
     }
     t3.appendChild(a3);
     grid.appendChild(t3);
+
+    // Switch 4: Opt-in Administrator Host Firewall Guide
+    const t4 = el("div", "safety-tile");
+    const h4 = el("div", "safety-tile-head");
+    h4.appendChild(el("span", "", isKo ? "🧱 호스트 방화벽 (선택 · 관리자)" : "🧱 Host Firewall (Opt-in Admin)"));
+    const fwSt = (firewallData && firewallData.status) || null;
+    const fwOn = Boolean(fwSt && (fwSt.hosts_enabled || fwSt.firewall_active));
+    h4.appendChild(el("span", "pill " + (fwOn ? "pill-cap" : "pill-muted"), fwOn ? (isKo ? "적용됨 ✓" : "ACTIVE ✓") : (isKo ? "선택" : "Optional")));
+    t4.appendChild(h4);
+    t4.appendChild(el("div", "safety-tile-desc", isKo
+      ? "스파이웨어 C2·트래커 도메인·공인 C2 IP·채굴 포트를 OS 전체에서 차단합니다. 적용 전 어떤 권한을 요청하는지 먼저 확인합니다."
+      : "Blocks spyware C2 domains, trackers, C2 IPs, and mining ports host-wide. Reviews exact admin permissions before applying."));
+    const a4 = el("div", "safety-tile-actions");
+    const fwOpenB = el("button", "btn btn-xs btn-ghost", isKo ? "🔐 권한·규칙 미리보기" : "🔐 Preview Permissions");
+    fwOpenB.type = "button";
+    fwOpenB.addEventListener("click", () => toggleFirewallPanel());
+    a4.appendChild(fwOpenB);
+    t4.appendChild(a4);
+    grid.appendChild(t4);
   }
 
   function renderInventory(detectedEntries, llmEntries) {
