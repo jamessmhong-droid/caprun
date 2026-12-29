@@ -593,12 +593,12 @@ def build_permission_plan(
             os_note_ko = (
                 "macOS는 OS 정책상 관리자 권한 `pfctl`로도 개별 GUI 앱(예: Trae) 단위 차단이 불가능합니다. "
                 "도메인·C2 IP·채굴 포트는 caprun이 호스트 전체로 차단하며, 개별 GUI 앱 아웃바운드 차단은 "
-                "Apple 공증 Network Extension(무료 LuLu 또는 Little Snitch)과 함께 사용하세요."
+                "Apple 공증 Network Extension(무료 LuLu: `brew install --cask lulu` 또는 Little Snitch)과 함께 사용하세요."
             )
             os_note_en = (
                 "On macOS, `pfctl` cannot filter arbitrary GUI apps by binary path. "
                 "caprun blocks domains, C2 IPs, and mining ports host-wide; pair with an Apple-notarized "
-                "Network Extension (free LuLu or Little Snitch) for per-app GUI blocking."
+                "Network Extension (free LuLu: `brew install --cask lulu`, or Little Snitch) for per-app GUI blocking."
             )
         elif target_os == "linux":
             privilege_ko = "Linux `sudo` 관리자 권한 (`/etc/hosts` 갱신 및 `nftables` 격리 테이블 적용)"
@@ -698,11 +698,13 @@ def build_permission_plan(
             if target_os == "darwin":
                 os_note_ko = (
                     "macOS는 `pfctl`로 개별 GUI 앱(예: Trae)을 바이너리 경로 단위로 차단할 수 없습니다. "
-                    "CLI 도구는 `caprun run --net off -- <명령>`, GUI 앱은 Apple 공증 무료 방화벽인 **LuLu** 또는 **Little Snitch**를 사용하세요."
+                    "CLI 도구는 `caprun run --net off -- <명령>`, GUI 앱은 Apple 공증 무료 방화벽인 "
+                    "**LuLu** (`brew install --cask lulu`) 또는 **Little Snitch**를 사용하세요."
                 )
                 os_note_en = (
                     "macOS `pfctl` cannot filter arbitrary GUI apps by binary path. "
-                    "Use `caprun run --net off -- <cmd>` for CLI tools, or **LuLu** / **Little Snitch** for GUI apps."
+                    "Use `caprun run --net off -- <cmd>` for CLI tools, or **LuLu** (`brew install --cask lulu`) "
+                    "/ **Little Snitch** for GUI apps."
                 )
             else:
                 os_note_ko = (

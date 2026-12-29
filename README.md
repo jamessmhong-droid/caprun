@@ -79,6 +79,10 @@ Once you start installing AI tools (**Claude Code, Cursor, Windsurf, Codex, Gemi
 
 ## 🆕 What's New ([Full Changelog](CHANGELOG.md))
 
+- **2026-12-29 · Opt-In Administrator Host Firewall (`caprun firewall`) & macOS LuLu Companion**:
+  - **Transparent Permission Consent Guide (`--dry-run` & Web UI)**: Displays purpose, exact OS privileges, modified files/anchors, rule preview, and 1-command rollback (`caprun firewall disable`) before requesting `sudo`/UAC (Web UI never invokes elevation or asks for passwords).
+  - **Isolated Per-OS Firewall Enforcement**: macOS (`/etc/hosts` sinkhole + isolated `com.caprun.shield` PF anchor + automatic `LuLu`/`Little Snitch` detection), Linux (isolated `inet caprun_shield` `nftables` table + `docker-lock` for `DOCKER-USER`), Windows (`CaprunShield` rules + native per-`.exe` `block-app`).
+  - **macOS Per-GUI-App Companion**: Because macOS `pfctl` cannot filter arbitrary GUI apps by binary path, pair with the free open-source **LuLu** firewall (`brew install --cask lulu`) for per-app blocking (e.g. `Trae.app`); `caprun firewall status` detects it automatically.
 - **2026-12-29 · Anti-Spyware, Anti-Sabotage & Sandbox Hardening**:
   - **IDE Extension Spyware Scanner (`caprun scan --extensions` & Web UI `🧩 Scan IDE Extensions`)**: Statically inspects VS Code, Cursor, Windsurf, Trae, and Antigravity extensions (up to 4 MiB bundled JS) for silent file-open Base64/`.env` exfil, hidden 0px iframes/tracking SDKs, wallet stealers, and known malicious IDs/C2 hosts + `Trae` app detection.
   - **Reverse SSH Tunnel & Crypto-Miner Defense**: Blocks `ssh -R`/`-D`/`-W`/`RemoteForward`/`DynamicForward`, `autossh -R`, `chisel`, `frpc`, and miners (`xmrig`/`stratum+tcp://`) in the Claude `PreToolUse` hook and detects them in the live watchdog (zero false positives on `ssh host "grep -R ..."` or `ssh -L`).
@@ -157,7 +161,8 @@ caprun guard policy --auto-pause --session-usd 15 --hourly-usd 25 --max-repeat 6
 
 ### 2. What `caprun` Does NOT Stop (Honest Boundaries)
 
-`caprun` is **not an antivirus, EDR, or full host firewall**:
+`caprun` runs by default as a **rootless sandbox & shield** rather than an antivirus/EDR (opt-in host-wide C2, tracker, and mining-port blocking is available separately via `caprun firewall enable`):
+- **macOS per-GUI-app outbound filtering**: macOS `pfctl` cannot filter arbitrary `.app` bundles by binary path. Use `caprun firewall enable` for host-wide domain/C2-IP/mining-port blocking and pair with an Apple-notarized Network Extension such as free **LuLu** (`brew install --cask lulu`) or **Little Snitch** for per-GUI-app rules.
 - **Host-mode Shield vs. `--isolate` containment**: Host-mode macOS Seatbelt and Linux Landlock act as a practical guard against accidental/opportunistic credential reads and raw TCP bypasses, but host-mode processes can still reach non-TCP host IPC (e.g. macOS Mach/XPC, Linux D-Bus, UDP/DNS if `unshare --net` is unavailable). **For truly untrusted repos or binaries, use `--isolate docker` (default `--net off` = `--network none` air-gap), `--isolate bwrap`, or a dedicated VM (Firecracker / Lima / OrbStack).**
 - **Docker `--net allowlist|monitor` uses the default bridge**: When overriding `--isolate docker`'s air-gap default with `--net allowlist` or `--net monitor`, proxy-aware clients are filtered by `caprun`'s authenticated DLP proxy, but raw sockets inside the Docker bridge are not blocked by host iptables.
 - **Encrypted HTTPS exfiltration to allowlisted domains**: `caprun` never installs a TLS MITM cert, so encrypted payloads sent to an allowlisted domain aren't decrypted. Use `--net off` for untrusted code that needs zero internet access.

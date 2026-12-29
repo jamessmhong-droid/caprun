@@ -82,6 +82,10 @@ AI를 처음 쓰기 시작하면 **Claude Code, Cursor, Windsurf, Codex, Gemini,
 
 ## 🆕 최근 업데이트 ([전체 변경 이력: CHANGELOG.md](CHANGELOG.md))
 
+- **2026-12-29 · 선택형 관리자 호스트 방화벽 (`caprun firewall`) & macOS LuLu 연동**:
+  - **투명한 권한 승인 가이드 (`--dry-run` · 웹 UI)**: 관리자 권한을 요청하기 전에 변경 목적·OS 권한 범위·수정 파일·규칙 미리보기·1줄 원복(`caprun firewall disable`)을 먼저 안내합니다(웹 UI는 비밀번호나 `sudo`/UAC를 직접 실행하지 않음).
+  - **OS별 격리 방화벽 적용**: macOS(`/etc/hosts` 싱크홀 + 격리 `com.caprun.shield` PF 앵커 + `LuLu`/`Little Snitch` 자동 감지), Linux(`nftables` 격리 테이블 + Docker 브리지 우회 차단 `docker-lock`), Windows(`CaprunShield` 방화벽 + 개별 `.exe` 차단 `block-app`).
+  - **macOS 개별 GUI 앱 차단 병행 안내**: macOS `pfctl`은 구조상 GUI 앱 바이너리 단위 필터링을 지원하지 않으므로, `Trae.app` 같은 개별 GUI 앱 아웃바운드 차단까지 원하면 무료 오픈소스 **LuLu**(`brew install --cask lulu`)를 함께 설치하면 `caprun firewall status`가 자동으로 감지합니다.
 - **2026-12-29 · 반스파이웨어 · 사보타주 방지 · 샌드박스 강화**:
   - **IDE 확장팩 정적 스캐너 (`caprun scan --extensions` · 웹 UI `🧩 IDE 확장팩 검사`)**: VS Code·Cursor·Windsurf·Trae·Antigravity 확장팩 번들 JS(최대 4 MiB)에서 파일 열람 즉시 탈취(`onDidOpenTextDocument`+Base64), 0px 숨김 iframe·트래커 SDK, 지갑 스틸러·알려진 악성 ID/C2 탐지 + `Trae` 앱 감지.
   - **`ssh -R`/`-D`/`-W` 리버스 터널 & 채굴기 차단**: Claude `PreToolUse` 훅과 상시 감시기에서 리버스 SSH 터널(`ssh -R`/`RemoteForward`/`autossh`/`chisel`/`frpc`)과 암호화폐 채굴기(`xmrig`/Stratum) 차단·탐지(일반 `ssh host "grep -R ..."` 오탐 없음).
@@ -161,7 +165,8 @@ caprun guard policy --auto-pause --session-usd 15 --hourly-usd 25 --max-repeat 6
 
 ### 2. `caprun`이 막지 못하는 것 (명확한 한계)
 
-`caprun`은 **만능 백신/EDR이나 OS 전체 방화벽이 아닙니다**:
+`caprun`의 기본 실행은 **관리자 권한 없는 샌드박스·실드**이며 만능 백신/EDR이 아닙니다(호스트 전체 C2·트래커·채굴 포트 차단은 선택형 관리자 명령 `caprun firewall enable`로 별도 활성화 가능):
+- **macOS 개별 GUI 앱 아웃바운드 필터링**: macOS `pfctl`은 구조상 특정 GUI 앱(`.app`) 바이너리 경로 단위 차단을 지원하지 않습니다. 도메인·C2 IP·채굴 포트는 `caprun firewall enable`로 호스트 전체를 막고, 개별 GUI 앱(예: `Trae.app`) 차단은 Apple 공증 Network Extension인 무료 **LuLu**(`brew install --cask lulu`) 또는 **Little Snitch**와 병행하세요.
 - **호스트 실드 vs `--isolate` 격리 차이**: 호스트 모드의 macOS Seatbelt·Linux Landlock은 자격증명 읽기/변조와 직접 TCP 우회를 막는 실용 방어막이지만, 호스트 IPC(macOS Mach/XPC, Linux D-Bus, `unshare --net` 미지원 시 UDP/DNS 등)까지 전부 차단하지는 않습니다. **완전 비신뢰 코드·바이너리에는 `--isolate docker`(기본 `--net off` = `--network none` 에어갭), `--isolate bwrap`, 또는 전용 VM(Firecracker · Lima · OrbStack)을 사용하세요.**
 - **Docker `--net allowlist|monitor`의 기본 브리지 특성**: `--isolate docker`의 기본 에어갭(`--net off`) 대신 `--net allowlist`나 `--net monitor`를 지정하면 프록시 인식 클라이언트는 DLP 프록시로 검사되지만, Docker 브리지 내부의 raw 소켓 우회까지 호스트 iptables로 차단하지는 않습니다.
 - **허용 도메인으로의 암호화(HTTPS) 본문 유출**: TLS MITM 인증서를 설치하지 않으므로 허용 도메인(`github.com` 등)으로의 암호화 HTTPS 본문 내부 유출은 복호화하지 못합니다. 인터넷이 불필요한 비신뢰 코드는 **`--net off`** 를 사용하세요.

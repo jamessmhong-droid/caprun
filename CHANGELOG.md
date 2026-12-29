@@ -9,6 +9,7 @@ All notable changes to `caprun` are documented in this file.
 - **Linux**: `/etc/hosts` sinkhole + isolated `inet caprun_shield` `nftables` table + `docker-lock`/`docker-unlock` (`iptables` `DOCKER-USER` chain).
 - **Windows**: `hosts` sinkhole + `CaprunShield` outbound rules + per-binary `block-app`/`unblock-app` via single elevated PowerShell UAC prompt.
 - **Web UI**: Read-only `GET /api/firewall` + CSRF-guarded `POST /api/action/firewall_preview` + interactive Permission Consent Guide panel (never silently invokes `sudo`/UAC or asks for passwords over HTTP).
+- **Extension Scanner Precision (`b252f7a`) & macOS LuLu Companion Guide**: Eliminated false positives on official remote-SSH/container extensions (`anysphere.remote-ssh`, `anysphere.remote-containers`, `ms-vscode-remote.*`) for benign `.ssh/` and `.gnupg` directory references while keeping private key, wallet, and non-SSH credential theft detection intact; added `brew install --cask lulu` companion guidance to macOS firewall plans and bilingual READMEs.
 
 ## 2026-12-29 — Anti-Spyware, Anti-Sabotage & Sandbox Hardening
 
